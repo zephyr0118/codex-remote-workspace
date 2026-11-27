@@ -77,6 +77,7 @@ import local.codex.remote.ui.home.HomeViewModel
 import local.codex.remote.ui.home.ProjectSelectionSheet
 import local.codex.remote.ui.home.WorkspaceFolderSheet
 import local.codex.remote.ui.home.WorkspaceNavigationDrawer
+import local.codex.remote.ui.pairing.DesktopProfileSummary
 import local.codex.remote.ui.pairing.PairingActions
 import local.codex.remote.ui.pairing.PairingScreen
 import local.codex.remote.ui.pairing.PairingValues
@@ -111,6 +112,11 @@ internal class DashboardHost(
     private val sheet = MutableStateFlow<Sheet?>(null)
     private val pairing = MutableStateFlow(PairingValues())
     private val pairingError = MutableStateFlow("")
+    private val desktopProfiles = MutableStateFlow(workspace.pairings().map { DesktopProfileSummary(it.id(), it.name()) })
+
+    private fun refreshProfiles() {
+        desktopProfiles.value = workspace.pairings().map { DesktopProfileSummary(it.id(), it.name()) }
+    }
     private val notificationPermission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) preferences.setBackgroundConnection(true)
         else notify("允许通知后即可开启后台保持连接。")
@@ -216,13 +222,47 @@ internal class DashboardHost(
         return try {
             workspace.applyPairing(config)
             if (previous == null || !previous.samePairing(config)) resetPairingContext()
-            pairing.value = config.toValues()
+            pairing.value = workspace.pairing().toValues()
+            refreshProfiles()
             ""
         } catch (error: IllegalArgumentException) {
             error.message ?: "请核对配对信息。"
         } catch (_: Exception) {
             "配对信息无法写入本机安全存储。"
         }
+    }
+
+    private fun selectDesktop(id: String) {
+        if (workspace.pairing()?.id() == id) {
+            pairing.value = workspace.pairing().toValues()
+            return
+        }
+        try {
+            workspace.activatePairing(id)
+            resetPairingContext()
+            pairing.value = workspace.pairing().toValues()
+            pairingError.value = ""
+            refreshProfiles()
+            setDrawer(false)
+        } catch (failure: Exception) {
+            val message = failure.message ?: "无法切换到这台电脑。"
+            pairingError.value = message
+            notify(message)
+        }
+    }
+
+    fun openAlert(intent: android.content.Intent?) {
+        if (intent?.action != openAlertAction) return
+        val profile = intent.getStringExtra("profile").orEmpty()
+        val thread = intent.getStringExtra("thread").orEmpty()
+        val request = intent.getStringExtra("request").orEmpty()
+        if (thread.isEmpty() || thread.length > 128 || profile != workspace.pairing()?.id()) return
+        val epoch = intent.getStringExtra("epoch").orEmpty()
+        if (request.isNotEmpty() && epoch != repository.synchronization.value.epoch) {
+            showThread(thread)
+            return
+        }
+        showThread(thread, pending = request.isNotEmpty(), requestId = request.takeIf(String::isNotEmpty))
     }
 
     private fun leavePairing() {
@@ -238,18 +278,18 @@ internal class DashboardHost(
         search.searchNow()
     }
 
-    private fun showThread(id: String, pending: Boolean = false) {
+    private fun showThread(id: String, pending: Boolean = false, requestId: String? = null) {
         val state = home.uiState.value
         val thread = (state.threads + state.archivedThreads).firstOrNull { it.id == id }
         val seed = thread?.threadRecord() ?: Json.of("id", id)
-        showChat(seed, thread?.archived == true, pending)
+        showChat(seed, thread?.archived == true, pending, requestId)
     }
 
-    private fun showChat(seed: JSONObject, archived: Boolean = false, pending: Boolean = false) {
+    private fun showChat(seed: JSONObject, archived: Boolean = false, pending: Boolean = false, requestId: String? = null) {
         val id = Json.string(seed, "id").ifBlank { return }
         val previous = navigation.chat.value
         if (previous?.viewModel?.threadId == id) {
-            if (pending) navigation.chat.value = previous.copy(openRequest = previous.openRequest + 1)
+            if (pending) navigation.chat.value = previous.copy(openRequest = previous.openRequest + 1, openRequestId = requestId)
         } else {
             val record = workspace.threadRecord(seed, archived)
             val name = Json.first(Json.string(seed, "name"), WorkspaceConnection.threadName(record))
@@ -260,7 +300,7 @@ internal class DashboardHost(
                 initialDraft = workspace.draft(id), persistDraft = { workspace.rememberDraft(id, it) },
                 attachmentContext = activity.applicationContext, cache = workspace.cache(),
             )
-            navigation.openChat(record, factory, pending)
+            navigation.openChat(record, factory, pending, requestId)
         }
         home.navigate(HomeDestination.HOME)
         home.editQuery("")
@@ -476,15 +516,22 @@ internal class DashboardHost(
         },
         onImport = device::pickPairing,
         onSave = {
-            pairingError.value = applyPairing(ConnectionConfig(it.endpoint, it.token, it.key, it.lanMode))
+            pairingError.value = applyPairing(ConnectionConfig(it.endpoint, it.token, it.key, it.lanMode, it.fallback, it.name).withIdentity(it.id))
         },
         onUnpair = {
-            workspace.forgetPairing()
-            resetPairingContext()
-            pairing.value = PairingValues()
-            pairingError.value = ""
+            try {
+                workspace.forgetPairing()
+                resetPairingContext()
+                pairing.value = workspace.pairing().toValues()
+                pairingError.value = ""
+                refreshProfiles()
+            } catch (failure: Exception) {
+                pairingError.value = failure.message ?: "无法移除电脑档案。"
+            }
         },
         onReconnect = ::reconnect,
+        onSelectProfile = ::selectDesktop,
+        onNewProfile = { pairing.value = PairingValues(); pairingError.value = "" },
     )
 
     private val searchActions = GlobalSearchActions(
@@ -503,6 +550,7 @@ internal class DashboardHost(
     fun Content() {
         val appearance by preferences.appearance.collectAsStateWithLifecycle()
         val mode = appearance.theme
+        val profiles by desktopProfiles.collectAsStateWithLifecycle()
         val state by home.uiState.collectAsStateWithLifecycle()
         val activeChat by navigation.chat.collectAsStateWithLifecycle()
         val showChat = activeChat != null
@@ -567,8 +615,13 @@ internal class DashboardHost(
                         val fields by pairing.collectAsStateWithLifecycle()
                         val error by pairingError.collectAsStateWithLifecycle()
                         val backgroundConnection by preferences.backgroundConnection.collectAsStateWithLifecycle()
+                        val privacy by preferences.privateNotifications.collectAsStateWithLifecycle()
+                        val capabilities by repository.capabilities.collectAsStateWithLifecycle()
+                        val compression = capabilities.features?.toJson()?.optJSONArray("compression")?.optString(0) == "gzip"
                         PairingScreen(state.connection, state.synchronization, fields, pairingActions, error = error,
-                            backgroundConnection = backgroundConnection, onBackgroundConnection = ::setBackgroundConnection)
+                            backgroundConnection = backgroundConnection, onBackgroundConnection = ::setBackgroundConnection,
+                            profiles = profiles, methods = capabilities.methods, compression = compression,
+                            privateNotifications = privacy, onPrivateNotifications = preferences::setPrivateNotifications)
                     }
                     HomeDestination.SEARCH -> {
                         val results by search.uiState.collectAsStateWithLifecycle()
@@ -583,7 +636,7 @@ internal class DashboardHost(
                         }
                         GlobalSearchScreen(visibleResults, names, searchActions)
                     }
-                    HomeDestination.HOME -> WorkspaceNavigationDrawer(state, mode, homeActions) {
+                    HomeDestination.HOME -> WorkspaceNavigationDrawer(state, mode, homeActions, profiles, ::selectDesktop) {
                         BoxWithConstraints(Modifier.fillMaxSize()) {
                             if (maxWidth >= 840.dp) {
                                 Row(Modifier.fillMaxSize()) {
@@ -656,6 +709,7 @@ internal class DashboardHost(
             viewModel = opened.viewModel,
             operations = operations,
             openRequest = opened.openRequest,
+            openRequestId = opened.openRequestId,
             onConsumeRequest = { navigation.consumeRequest(opened.viewModel.threadId, opened.openRequest) },
             onBack = ::showHome,
             onNewThread = ::createThread,
@@ -702,7 +756,7 @@ internal class DashboardHost(
 
 
 internal class WorkspaceNavigation : ViewModel() {
-    data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val openRequest: Int = 0)
+    data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val openRequest: Int = 0, val openRequestId: String? = null)
 
     val chat = MutableStateFlow<Chat?>(null)
     var revision = 0L
@@ -712,15 +766,15 @@ internal class WorkspaceNavigation : ViewModel() {
 
     fun advance() { revision++ }
 
-    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, pending: Boolean) {
+    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, pending: Boolean, requestId: String?) {
         closeChat()
         val model = ViewModelProvider(session, factory)[ChatViewModel::class.java]
-        chat.value = Chat(record, model, if (pending) 1 else 0)
+        chat.value = Chat(record, model, if (pending) 1 else 0, requestId)
     }
 
     fun consumeRequest(threadId: String, request: Int) {
         val opened = chat.value ?: return
-        if (opened.viewModel.threadId == threadId && opened.openRequest == request) chat.value = opened.copy(openRequest = 0)
+        if (opened.viewModel.threadId == threadId && opened.openRequest == request) chat.value = opened.copy(openRequest = 0, openRequestId = null)
     }
 
     fun closeChat() {
@@ -738,7 +792,7 @@ private fun paneTransition(direction: Int) =
         .togetherWith(fadeOut(tween(120)) + slideOutHorizontally(tween(180)) { -it * direction / 10 })
 
 private fun ConnectionConfig?.toValues() = if (this == null) PairingValues()
-else PairingValues(endpoint, token, encodedKey(), isLanEndpoint)
+else PairingValues(endpoint, token, encodedKey(), isLanEndpoint, fallbackEndpoint(), name(), id())
 
 private fun ThreadUiState.threadRecord() =
     Json.of("id", id, "name", title, "projectId", projectId, "cwd", workingDirectory, "updatedAt", updatedAt)

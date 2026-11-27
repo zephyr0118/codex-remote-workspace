@@ -3,6 +3,7 @@ package local.codex.remote.ui.pairing
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,6 +41,7 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,6 +57,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,15 +88,25 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 import java.net.URI
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 data class PairingValues @JvmOverloads constructor(
     val endpoint: String = "",
     val token: String = "",
     val key: String = "",
     val lanMode: Boolean = false,
+    val fallback: String = "",
+    val name: String = "",
+    val id: String = "",
 ) {
     override fun toString(): String = "PairingValues"
 }
+
+data class DesktopProfileSummary(val id: String, val name: String)
 
 data class PairingActions(
     val onBack: () -> Unit,
@@ -103,6 +116,8 @@ data class PairingActions(
     val onSave: (PairingValues) -> Unit,
     val onUnpair: () -> Unit,
     val onReconnect: () -> Unit,
+    val onSelectProfile: (String) -> Unit = {},
+    val onNewProfile: () -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -116,6 +131,11 @@ fun PairingScreen(
     error: String = "",
     backgroundConnection: Boolean = false,
     onBackgroundConnection: (Boolean) -> Unit = {},
+    profiles: List<DesktopProfileSummary> = emptyList(),
+    methods: Set<String> = emptySet(),
+    compression: Boolean = false,
+    privateNotifications: Boolean = true,
+    onPrivateNotifications: (Boolean) -> Unit = {},
 ) {
     val palette = CodexTheme.colors
     val focus = LocalFocusManager.current
@@ -123,6 +143,8 @@ fun PairingScreen(
     var endpoint by remember(initial) { mutableStateOf(initial.endpoint) }
     var token by remember(initial) { mutableStateOf(initial.token) }
     var key by remember(initial) { mutableStateOf(initial.key) }
+    var name by remember(initial) { mutableStateOf(initial.name) }
+    var fallback by remember(initial) { mutableStateOf(initial.fallback) }
     var expanded by remember { mutableStateOf(false) }
     var confirmingUnpair by remember { mutableStateOf(false) }
     var formError by remember(initial) { mutableStateOf("") }
@@ -130,7 +152,7 @@ fun PairingScreen(
     val mode = remember(endpoint, keepLan) {
         if (endpoint.isBlank()) null else runCatching { ConnectionConfig.inspectEndpoint(endpoint, keepLan) }.getOrNull()
     }
-    val paired = connection.endpoint != null || initial.endpoint.isNotBlank()
+    val paired = initial.id.isNotBlank()
     val displayedError = formError.ifEmpty { error.ifEmpty { connection.detail.takeIf { connection.state == State.REJECTED }.orEmpty() } }
 
     BackHandler(onBack = actions.onBack)
@@ -159,7 +181,7 @@ fun PairingScreen(
                     ) {
                         Button(
                             onClick = {
-                                val parsed = try { ConnectionConfig(endpoint, token, key, keepLan) }
+                                val parsed = try { ConnectionConfig(endpoint, token, key, keepLan || fallback.isNotBlank(), fallback, name) }
                                 catch (invalid: IllegalArgumentException) {
                                     formError = invalid.message ?: "请核对配对信息。"
                                     expanded = true
@@ -167,14 +189,15 @@ fun PairingScreen(
                                 }
                                 focus.clearFocus()
                                 formError = ""
-                                actions.onSave(PairingValues(parsed.endpoint(), token, key, parsed.isLanEndpoint))
+                                actions.onSave(PairingValues(parsed.endpoint(), token, key, parsed.isLanEndpoint,
+                                    parsed.fallbackEndpoint(), parsed.name(), initial.id))
                             },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("pairing-save"),
                             shape = CodexShapes.pill,
                         ) { Text("保存并连接") }
                         if (paired) {
                             TextButton(onClick = { confirmingUnpair = true }) {
-                                Text("解除本机配对", color = palette.statusDanger)
+                                Text("移除当前电脑档案", color = palette.statusDanger)
                             }
                         }
                     }
@@ -187,6 +210,18 @@ fun PairingScreen(
                 .padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.pageHorizontal),
         ) {
+            if (profiles.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                    Text("已配对电脑", style = CodexTypography.sectionLabel, color = palette.textSecondary)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                        profiles.forEach { profile ->
+                            FilterChip(profile.id == connection.profileId, onClick = { actions.onSelectProfile(profile.id) },
+                                label = { Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                        }
+                        FilterChip(false, onClick = { actions.onNewProfile(); expanded = true }, label = { Text("新增电脑") })
+                    }
+                }
+            }
             ConnectionMap(connection, synchronization, actions.onReconnect)
             Button(
                 onClick = actions.onScan,
@@ -228,10 +263,12 @@ fun PairingScreen(
                                 bottom = CodexSpacing.pageHorizontal),
                             verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
                         ) {
+                            OutlinedTextField(name, { name = it.take(64) }, label = { Text("电脑名称") },
+                                modifier = Modifier.fillMaxWidth(), singleLine = true)
                             OutlinedTextField(
                                 value = endpoint,
                                 onValueChange = { endpoint = it; formError = "" },
-                                label = { Text("中转地址") },
+                                label = { Text("主中转地址") },
                                 placeholder = { Text("wss://remote.example.com") },
                                 modifier = Modifier.fillMaxWidth().testTag("pairing-address"),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
@@ -246,6 +283,11 @@ fun PairingScreen(
                                 }
                                 StatusBadge(label, palette.accentPrimary, palette.accentSoftBg)
                             }
+                            OutlinedTextField(fallback, { fallback = it.take(512); formError = "" },
+                                label = { Text("公网备用地址（可选）") }, placeholder = { Text("wss://remote.example.com") },
+                                modifier = Modifier.fillMaxWidth(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                                singleLine = true)
                             SecretField("手机令牌", token) { token = it; formError = "" }
                             SecretField("端到端密钥", key) { key = it; formError = "" }
                         }
@@ -265,6 +307,17 @@ fun PairingScreen(
                         modifier = Modifier.semantics { contentDescription = "后台保持连接" })
                 }
             }
+            Surface(color = palette.surfaceBase, shape = CodexShapes.field,
+                border = BorderStroke(CodexSpacing.hairline, palette.borderSubtle)) {
+                Row(Modifier.fillMaxWidth().padding(CodexSpacing.pageHorizontal),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
+                    Text("锁屏隐藏通知敏感内容", Modifier.weight(1f), style = CodexTypography.bodyDefault)
+                    Switch(privateNotifications, onPrivateNotifications, modifier = Modifier.semantics {
+                        contentDescription = "锁屏隐藏通知敏感内容"
+                    })
+                }
+            }
+            ConnectionDiagnostics(connection, methods, compression)
         }
     }
     if (confirmingUnpair) {
@@ -280,8 +333,8 @@ fun PairingScreen(
                     bottom = CodexSpacing.comfortable),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
             ) {
-                Text("解除本机配对？", style = CodexTypography.displayTitle)
-                Text("此手机会与电脑断开。重新连接时需要配对资料。", color = palette.textSecondary,
+                Text("移除当前电脑档案？", style = CodexTypography.displayTitle)
+                Text("此手机会移除当前档案。其余电脑可继续连接。", color = palette.textSecondary,
                     style = CodexTypography.bodyDefault)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { confirmingUnpair = false }) { Text("取消") }
@@ -317,7 +370,8 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
     }
     val relayLabel = when {
         connection.lanMode -> "局域网中转"
-        connection.endpoint?.startsWith("wss:") == true -> "WSS 中转"
+        connection.fallbackActive -> "公网备用"
+        connection.routeEndpoint?.startsWith("wss:") == true -> "公网中转"
         else -> "中转服务器"
     }
     val relayStatus = when {
@@ -339,9 +393,10 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(status, style = CodexTypography.screenTitle, color = tint,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    connection.endpoint?.let { address ->
+                    (connection.routeEndpoint ?: connection.endpoint)?.let { address ->
                         val shortAddress = remember(address) { runCatching { URI(address).authority }.getOrNull() ?: address }
-                        Text(shortAddress, color = palette.textSecondary, style = CodexTypography.captionMeta,
+                        val latency = connection.rttMs?.let { " · ${it}ms" }.orEmpty()
+                        Text(shortAddress + latency, color = palette.textSecondary, style = CodexTypography.captionMeta,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -358,6 +413,59 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
             }
         }
     }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun ConnectionDiagnostics(connection: ConnectionState, methods: Set<String>, compression: Boolean) {
+    val palette = CodexTheme.colors
+    val clipboard = LocalClipboardManager.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val features = buildList {
+        if (compression) add("Gzip 压缩")
+        if ("remote/attachment/chunk" in methods) add("分块上传")
+        if ("remote/project/files" in methods) add("项目文件浏览")
+        if ("remote/project/git/status" in methods) add("Git 状态")
+    }
+    val formatter = remember { DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault()) }
+    val mode = when {
+        connection.fallbackActive -> "公网备用"
+        connection.lanMode -> "局域网"
+        connection.routeEndpoint?.startsWith("wss:") == true -> "公网"
+        else -> "未协商"
+    }
+    val history = connection.transitions.map { change ->
+        formatter.format(Instant.ofEpochMilli(change.timeMs)) + "  " + diagnosticState(change.state) +
+            if (change.fallback) " · 公网备用" else ""
+    }
+    Surface(color = palette.surfaceBase, shape = CodexShapes.card, border = BorderStroke(CodexSpacing.hairline, palette.borderSubtle)) {
+        Column(Modifier.fillMaxWidth().padding(CodexSpacing.compact)) {
+            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起连接诊断" else "连接诊断") }
+            if (expanded) {
+                Text(mode + (connection.rttMs?.let { " · ${it}ms" }.orEmpty()), style = CodexTypography.bodyDefault)
+                Text(features.joinToString(" · ").ifBlank { "等待协议协商" }, color = palette.textSecondary, style = CodexTypography.captionMeta)
+                history.forEach { Text(it, style = CodexTypography.captionMeta, color = palette.textSecondary) }
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(buildString {
+                        appendLine("Codex 远程工作台连接诊断")
+                        appendLine("活动链路 $mode")
+                        appendLine("延迟 ${connection.rttMs?.let { "${it}ms" } ?: "未测量"}")
+                        appendLine(features.joinToString(" · "))
+                        history.forEach { appendLine(it) }
+                    }))
+                }) { Text("复制脱敏诊断") }
+            }
+        }
+    }
+}
+
+private fun diagnosticState(state: State): String = when (state) {
+    State.UNPAIRED -> "未配对"
+    State.CONNECTING -> "连接中"
+    State.PEER_OFFLINE -> "等待电脑"
+    State.ONLINE -> "已连接"
+    State.RETRYING -> "正在重连"
+    State.REJECTED -> "验证失败"
 }
 
 @Composable

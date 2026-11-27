@@ -121,6 +121,58 @@ test("replies to an authenticated request before the phone presence update", (t)
   }
 });
 
+test("primary and backup relays share one bridge epoch and keep streaming if one goes offline", async (t) => {
+  const sockets = [];
+  class TestSocket extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    packets = [];
+    constructor(url) { super(); this.url = url; sockets.push(this); }
+    send(message) { this.packets.push(message); }
+    close() { this.readyState = 3; }
+    publish(frame) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })); }
+  }
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = TestSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const key = randomBytes(32);
+  const streams = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() };
+  const app = { stdin: new PassThrough(), stdout: new PassThrough() };
+  const close = wireDesktop(app, { streams, config: {
+    relayUrl: "ws://127.0.0.1:18765",
+    fallbackRelayUrl: "wss://fallback.example.invalid",
+    token: "synthetic-desktop-token-for-dual-route-test",
+    key: key.toString("base64"),
+  } });
+  try {
+    streams.stdin.write('{"id":8,"method":"initialize"}\n');
+    app.stdout.write('{"id":8,"result":{"userAgent":"fixture"}}\n');
+    assert.equal(sockets.length, 2);
+    const [primary, backup] = sockets;
+    for (const socket of sockets) {
+      socket.publish({ type: "ready" });
+      socket.publish({ type: "peer", online: true });
+    }
+    primary.publish({ type: "peer", online: false });
+    app.stdout.write('{"method":"turn/diff/updated","params":{"diff":"fixture"}}\n');
+    assert.equal(primary.packets.length, 0);
+    const live = unseal(key, JSON.parse(backup.packets.at(-1)).sealed);
+    assert.equal(live.method, "turn/diff/updated");
+    const status = sockets.map((socket) => {
+      const id = randomUUID();
+      socket.publish(JSON.parse(seal(key, { id, method: "remote/status" })));
+      return id;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const socket of sockets) {
+      const replies = socket.packets.map((packet) => unseal(key, JSON.parse(packet).sealed)).filter((p) => status.includes(p.id));
+      assert.equal(replies.length, 2);
+      assert.ok(replies.every((reply) => reply.result.epoch === live.epoch));
+    }
+  } finally { close(); }
+});
+
 function fixture({ selectProjectFolder, deliverEvent, threadRoute } = {}) {
   const calls = [];
   const deliveries = [];

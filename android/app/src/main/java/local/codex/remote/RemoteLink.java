@@ -7,6 +7,7 @@ import android.util.Base64;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.net.Proxy;
 import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
@@ -23,6 +24,8 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import okhttp3.Call;
+import okhttp3.Callback;
 import okhttp3.ConnectionSpec;
 import okhttp3.Dns;
 import okhttp3.OkHttpClient;
@@ -40,6 +43,7 @@ public final class RemoteLink {
         void onState(State state, String detail);
         void onEvent(JSONObject event);
         default void onRoundTrip(long milliseconds) {}
+        default void onRoute(String endpoint, boolean lan, boolean fallback) {}
     }
 
     public interface Result {
@@ -49,6 +53,7 @@ public final class RemoteLink {
     private record Pending(Result callback, Runnable expiry, String method) {}
 
     private static final int LIMIT = 16 * 1024 * 1024;
+    static final long FAST_LAN_TIMEOUT_MS = 1_800;
     private static final long FOREGROUND_STALE_MS = 30_000;
     private static final long FOREGROUND_PROBE_MS = 1_500;
     private static final long PROBE_INTERVAL_MS = 15_000;
@@ -73,6 +78,10 @@ public final class RemoteLink {
     private final Runnable retry = this::open;
     private ConnectionConfig config;
     private WebSocket socket;
+    private Call primaryProbe;
+    private boolean fallbackActive;
+    private boolean wifi;
+    private RelayEndpoint activeTarget;
     private final Runnable handshake = () -> lose(socket, "配对验证超时。", true);
     private final Runnable probeTimeout = this::forceReconnect;
     private final Runnable heartbeat = this::heartbeat;
@@ -100,7 +109,9 @@ public final class RemoteLink {
         detach("连接已切换，待确认操作请到原会话核对。");
         this.config = config;
         this.failures = 0;
+        this.fallbackActive = false;
         this.epoch = null;
+        if (config == null) listener.onRoute(null, false, false);
         if (config == null) setState(State.UNPAIRED, "");
         else open();
     }
@@ -113,7 +124,12 @@ public final class RemoteLink {
         }
     }
 
-    void onNetworkAvailable() {
+    void onNetworkAvailable(boolean isWifi) {
+        wifi = isWifi;
+        if (fallbackActive && wifi && ready) {
+            probePrimary();
+            return;
+        }
         switch (networkAction(state, SystemClock.elapsedRealtime() - attemptStarted, relayHeartbeat)) {
             case RECONNECT -> forceReconnect();
             case PROBE -> probe();
@@ -133,6 +149,7 @@ public final class RemoteLink {
     }
 
     void onForegroundResume() {
+        if (fallbackActive && wifi && ready) probePrimary();
         if (state == State.RETRYING) {
             forceReconnect();
             return;
@@ -147,6 +164,7 @@ public final class RemoteLink {
 
     private void heartbeat() {
         if (!ready || !relayHeartbeat) return;
+        if (fallbackActive && wifi) probePrimary();
         probe();
         if (ready && relayHeartbeat) main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
     }
@@ -167,6 +185,46 @@ public final class RemoteLink {
         listener.onRoundTrip(roundTrip);
     }
 
+    static boolean useBackupOnFailure(boolean hasFallback, boolean onBackup, boolean retryable) {
+        return hasFallback && !onBackup && retryable;
+    }
+
+    static boolean canReturnToPrimary(boolean onBackup, boolean wifi, boolean healthy, int pendingRequests) {
+        return onBackup && wifi && healthy && pendingRequests == 0;
+    }
+
+    private boolean dualPrimary() { return config != null && config.fallback != null && !fallbackActive; }
+
+    private void probePrimary() {
+        if (!fallbackActive || !wifi || !ready || primaryProbe != null || config == null || !pending.isEmpty()) return;
+        RelayEndpoint candidate = config.target;
+        String url = candidate.socketUrl().replaceFirst("^ws:", "http:").replaceFirst("/v1/phone$", "/healthz");
+        var request = new Request.Builder().url(url).header("Host", candidate.uri().getRawAuthority()).build();
+        var call = socketClient(candidate).newBuilder().callTimeout(FAST_LAN_TIMEOUT_MS, TimeUnit.MILLISECONDS).build().newCall(request);
+        primaryProbe = call;
+        call.enqueue(new Callback() {
+            @Override public void onFailure(Call current, IOException error) {
+                main.post(() -> finishPrimaryProbe(current, false));
+            }
+            @Override public void onResponse(Call current, Response response) {
+                boolean healthy;
+                try (response) { healthy = response.isSuccessful(); }
+                main.post(() -> finishPrimaryProbe(current, healthy));
+            }
+        });
+    }
+
+    private void finishPrimaryProbe(Call call, boolean healthy) {
+        if (primaryProbe != call) return;
+        primaryProbe = null;
+        if (canReturnToPrimary(fallbackActive, wifi, healthy, pending.size())) {
+            detach("正在切回局域网中转。");
+            fallbackActive = false;
+            failures = 0;
+            open();
+        }
+    }
+
     private OkHttpClient socketClient(RelayEndpoint endpoint) {
         if (endpoint.mode() == RelayEndpoint.Mode.TLS) return http;
         return http.newBuilder()
@@ -182,10 +240,12 @@ public final class RemoteLink {
     private void open() {
         if (config == null || socket != null) return;
         attemptStarted = SystemClock.elapsedRealtime();
-        setState(State.CONNECTING, "正在连接服务器");
-        if (config == null || socket != null) return;
         ConnectionConfig candidate = config;
-        RelayEndpoint target = candidate.target;
+        RelayEndpoint target = fallbackActive && candidate.fallback != null ? candidate.fallback : candidate.target;
+        activeTarget = target;
+        listener.onRoute(target.uri().toString(), target.mode() == RelayEndpoint.Mode.LAN, fallbackActive);
+        setState(State.CONNECTING, fallbackActive ? "正在连接公网备用中转" : "正在连接服务器");
+        if (candidate != config || socket != null) return;
         Request.Builder request = new Request.Builder().url(target.socketUrl());
         if (target.mode() != RelayEndpoint.Mode.TLS) request.header("Host", target.uri().getRawAuthority());
         socket = socketClient(target).newWebSocket(request.build(), new WebSocketListener() {
@@ -195,7 +255,7 @@ public final class RemoteLink {
                         ws.cancel();
                         return;
                     }
-                    JSONObject hello = candidate.isLanEndpoint()
+                    JSONObject hello = target.mode() == RelayEndpoint.Mode.LAN
                         ? Json.of("type", "hello") : Json.of("token", candidate.token);
                     if (!ws.send(hello.toString())) lose(ws, "连接已中断。", true);
                 });
@@ -236,7 +296,7 @@ public final class RemoteLink {
                 main.post(() -> lose(ws, denied ? "服务器拒绝了配对令牌。" : "无法连接中转服务器。", !denied));
             }
         });
-        main.postDelayed(handshake, 12_000);
+        main.postDelayed(handshake, dualPrimary() ? FAST_LAN_TIMEOUT_MS : 12_000);
     }
 
     private void receive(WebSocket ws, JSONObject frame, boolean encrypted) {
@@ -244,27 +304,33 @@ public final class RemoteLink {
         if (!encrypted) {
             switch (type) {
                 case "challenge" -> {
-                    if (!ready && config.isLanEndpoint()) answerLanChallenge(ws, Json.string(frame, "nonce"));
+                    if (!ready && activeTarget != null && activeTarget.mode() == RelayEndpoint.Mode.LAN) answerLanChallenge(ws, Json.string(frame, "nonce"));
                 }
                 case "ready" -> {
-                    if (config.isLanEndpoint() && !lanProofSent) {
+                    if (activeTarget != null && activeTarget.mode() == RelayEndpoint.Mode.LAN && !lanProofSent) {
                         lose(ws, "中转未启用局域网质询验证。", false);
                         return;
                     }
                     ready = true;
                     relayHeartbeat = frame.optBoolean("heartbeat");
                     failures = 0;
-                    main.removeCallbacks(handshake);
+                    if (!dualPrimary()) main.removeCallbacks(handshake);
                     setState(State.PEER_OFFLINE, "等待电脑上线");
                     if (relayHeartbeat) heartbeat();
                 }
                 case "pong" -> { if (relayHeartbeat) receivePong(); }
                 case "peer" -> {
                     if (!ready) return;
-                    if (frame.optBoolean("online")) setState(State.ONLINE, "电脑在线");
-                    else {
+                    if (frame.optBoolean("online")) {
+                        main.removeCallbacks(handshake);
+                        setState(State.ONLINE, "电脑在线");
+                    } else {
                         failPending("电脑连接中断。请在原会话核对待确认的操作。");
                         setState(State.PEER_OFFLINE, "电脑暂未连接");
+                        if (dualPrimary()) {
+                            main.removeCallbacks(handshake);
+                            main.postDelayed(handshake, FAST_LAN_TIMEOUT_MS);
+                        }
                     }
                 }
                 case "error" -> {
@@ -384,10 +450,16 @@ public final class RemoteLink {
     private void lose(WebSocket ws, String detail, boolean retryable) {
         if (socket != ws || ws == null) return;
         detach("连接已断开。请在原会话核对待确认操作。");
+        if (useBackupOnFailure(config != null && config.fallback != null, fallbackActive, retryable)) {
+            fallbackActive = true;
+            open();
+            return;
+        }
         if (!retryable) {
             setState(State.REJECTED, detail);
             return;
         }
+        fallbackActive = false;
         setState(State.RETRYING, detail);
         long interval = Math.min(25_000L, 650L << Math.min(failures++, 6));
         main.postDelayed(retry, interval + RANDOM.nextInt(260));
@@ -400,6 +472,11 @@ public final class RemoteLink {
         main.removeCallbacks(heartbeat);
         WebSocket previous = socket;
         socket = null;
+        activeTarget = null;
+        if (primaryProbe != null) {
+            primaryProbe.cancel();
+            primaryProbe = null;
+        }
         ready = false;
         lanProofSent = false;
         relayHeartbeat = false;

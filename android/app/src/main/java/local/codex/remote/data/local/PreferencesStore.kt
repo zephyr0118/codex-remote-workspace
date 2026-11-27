@@ -34,6 +34,14 @@ class PreferencesStore private constructor(context: Context) {
     val customPrompts: StateFlow<List<PromptTemplate>> = templates.asStateFlow()
     private val keepConnection = MutableStateFlow(settings.getBoolean(BACKGROUND_CONNECTION, false))
     val backgroundConnection: StateFlow<Boolean> = keepConnection.asStateFlow()
+    private val hideNotificationDetails = MutableStateFlow(settings.getBoolean("private-notifications", true))
+    val privateNotifications: StateFlow<Boolean> = hideNotificationDetails.asStateFlow()
+
+    fun setPrivateNotifications(enabled: Boolean) {
+        if (hideNotificationDetails.value == enabled) return
+        settings.edit().putBoolean("private-notifications", enabled).apply()
+        hideNotificationDetails.value = enabled
+    }
 
     private inline fun <reified T : Enum<T>> readEnum(key: String, fallback: T): T {
         val name = settings.getString(key, null)

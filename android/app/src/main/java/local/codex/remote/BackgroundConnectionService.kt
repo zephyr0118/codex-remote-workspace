@@ -22,6 +22,7 @@ import local.codex.remote.data.local.PreferencesStore
 class BackgroundConnectionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watch: Job? = null
+    private var alerts: WorkspaceAlerts? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notifications = getSystemService(NotificationManager::class.java)
@@ -41,9 +42,12 @@ class BackgroundConnectionService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION, notice, type)
         val workspace = WorkspaceConnection.get(this)
         val preferences = PreferencesStore.get(this)
+        if (alerts == null) alerts = WorkspaceAlerts(this, workspace, preferences).also { it.start(scope) }
         watch?.cancel()
         watch = scope.launch {
-            combine(preferences.backgroundConnection, workspace.activeWork) { enabled, active -> enabled && active }.collect { needed ->
+            combine(preferences.backgroundConnection, workspace.repository().connection) { enabled, state ->
+                enabled && state.endpoint != null
+            }.collect { needed ->
                 if (!needed) stopSelf(startId)
             }
         }
@@ -53,6 +57,7 @@ class BackgroundConnectionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        alerts?.stop()
         scope.cancel()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()

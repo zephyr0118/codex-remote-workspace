@@ -26,10 +26,13 @@ class MainActivity : ComponentActivity() {
         workspace = WorkspaceConnection.get(this)
         dashboard = DashboardHost(this, workspace, savedInstanceState)
         setContent { dashboard.Content() }
+        if (savedInstanceState == null) dashboard.openAlert(intent)
         val preferences = PreferencesStore.get(this)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                combine(preferences.backgroundConnection, workspace.activeWork) { enabled, active -> enabled && active }
+                combine(preferences.backgroundConnection, workspace.repository().connection) { enabled, connection ->
+                    enabled && connection.endpoint != null
+                }
                     .distinctUntilChanged()
                     .collect { needed ->
                         if (needed) {
@@ -45,12 +48,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dashboard.openAlert(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AlertForeground.visible.value = true
+    }
+
     override fun onResume() {
         super.onResume()
         workspace.resume()
     }
 
     override fun onStop() {
+        AlertForeground.visible.value = false
         dashboard.flush()
         super.onStop()
     }

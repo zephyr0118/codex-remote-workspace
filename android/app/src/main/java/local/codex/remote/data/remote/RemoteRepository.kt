@@ -22,7 +22,13 @@ data class ConnectionState(
     val endpoint: String? = null,
     val lanMode: Boolean = false,
     val rttMs: Long? = null,
+    val routeEndpoint: String? = null,
+    val fallbackActive: Boolean = false,
+    val profileId: String = "",
+    val transitions: List<ConnectionTransition> = emptyList(),
 )
+
+data class ConnectionTransition(val timeMs: Long, val state: RemoteLink.State, val fallback: Boolean)
 
 data class SynchronizationState(val epoch: String = "", val sequence: Long = 0, val ready: Boolean = false)
 
@@ -127,10 +133,12 @@ class RemoteRepository private constructor(private val application: Context) : R
     @MainThread
     fun connect(config: ConnectionConfig?) {
         if (pairing === config || (config != null && config.samePairing(pairing))) {
+            pairing = config
             if (config != null && link.state() == RemoteLink.State.REJECTED) reconnect()
             return
         }
         pairing = config
+        connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
         published.reset()
         syncState.value = SynchronizationState()
         available.value = RemoteCapabilities()
@@ -150,14 +158,21 @@ class RemoteRepository private constructor(private val application: Context) : R
             syncState.value = syncState.value.copy(ready = false)
             catalogState.value = catalogState.value.copy(verified = false)
         }
-        connectionState.value = ConnectionState(state, detail, current?.endpoint(), current?.isLanEndpoint() == true,
-            connectionState.value.rttMs)
+        val linkState = connectionState.value
+        val transitions = if (linkState.state == state && linkState.transitions.isNotEmpty()) linkState.transitions
+            else (linkState.transitions + ConnectionTransition(System.currentTimeMillis(), state, linkState.fallbackActive)).takeLast(10)
+        connectionState.value = linkState.copy(state = state, detail = detail, endpoint = current?.endpoint(),
+            profileId = current?.id().orEmpty(), transitions = transitions)
         sessionCoordinator?.onState(state, detail)
     }
 
     override fun onEvent(event: JSONObject) {
         // The session coordinator reconciles bridge restarts, gaps, and replay before publishing.
         sessionCoordinator?.onEvent(event)
+    }
+
+    override fun onRoute(endpoint: String?, lan: Boolean, fallback: Boolean) {
+        connectionState.value = connectionState.value.copy(routeEndpoint = endpoint, lanMode = lan, fallbackActive = fallback)
     }
 
     override fun onRoundTrip(milliseconds: Long) {

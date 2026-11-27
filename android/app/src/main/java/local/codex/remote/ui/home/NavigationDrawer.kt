@@ -41,6 +41,8 @@ import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
@@ -54,6 +56,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -84,12 +88,15 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
+import local.codex.remote.ui.pairing.DesktopProfileSummary
 
 @Composable
 fun WorkspaceNavigationDrawer(
     state: HomeUiState,
     themeMode: ThemeMode,
     actions: HomeActions,
+    profiles: List<DesktopProfileSummary> = emptyList(),
+    onProfile: (String) -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val drawer = rememberDrawerState(if (state.drawerOpen) DrawerValue.Open else DrawerValue.Closed)
@@ -125,7 +132,7 @@ fun WorkspaceNavigationDrawer(
                 drawerContentColor = colors.textPrimary,
                 windowInsets = WindowInsets(0, 0, 0, 0),
             ) {
-                DrawerContent(state, themeMode, actions)
+                DrawerContent(state, themeMode, actions, profiles, onProfile)
             }
         },
         content = content,
@@ -133,7 +140,10 @@ fun WorkspaceNavigationDrawer(
 }
 
 @Composable
-private fun DrawerContent(state: HomeUiState, themeMode: ThemeMode, actions: HomeActions) {
+private fun DrawerContent(
+    state: HomeUiState, themeMode: ThemeMode, actions: HomeActions,
+    profiles: List<DesktopProfileSummary>, onProfile: (String) -> Unit,
+) {
     val focus = LocalFocusManager.current
     val colors = CodexTheme.colors
     val search = state.query.trim()
@@ -227,6 +237,25 @@ private fun DrawerContent(state: HomeUiState, themeMode: ThemeMode, actions: Hom
                 item("no-matches") {
                     Text("没有匹配的项目或会话", Modifier.padding(CodexSpacing.small),
                         color = colors.textSecondary, style = CodexTypography.bodyDefault)
+                }
+            }
+        }
+        if (profiles.isNotEmpty()) {
+            var chooser by remember { mutableStateOf(false) }
+            val current = profiles.firstOrNull { it.id == state.connection.profileId }
+            Box(Modifier.fillMaxWidth()) {
+                TextButton(onClick = { chooser = true }) {
+                    Text(current?.name ?: "切换电脑", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Rounded.Computer, "切换电脑", Modifier.padding(start = CodexSpacing.small).size(17.dp))
+                }
+                DropdownMenu(chooser, { chooser = false }) {
+                    profiles.forEach { profile ->
+                        DropdownMenuItem(text = { Text(profile.name) }, onClick = {
+                            chooser = false
+                            navigate { onProfile(profile.id) }
+                        })
+                    }
+                    DropdownMenuItem(text = { Text("管理电脑档案") }, onClick = { chooser = false; navigate(actions.onPairing) })
                 }
             }
         }

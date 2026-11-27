@@ -18,6 +18,35 @@ public final class LanTransportTest {
         assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.RETRYING, 40, true));
     }
 
+    @Test public void oldPairingAndNewProfilesRetainTheirOwnIdentityAndRoute() throws Exception {
+        String token = "fixture-phone-token-for-test-only";
+        String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        ConnectionConfig old = ConnectionConfig.fromPairingText(Json.of(
+            "url", "wss://desktop.example", "token", token, "key", key).toString());
+        ConnectionConfig dual = ConnectionConfig.fromPairingText(Json.of("primaryUrl", "ws://192.168.2.7:8100",
+            "fallbackUrl", "wss://fallback.example", "token", token, "key", key, "name", "Work PC", "lanMode", true).toString());
+        var encoded = ConnectionConfig.encodeProfiles(new ConnectionConfig.Profiles(dual.id(), List.of(old, dual)));
+        var reloaded = ConnectionConfig.decodeProfiles(encoded);
+        assertEquals(2, reloaded.entries().size());
+        assertEquals(dual.id(), reloaded.active().id());
+        assertEquals("Work PC", reloaded.active().name());
+        assertEquals("wss://fallback.example/v1/phone", reloaded.active().fallbackEndpoint());
+        assertEquals("", reloaded.entries().get(0).fallbackEndpoint());
+        assertThrows(IllegalArgumentException.class,
+            () -> new ConnectionConfig("ws://192.168.2.7", token, key, true, "ws://10.0.0.2", "Wrong"));
+    }
+
+    @Test public void onlyRetryablePrimaryErrorsCanFailOverAndReturnPreservesPendingCalls() {
+        assertEquals(1_800, RemoteLink.FAST_LAN_TIMEOUT_MS);
+        assertEquals(true, RemoteLink.useBackupOnFailure(true, false, true));
+        assertEquals(false, RemoteLink.useBackupOnFailure(true, false, false));
+        assertEquals(false, RemoteLink.useBackupOnFailure(true, true, true));
+        assertEquals(false, RemoteLink.canReturnToPrimary(true, true, true, 1));
+        assertEquals(false, RemoteLink.canReturnToPrimary(true, false, true, 0));
+        assertEquals(false, RemoteLink.canReturnToPrimary(true, true, false, 0));
+        assertEquals(true, RemoteLink.canReturnToPrimary(true, true, true, 0));
+    }
+
     @Test public void privateLanAddressesAndExistingTlsProfilesAreAccepted() {
         for (String host : List.of("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.1",
             "100.64.0.1", "100.127.255.254", "relay.office.local", "Relay.LOCAL")) {

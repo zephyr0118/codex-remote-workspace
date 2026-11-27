@@ -36,8 +36,13 @@ internal fun connectionBadge(state: HomeUiState): ConnectionBadge {
     val colors = CodexTheme.colors
     return when (state.connection.state) {
         RemoteLink.State.ONLINE -> if (state.synchronization.ready) {
-            val label = if (state.connection.lanMode) "局域网 · 在线" else "电脑在线"
-            ConnectionBadge(label, colors.statusOnline, pulsating = true)
+            val route = when {
+                state.connection.fallbackActive -> "公网备用"
+                state.connection.lanMode -> "局域网"
+                else -> "公网"
+            }
+            val delay = state.connection.rttMs?.let { "${it}ms" } ?: "在线"
+            ConnectionBadge("$route · $delay", colors.statusOnline, pulsating = true)
         } else ConnectionBadge("正在同步", colors.statusRunning, pulsating = true)
         RemoteLink.State.CONNECTING -> ConnectionBadge("正在连接", colors.statusPending)
         RemoteLink.State.PEER_OFFLINE -> ConnectionBadge("等待电脑", colors.statusPending)

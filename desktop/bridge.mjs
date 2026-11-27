@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
 import { createController } from "./controller.mjs";
-import { connectRelay } from "./protocol.mjs";
+import { connectRelay, serviceUrl } from "./protocol.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -240,7 +240,7 @@ function acquire(folder) {
 export function wireDesktop(child, { config, lockFolder, streams = process, logger }) {
   const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
-  let relay;
+  const relays = [];
   let release;
   let desktopExperimental = false;
   let desktopInitialized = false;
@@ -249,6 +249,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   let codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   let finished = false;
   let peerOnline = false;
+  const onlineRelays = new Map();
   const additions = [];
 
   function flush() {
@@ -284,24 +285,42 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
         release = acquire(lockFolder);
         if (!release) return;
       }
+      const routes = [{ kind: "primary", config }];
+      if (config.fallbackRelayUrl) {
+        const fallback = serviceUrl(config.fallbackRelayUrl);
+        if (fallback.protocol !== "wss:" || fallback.href === serviceUrl(config.relayUrl).href) {
+          throw new Error("公网备用中转须使用独立的 WSS 地址");
+        }
+        routes.push({ kind: "fallback", config: { ...config, relayUrl: config.fallbackRelayUrl, lanMode: false } });
+      }
       controller = createController({
-        send, deliver: (message, options) => relay?.deliver(message, options), experimental: desktopExperimental, sidebarHome: codexHome,
+        send, deliver: (message, options) => {
+          let delivered = false;
+          for (const relay of relays) delivered = relay.deliver(message, options) || delivered;
+          return delivered;
+        }, experimental: desktopExperimental, sidebarHome: codexHome,
         workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
       });
-      relay = connectRelay(config, (command) => {
+      const receive = (command) => {
         if (trace && typeof command?.method === "string") {
           streams.stderr.write(`手机 → ${diagnosticMethod(command.method)}\n`);
         }
         controller.receive(command);
-      }, (online) => {
-        if (online !== peerOnline) logger?.recordBridge(online ? "peer_online" : "peer_offline");
-        peerOnline = online;
-        controller.peerChanged(online);
-      }, logger?.recordRelay);
+      };
+      for (const route of routes) {
+        relays.push(connectRelay(route.config, receive, (online) => {
+          onlineRelays.set(route.kind, online);
+          const reachable = [...onlineRelays.values()].some(Boolean);
+          if (reachable !== peerOnline) logger?.recordBridge(reachable ? "peer_online" : "peer_offline");
+          peerOnline = reachable;
+          controller.peerChanged(reachable);
+        }, logger?.recordRelay));
+      }
       logger?.recordBridge("bridge_enabled");
     } catch {
+      for (const relay of relays.splice(0)) relay.close();
       controller?.close();
       controller = undefined;
       release?.();
@@ -348,7 +367,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     if (finished) return;
     finished = true;
     controller?.close();
-    relay?.close();
+    for (const relay of relays.splice(0)) relay.close();
     if (logger) {
       logger.recordBridge("bridge_closed");
       void logger.flush().finally(() => release?.());

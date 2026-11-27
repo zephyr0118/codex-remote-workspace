@@ -3,6 +3,7 @@ package local.codex.remote;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -52,6 +53,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private DesktopSidebar publishedSidebar;
     private JSONObject publishedSidebarJson;
     private Network defaultNetwork;
+    private boolean defaultWifi;
     private ConnectionConfig config;
     private EncryptedCache encryptedCache;
     private String homeError = "";
@@ -92,15 +94,33 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         ConnectivityManager connectivity = application.getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
             defaultNetwork = connectivity.getActiveNetwork();
+            NetworkCapabilities current = defaultNetwork == null ? null : connectivity.getNetworkCapabilities(defaultNetwork);
+            defaultWifi = current != null && current.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            link.onNetworkAvailable(defaultWifi);
             connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
                     boolean changed = !network.equals(defaultNetwork);
                     defaultNetwork = network;
-                    if (changed || link.state() == RemoteLink.State.RETRYING) link.onNetworkAvailable();
+                    if (changed || link.state() == RemoteLink.State.RETRYING) {
+                        defaultWifi = false;
+                        link.onNetworkAvailable(false);
+                    }
+                }
+
+                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                    if (!network.equals(defaultNetwork)) return;
+                    boolean wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                    if (wifi != defaultWifi) {
+                        defaultWifi = wifi;
+                        link.onNetworkAvailable(wifi);
+                    }
                 }
 
                 @Override public void onLost(Network network) {
-                    if (network.equals(defaultNetwork)) defaultNetwork = null;
+                    if (network.equals(defaultNetwork)) {
+                        defaultNetwork = null;
+                        defaultWifi = false;
+                    }
                 }
             }, main);
         }
@@ -127,30 +147,37 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         } else if (link.state() != RemoteLink.State.ONLINE) repository.reconnect();
     }
 
+    List<ConnectionConfig> pairings() { return ConnectionConfig.list(application); }
+
     void applyPairing(ConnectionConfig next) throws Exception {
-        next.save(application);
-        EncryptedCache cache = EncryptedCache.forPairing(application, next);
-        boolean changed = config == null || !config.samePairing(next);
-        config = next;
-        if (changed) {
-            if (encryptedCache != null && !encryptedCache.samePairing(cache)) encryptedCache.clear();
-            encryptedCache = cache;
-            setDraftCache(cache);
-            clearCachedState();
-            loadSidebarCache();
-        }
-        repository.connect(next);
-        if (link.state() == RemoteLink.State.REJECTED || link.state() == RemoteLink.State.RETRYING) repository.reconnect();
+        activatePairing(ConnectionConfig.upsert(application, next), false);
     }
 
-    void forgetPairing() {
-        ConnectionConfig.forget(application);
-        config = null;
-        if (encryptedCache != null) encryptedCache.clear();
-        encryptedCache = null;
-        setDraftCache(null);
-        clearCachedState();
-        repository.connect(null);
+    void activatePairing(String id) throws Exception {
+        activatePairing(ConnectionConfig.select(application, id), false);
+    }
+
+    void forgetPairing() throws Exception {
+        if (config == null) return;
+        activatePairing(ConnectionConfig.forget(application, config.id()), true);
+    }
+
+    private void activatePairing(ConnectionConfig next, boolean removePrevious) {
+        ConnectionConfig previous = config;
+        boolean changed = previous == null || next == null || !previous.samePairing(next);
+        if (changed) {
+            flush();
+            EncryptedCache replacement = next == null ? null : EncryptedCache.forPairing(application, next);
+            if (encryptedCache != null && (removePrevious || replacement != null && previous != null
+                && previous.id().equals(next.id()) && !encryptedCache.samePairing(replacement))) encryptedCache.clear();
+            config = next;
+            encryptedCache = replacement;
+            setDraftCache(replacement);
+            clearCachedState();
+            if (next != null) loadSidebarCache();
+        } else config = next;
+        repository.connect(next);
+        if (link.state() == RemoteLink.State.REJECTED || link.state() == RemoteLink.State.RETRYING) repository.reconnect();
     }
 
     private void clearCachedState() {

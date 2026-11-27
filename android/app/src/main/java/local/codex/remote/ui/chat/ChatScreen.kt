@@ -107,6 +107,7 @@ internal fun ChatScreen(
     viewModel: ChatViewModel,
     operations: SessionThreadActions,
     openRequest: Int,
+    openRequestId: String? = null,
     onConsumeRequest: () -> Unit,
     onBack: () -> Unit,
     onNewThread: () -> Unit,
@@ -200,10 +201,15 @@ internal fun ChatScreen(
         }
     }
 
-    LaunchedEffect(openRequest, state.pending.map { it.id }) {
+    LaunchedEffect(openRequest, openRequestId, state.pending.map { it.id }) {
         if (openRequest > 0 && state.pending.isNotEmpty()) {
-            openPending()
-            onConsumeRequest()
+            if (openRequestId == null) {
+                openPending()
+                onConsumeRequest()
+            } else if (state.pending.any { it.id == openRequestId }) {
+                openSheet(ChatOverlay.Approval(openRequestId))
+                onConsumeRequest()
+            }
         }
         val current = sheet as? ChatOverlay.Approval
         if (current != null && state.pending.none { it.id == current.id }) closeSheet()
