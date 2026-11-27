@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import "./bridge-logger.test.mjs";
 import "./workspace.test.mjs";
@@ -47,6 +48,42 @@ test("connects after the desktop's successful initialize response without a noti
     stdin.write('{"method":"initialized"}\n');
     assert.equal(connections, 1);
   } finally {
+    close();
+  }
+});
+
+test("a reopened desktop takes ownership once the previous bridge releases it", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-bridge-owner-test-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const lock = join(folder, "desktop-owner.lock");
+  await writeFile(lock, String(process.pid));
+  const original = globalThis.WebSocket;
+  let resolveConnection;
+  const connected = new Promise((resolve) => { resolveConnection = resolve; });
+  class TestSocket extends EventTarget {
+    constructor() { super(); resolveConnection(true); }
+    close() {}
+  }
+  globalThis.WebSocket = TestSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const stdin = new PassThrough();
+  const desktop = { stdin: new PassThrough(), stdout: new PassThrough() };
+  const close = wireDesktop(desktop, {
+    streams: { stdin, stdout: new PassThrough(), stderr: new PassThrough() },
+    lockFolder: folder,
+    config: { relayUrl: "wss://example.invalid", token: "synthetic-role-token-for-testing", key: randomBytes(32).toString("base64") },
+  });
+  const timeout = new AbortController();
+  try {
+    stdin.write('{"method":"initialized"}\n');
+    assert.equal(await Promise.race([connected, delay(20, false)]), false);
+    await rm(lock);
+    assert.equal(await Promise.race([connected, delay(4_000, false, { signal: timeout.signal })]), true);
+    assert.equal(await readFile(lock, "utf8"), String(process.pid));
+    await new Promise((resolve) => { stdin.once("end", resolve); stdin.end(); });
+    await assert.rejects(readFile(lock), { code: "ENOENT" });
+  } finally {
+    timeout.abort();
     close();
   }
 });

@@ -243,6 +243,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   let controller;
   const relays = [];
   let statusTimer;
+  let ownerRetryTimer;
   let release;
   let desktopExperimental = false;
   let desktopInitialized = false;
@@ -290,7 +291,13 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     try {
       if (lockFolder) {
         release = acquire(lockFolder);
-        if (!release) return;
+        if (!release) {
+          ownerRetryTimer ??= setTimeout(() => {
+            ownerRetryTimer = undefined;
+            enable();
+          }, 1_000).unref();
+          return;
+        }
       }
       const routes = [{ kind: "primary", config }];
       if (config.fallbackRelayUrl) {
@@ -376,10 +383,10 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     return consumed || (isolatedDiff && frame?.method === "turn/diff/updated");
   });
   child.stdin.on("error", () => {});
-  streams.stdin.on("end", () => child.stdin.end());
-  return () => {
+  function cleanup() {
     if (finished) return;
     finished = true;
+    clearTimeout(ownerRetryTimer);
     clearInterval(statusTimer);
     const statusFinished = relays.length ? publishStatus(false) : undefined;
     controller?.close();
@@ -392,7 +399,9 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
       clearTimeout(item.timer);
       item.reject(new Error("Codex 桌面连接已关闭"));
     }
-  };
+  }
+  streams.stdin.once("end", () => { child.stdin.end(); cleanup(); });
+  return cleanup;
 }
 
 function main() {
