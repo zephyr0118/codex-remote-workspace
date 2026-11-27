@@ -10,6 +10,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -23,6 +25,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
@@ -38,6 +41,7 @@ import com.google.zxing.client.android.Intents;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -53,28 +57,55 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     static final int PICK_FILE = 4;
     private static final int SCAN_PAIRING = 5;
     private static final int TAKE_PHOTO = 6;
+    private static final int IMPORT_PAIRING = 7;
     private static final int MAX_THREADS = 800;
     private static final int MAX_EVENTS_DURING_SYNC = 500;
     private static final int MAX_PAGES = 16;
+    private static final int RECENT_ROW_LIMIT = 80;
     private static final String SIDEBAR_CACHE = "sidebar-v1";
+    private static final String CREATE_PROJECT = "remote/project/create";
+    private static final String CREATE_PROJECT_RESULT = "remote/project/create/result";
     private static final Typeface ROW_BODY = Typeface.create("sans-serif", Typeface.NORMAL);
     private static final Typeface ROW_HEADING = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     Ui ui;
     final Handler main = new Handler(Looper.getMainLooper());
     RemoteLink link;
+    private ConnectivityManager connectivity;
+    private Network defaultNetwork;
+    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) {
+            if (destroyed) return;
+            boolean changed = !network.equals(defaultNetwork);
+            defaultNetwork = network;
+            if (changed || link.state() == RemoteLink.State.RETRYING) link.onNetworkAvailable();
+        }
+
+        @Override public void onLost(Network network) {
+            if (network.equals(defaultNetwork)) defaultNetwork = null;
+        }
+    };
     private ConnectionConfig config;
     private EncryptedCache encryptedCache;
+    private FrameLayout window;
     private LinearLayout root;
     private LinearLayout screen;
     private TextView health;
-    private TextView empty;
+    private TextView homeTitle;
+    private LinearLayout emptyPanel;
+    private TextView emptyTitle;
+    private TextView emptyDetail;
+    private TextView emptyAction;
     private TextView homeSubtitle;
     private TextView searchContents;
+    private HomeIcon clearSearch;
     private ListView homeList;
     private HomeAdapter homeAdapter;
-    private TextView[] tabs;
-    private int styledHomeTab = -1;
+    private FrameLayout navigationOverlay;
+    private ProjectNavigation navigation;
+    private View previousFocus;
+    private int previousFocusability;
+    private String navigationQuery = "";
     private final Map<String, JSONObject> projects = new LinkedHashMap<>();
     private final Map<String, JSONObject> threads = new LinkedHashMap<>();
     private final Map<String, CachedThread> cachedThreads = new LinkedHashMap<>();
@@ -82,27 +113,40 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     private final Map<String, JSONObject> sections = new LinkedHashMap<>();
     private final Map<String, String> statuses = new LinkedHashMap<>();
     private final Map<String, JSONObject> prompts = new LinkedHashMap<>();
+    private final Map<String, JSONObject> earlyProjectResults = new LinkedHashMap<>();
     private final Set<String> methods = new LinkedHashSet<>();
     private final Set<String> documentExtensions = new LinkedHashSet<>();
     private final Set<String> folded = new LinkedHashSet<>();
     private final Map<String, Boolean> folderExpansion = new LinkedHashMap<>();
-    private final Map<String, String> drafts = new LinkedHashMap<>();
+    private final DraftStore drafts = new DraftStore();
+    private final Set<String> openedThreads = new LinkedHashSet<>();
     private final List<JSONObject> duringSync = new ArrayList<>();
     private SharedPreferences uiPreferences;
     private String healthText = "";
     private String homeError = "";
+    private String archiveError = "";
     private String sidebarError = "";
     private String query = "";
     private String epoch = "";
+    private String selectedProject = "";
+    private String lastProject = "";
+    private String startingProject = "";
+    private String pendingProjectRequest = "";
+    private boolean requestingProject;
+    private LinearLayout projectRequestScreen;
+    private HomeView homeView = HomeView.RECENT;
     private long lastSequence;
-    private int tab;
     private int listGeneration;
+    private int archiveGeneration;
     private int catalogGeneration;
     private int connectGeneration;
     private int sidebarGeneration;
     private int firstRow;
     private int firstTop;
     private int documentLimit;
+    private int documentUploadLimit;
+    private int documentUploadBudget;
+    private int documentUploadChunk;
     private int attachmentCount = 1;
     private int attachmentBudget = 389_120;
     private CameraCapture camera;
@@ -111,6 +155,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     private boolean syncing;
     private boolean syncOverflow;
     private boolean loadingThreads;
+    private boolean loadingArchive;
     private boolean loadingSidebar;
     private boolean loadingSidebarCache;
     private boolean sidebarRefreshAgain;
@@ -125,6 +170,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     private JSONObject sidebarThreadSeed;
     ChatScreen chat;
 
+    private enum HomeView { RECENT, PROJECT, DESKTOP, ARCHIVE }
+
     @Override public void onCreate(Bundle restored) {
         super.onCreate(restored);
         ui = new Ui(this);
@@ -137,29 +184,52 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             }
         }
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        window = new FrameLayout(this);
+        window.setBackgroundColor(BG);
         root = ui.vertical();
         root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
+        window.addView(root, new FrameLayout.LayoutParams(-1, -1));
+        window.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 var keyboard = insets.getInsets(WindowInsets.Type.ime());
-                root.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
+                window.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
             } else {
-                root.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                window.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             }
             return insets;
         });
-        setContentView(root);
+        setContentView(window);
         link = new RemoteLink(this);
         config = ConnectionConfig.load(this);
+        if (restored != null && config != null) {
+            int destination = restored.getInt("home-view");
+            if (destination >= 0 && destination < HomeView.values().length) homeView = HomeView.values()[destination];
+            selectedProject = restored.getString("selected-project", "");
+            query = restored.getString("catalog-query", "");
+            if (restored.getInt("catalog-tab") == 3) {
+                homeView = HomeView.ARCHIVE;
+                selectedProject = "";
+            }
+            pendingProjectRequest = restored.getString("pending-project-request", "");
+            requestingProject = !pendingProjectRequest.isEmpty();
+            if (requestingProject) main.postDelayed(projectTimeout, 150_000);
+        }
         showHome();
         loadSidebarCache();
         link.connect(config);
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            defaultNetwork = connectivity.getActiveNetwork();
+            connectivity.registerDefaultNetworkCallback(networkCallback, main);
+        }
     }
 
     @Override protected void onDestroy() {
         destroyed = true;
+        if (connectivity != null) connectivity.unregisterNetworkCallback(networkCallback);
+        drafts.flush();
         saveSidebarCache();
         if (chat != null) chat.close();
         link.close();
@@ -167,23 +237,45 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         super.onDestroy();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        link.onForegroundResume();
+    }
+
     @Override protected void onStop() {
+        drafts.flush();
         saveSidebarCache();
         if (chat != null) chat.flushCache();
         super.onStop();
     }
 
     @Override public void onBackPressed() {
-        if (chat != null) showHome();
+        if (navigation != null) closeNavigation();
+        else if (chat != null) {
+            if (!chat.backToConversation()) showHome();
+        }
+        else if (homeView != HomeView.RECENT || !query.isEmpty()) navigate(HomeView.RECENT, "");
         else super.onBackPressed();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("home-view", homeView.ordinal());
+        state.putString("selected-project", selectedProject);
+        state.putString("catalog-query", query);
+        state.putString("pending-project-request", pendingProjectRequest);
+        super.onSaveInstanceState(state);
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == IMPORT_PAIRING) {
+            if (result == RESULT_OK && data != null && data.getData() != null) importPairing(data.getData());
+            return;
+        }
         if (request == TAKE_PHOTO) {
             Uri captured = camera.resolve(result == RESULT_OK);
             if (captured != null && chat != null && chat.threadId.equals(photoThread)) {
-                chat.attach(List.of(captured), true, () -> camera.cleanup(captured));
+                chat.attach(Collections.singletonList(captured), true, () -> camera.cleanup(captured));
             } else if (captured != null) camera.cleanup(captured);
             photoThread = "";
             return;
@@ -236,6 +328,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             syncing = false;
             duringSync.clear();
             loadingThreads = false;
+            loadingArchive = false;
+            archivedLoaded = false;
             loadingSidebar = false;
             sidebarRefreshAgain = false;
             sidebarVerified = false;
@@ -307,11 +401,20 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         sidebarHasThreadMetadata = sidebar != null && sidebar.optBoolean("threadMetadata");
         documentExtensions.clear();
         documentLimit = 0;
+        documentUploadLimit = documentUploadBudget = documentUploadChunk = 0;
         attachmentCount = 1;
         attachmentBudget = 389_120;
         JSONObject documents = features == null ? null : features.optJSONObject("documentAttachments");
         if (documents == null) return;
         documentLimit = Math.max(0, Math.min(389_120, documents.optInt("maxBytes")));
+        int uploadBudget = Math.max(0, Math.min(64 * 1024 * 1024, documents.optInt("uploadMaxTotalBytes")));
+        int uploadLimit = Math.max(0, Math.min(Math.min(uploadBudget, 32 * 1024 * 1024), documents.optInt("uploadMaxBytes")));
+        int uploadChunk = Math.max(0, Math.min(Math.min(uploadLimit, 256 * 1024), documents.optInt("uploadChunkBytes")));
+        if (uploadChunk > 0) {
+            documentUploadLimit = uploadLimit;
+            documentUploadBudget = uploadBudget;
+            documentUploadChunk = uploadChunk;
+        }
         if (documents.optBoolean("multiple")) {
             attachmentCount = Math.max(1, Math.min(6, documents.optInt("maxCount", 1)));
             attachmentBudget = Math.max(1, Math.min(409_600, documents.optInt("maxCombinedBytes", 389_120)));
@@ -388,6 +491,10 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         }
         JSONObject params = frame.optJSONObject("params");
         if (params == null) return;
+        if (method.equals(CREATE_PROJECT_RESULT)) {
+            projectCreated(params);
+            return;
+        }
         String thread = Json.string(params, "threadId");
         if (method.equals("thread/started")) {
             JSONObject nativeThread = params.optJSONObject("thread");
@@ -421,10 +528,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             }
             requestSidebarRefresh();
         } else if (method.equals("thread/archived") || method.equals("thread/unarchived")) {
-            archivedLoaded = false;
-            if (method.equals("thread/unarchived")) archive.remove(thread);
-            if (tab == 3 || !sidebarHasThreadMetadata) scheduleHomeRefresh();
-            else requestSidebarRefresh();
+            JSONObject metadata = params.optJSONObject("thread");
+            archiveChanged(Json.first(thread, Json.string(metadata, "id")), metadata, method.equals("thread/archived"));
         } else if (method.equals("thread/project/updated") || method.equals("thread/section/changed")) {
             if (sidebarHasThreadMetadata) requestSidebarRefresh();
             else scheduleHomeRefresh();
@@ -457,11 +562,44 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     String eventEpoch() { return epoch; }
     long eventSequence() { return lastSequence; }
     boolean isArchived(String thread) { return archive.containsKey(thread); }
+
+    void archiveChanged(JSONObject thread, boolean archived) {
+        archiveChanged(Json.string(thread, "id"), thread, archived);
+    }
+
+    private void archiveChanged(String id, JSONObject metadata, boolean archived) {
+        if (id.isEmpty()) return;
+        archivedLoaded = false;
+        loadingArchive = false;
+        archiveError = "";
+        archiveGeneration++;
+        if (archived) {
+            JSONObject known = threads.remove(id);
+            if (known == null) known = metadata;
+            if (known == null && desktopSidebar != null) {
+                DesktopSidebar.Thread leaf = desktopSidebar.thread(id);
+                if (leaf != null) known = Json.of("id", id, "name", leaf.label(), "projectId", leaf.projectId());
+            }
+            archive.putIfAbsent(id, known == null ? Json.of("id", id) : known);
+            openedThreads.remove(id);
+        } else {
+            JSONObject restored = archive.remove(id);
+            if (metadata != null) restored = metadata;
+            if (restored != null && id.equals(Json.string(restored, "id"))) appendThread(restored);
+        }
+        if (homeView == HomeView.ARCHIVE || !sidebarHasThreadMetadata) scheduleHomeRefresh();
+        else requestSidebarRefresh();
+        queueHome();
+    }
     boolean isPinned(String thread) { return desktopSidebar != null && desktopSidebar.isPinned(thread); }
     int documentLimit() { return documentExtensions.isEmpty() ? 0 : documentLimit; }
+    int documentUploadLimit() { return documentExtensions.isEmpty() ? 0 : documentUploadLimit; }
+    int documentUploadBudget() { return documentExtensions.isEmpty() ? 0 : documentUploadBudget; }
+    int documentUploadChunk() { return documentExtensions.isEmpty() ? 0 : documentUploadChunk; }
     int attachmentCount() { return attachmentCount; }
     int attachmentBudget() { return attachmentBudget; }
     Set<String> documentExtensions() { return new LinkedHashSet<>(documentExtensions); }
+    void rememberDraft(String id, String text) { drafts.remember(id, text); }
     String status(String thread) {
         String latest = statuses.getOrDefault(thread, "");
         if (!latest.isEmpty()) return latest;
@@ -479,74 +617,89 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     }
 
     void queueHome() {
-        if (chat != null || homeAdapter == null || renderQueued) return;
+        if (((chat != null || homeAdapter == null) && navigation == null) || renderQueued) return;
         renderQueued = true;
         main.postDelayed(() -> {
             renderQueued = false;
             renderHome();
+            updateNavigation();
         }, 90);
     }
 
     private void showHome() {
         if (chat != null) {
-            drafts.put(chat.threadId, chat.draft());
-            while (drafts.size() > 20) drafts.remove(drafts.keySet().iterator().next());
             chat.close();
             chat = null;
             sidebarThreadSeed = null;
         }
+        closeNavigation();
         root.removeAllViews();
         screen = ui.vertical();
+        screen.setFocusableInTouchMode(true);
         root.addView(screen, new LinearLayout.LayoutParams(-1, -1));
         LinearLayout header = ui.horizontal();
-        ui.inset(header, 20, 10, 14, 10);
-        TextView brand = ui.bold("会话", 26, TEXT);
-        brand.setMaxLines(1);
-        brand.setEllipsize(TextUtils.TruncateAt.END);
-        if (Build.VERSION.SDK_INT >= 28) brand.setAccessibilityHeading(true);
-        header.addView(brand, ui.weight());
+        ui.inset(header, 9, 7, 12, 9);
+        header.addView(ProjectNavigation.iconButton(this, HomeIcon.Kind.MENU, "打开导航", false, this::openNavigation));
+        ui.hgap(header, 6);
+        LinearLayout heading = ui.vertical();
+        homeTitle = ui.bold("最近会话", 23, TEXT);
+        homeTitle.setMaxLines(1);
+        homeTitle.setEllipsize(TextUtils.TruncateAt.END);
+        if (Build.VERSION.SDK_INT >= 28) homeTitle.setAccessibilityHeading(true);
+        heading.addView(homeTitle, ui.whole());
         health = ui.bold("", 12, MUTED);
-        health.setGravity(Gravity.CENTER);
-        health.setMinHeight(ui.dp(48));
-        health.setMinWidth(ui.dp(48));
-        health.setMaxWidth(ui.dp(112));
+        ui.inset(health, 0, 4, 0, 0);
         health.setSingleLine(true);
         health.setEllipsize(TextUtils.TruncateAt.END);
-        ui.inset(health, 9, 3, 9, 3);
-        health.setFocusable(true);
-        health.setBackground(ui.ripple(Color.TRANSPARENT, 22));
-        health.setOnClickListener(view -> pairing());
         health.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        header.addView(health, ui.stand());
-        addHeaderIcon(header, HomeIcon.Kind.REFRESH, "刷新桌面目录", false, () -> {
-            if (link.state() == RemoteLink.State.ONLINE) {
-                refreshHome();
-                refreshPending();
-            } else {
-                link.forceReconnect();
-            }
-        });
-        ui.hgap(header, 4);
-        addHeaderIcon(header, HomeIcon.Kind.PLUS, "新建会话", true, this::createThread);
+        heading.addView(health, ui.whole());
+        header.addView(heading, ui.weight());
+        if (homeView == HomeView.PROJECT) {
+            header.addView(ProjectNavigation.iconButton(this, HomeIcon.Kind.MORE, "管理项目", false, this::projectActions));
+        } else {
+            header.addView(ProjectNavigation.iconButton(this, HomeIcon.Kind.COMPUTER, "管理电脑连接", false, this::pairing));
+        }
+        if (homeView != HomeView.ARCHIVE) {
+            ui.hgap(header, 4);
+            header.addView(ProjectNavigation.iconButton(this, HomeIcon.Kind.COMPOSE, "新建会话", true, this::createThread));
+        }
         screen.addView(header, ui.whole());
 
         LinearLayout searchLine = ui.horizontal();
         searchLine.setBackground(ui.shape(PANEL, 15, LINE));
         LinearLayout.LayoutParams searchLayout = ui.whole();
-        searchLayout.setMargins(ui.dp(16), 0, ui.dp(16), ui.dp(12));
+        searchLayout.setMargins(ui.dp(16), 0, ui.dp(16), ui.dp(5));
         HomeIcon magnifier = new HomeIcon(this, ui.dp(17));
         magnifier.show(HomeIcon.Kind.SEARCH, MUTED);
         searchLine.addView(magnifier, new LinearLayout.LayoutParams(ui.dp(38), ui.dp(48)));
-        EditText search = ui.input("搜索项目或会话", 1);
-        search.setContentDescription("搜索项目、目录或会话");
+        String searchHint = switch (homeView) {
+            case PROJECT -> "搜索本项目的会话";
+            case ARCHIVE -> "搜索已归档会话";
+            default -> "搜索项目或会话";
+        };
+        EditText search = ui.input(searchHint, 1);
+        search.setContentDescription(searchHint);
         search.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         search.setBackground(null);
         ui.inset(search, 0, 8, 8, 8);
         search.setOnFocusChangeListener((view, focused) ->
             searchLine.setBackground(ui.shape(PANEL, 15, focused ? ACCENT : LINE)));
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setOnEditorActionListener((editor, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
+            dismissKeyboard();
+            return true;
+        });
         search.setText(query);
-        watch(search, value -> { query = value; queueHome(); });
+        watch(search, value -> {
+            query = value;
+            if (homeList != null) homeList.setSelection(0);
+            queueHome();
+        });
         searchLine.addView(search, ui.weight());
+        clearSearch = ProjectNavigation.iconButton(this, HomeIcon.Kind.CLOSE, "清空搜索", false,
+            () -> search.setText(""));
+        searchLine.addView(clearSearch);
         searchContents = ui.bold("查内容", 13, ACCENT);
         searchContents.setContentDescription("在电脑上搜索会话内容");
         searchContents.setGravity(Gravity.CENTER);
@@ -569,76 +722,177 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         homeList.setDrawSelectorOnTop(true);
         homeList.setSelector(ui.ripple(Color.TRANSPARENT, 14));
         ui.inset(homeList, 10, 0, 10, 8);
-        homeAdapter = new HomeAdapter();
-        homeList.setAdapter(homeAdapter);
-        homeList.setOnItemClickListener((parent, view, position, id) -> select(homeAdapter.rows.get(position)));
+        HomeAdapter adapter = new HomeAdapter();
+        homeAdapter = adapter;
+        homeList.setAdapter(adapter);
+        homeList.setOnItemClickListener((parent, view, position, id) -> {
+            if (parent == homeList && position >= 0 && position < adapter.getCount() && adapter.getItemId(position) == id) {
+                select(adapter.getItem(position));
+            }
+        });
         results.addView(homeList, new FrameLayout.LayoutParams(-1, -1));
-        empty = ui.text("", 15, MUTED);
-        empty.setGravity(Gravity.CENTER);
-        ui.inset(empty, 28, 20, 28, 20);
-        results.addView(empty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        emptyPanel = ui.vertical();
+        emptyPanel.setGravity(Gravity.CENTER_HORIZONTAL);
+        ui.inset(emptyPanel, 30, 16, 30, 16);
+        emptyTitle = ui.bold("", 20, TEXT);
+        emptyTitle.setGravity(Gravity.CENTER);
+        emptyPanel.addView(emptyTitle, ui.whole());
+        ui.gap(emptyPanel, 9);
+        emptyDetail = ui.text("", 14, MUTED);
+        emptyDetail.setGravity(Gravity.CENTER);
+        emptyPanel.addView(emptyDetail, ui.whole());
+        ui.gap(emptyPanel, 15);
+        emptyAction = ui.button("连接电脑", true, this::pairing);
+        emptyPanel.addView(emptyAction, ui.stand());
+        results.addView(emptyPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
         screen.addView(results, ui.fill());
-        attachHomeFilters();
+        screen.requestFocus();
         updateHealth();
         renderHome();
         homeList.setSelectionFromTop(firstRow, firstTop);
     }
 
-    private void addHeaderIcon(LinearLayout header, HomeIcon.Kind kind, String label, boolean primary, Runnable action) {
-        HomeIcon icon = new HomeIcon(this, ui.dp(22));
-        icon.show(kind, primary ? INK : TEXT);
-        icon.setContentDescription(label);
-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        icon.setFocusable(true);
-        icon.setBackground(ui.ripple(primary ? ACCENT : Color.TRANSPARENT, 24));
-        icon.setOnClickListener(view -> action.run());
-        header.addView(icon, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-    }
-
-    private void attachHomeFilters() {
-        View border = new View(this);
-        border.setBackgroundColor(LINE);
-        screen.addView(border, new LinearLayout.LayoutParams(-1, ui.dp(1)));
-        LinearLayout filters = ui.horizontal();
-        filters.setBackgroundColor(BG);
-        ui.inset(filters, 14, 5, 14, 6);
-        String[] options = {"全部", "运行中", "待处理", "归档"};
-        tabs = new TextView[options.length];
-        styledHomeTab = -1;
-        for (int i = 0; i < options.length; i++) {
-            int selected = i;
-            TextView filter = ui.bold(options[i], 13, MUTED);
-            filter.setGravity(Gravity.CENTER);
-            filter.setMinHeight(ui.dp(48));
-            filter.setMaxLines(1);
-            filter.setEllipsize(TextUtils.TruncateAt.END);
-            filter.setFocusable(true);
-            filter.setOnClickListener(view -> {
-                tab = selected;
-                firstRow = firstTop = 0;
-                if (tab == 3 && !archivedLoaded && ready()) refreshHome();
-                renderHome();
-                homeList.setSelection(0);
-            });
-            tabs[i] = filter;
-            filters.addView(filter, ui.weight());
-            if (i + 1 < options.length) ui.hgap(filters, 5);
-        }
-        screen.addView(filters, ui.whole());
-    }
-
     private void updateHealth() {
         if (health != null) {
-            String connection = config == null ? "连接电脑" : Json.first(healthText, "正在连接…");
-            health.setText(connection);
-            health.setContentDescription(config == null ? connection : connection + "，管理连接");
+            health.setText(connectionLabel());
             health.setTextColor(ready() ? ACCENT : MUTED);
         }
         if (chat != null) chat.statusChanged();
+        updateNavigation();
+    }
+
+    private String connectionLabel() {
+        return config == null ? "尚未连接电脑" : Json.first(healthText, "正在连接…");
+    }
+
+    private void refreshConnection() {
+        if (config == null) {
+            pairing();
+        } else if (ready()) {
+            catalogsLoaded = false;
+            refreshHome();
+            refreshPending();
+        } else if (link.state() != RemoteLink.State.ONLINE) {
+            link.forceReconnect();
+        }
+    }
+
+    void openNavigation() {
+        if (navigation != null || window == null) return;
+        previousFocus = getCurrentFocus();
+        dismissKeyboard();
+        navigationQuery = "";
+        navigationOverlay = new FrameLayout(this);
+        View scrim = new View(this);
+        scrim.setBackgroundColor(0x75171822);
+        scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        scrim.setOnClickListener(click -> closeNavigation());
+        navigationOverlay.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+        navigation = new ProjectNavigation(this, this::closeNavigation, () -> {
+            closeNavigation();
+            if (chat == null) createThread();
+            else startChatFromProject(chat.projectId());
+        }, () -> {
+            closeNavigation();
+            pairing();
+        }, this::refreshConnection, term -> {
+            navigationQuery = term.trim().toLowerCase(Locale.ROOT);
+            updateNavigation();
+        });
+        int available = window.getWidth() - window.getPaddingStart() - window.getPaddingEnd();
+        int width = Math.min(ui.dp(348), Math.max(ui.dp(220), available - ui.dp(36)));
+        navigationOverlay.addView(navigation.view, new FrameLayout.LayoutParams(width, -1, Gravity.START));
+        previousFocusability = root.getDescendantFocusability();
+        root.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        window.addView(navigationOverlay, new FrameLayout.LayoutParams(-1, -1));
+        navigation.view.requestFocus();
+        updateNavigation();
+    }
+
+    private void closeNavigation() {
+        if (navigation == null) return;
+        dismissKeyboard();
+        window.removeView(navigationOverlay);
+        navigationOverlay = null;
+        navigation = null;
+        root.setDescendantFocusability(previousFocusability);
+        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (previousFocus != null && previousFocus.isAttachedToWindow() && !(previousFocus instanceof EditText)) {
+            previousFocus.requestFocus();
+        }
+        previousFocus = null;
+    }
+
+    private void navigate(HomeView destination, String project) {
+        closeNavigation();
+        if (homeView != destination || !selectedProject.equals(project) || !query.isEmpty()) {
+            firstRow = firstTop = 0;
+            query = "";
+        }
+        homeView = destination;
+        selectedProject = project;
+        if (!project.isEmpty()) lastProject = project;
+        dismissKeyboard();
+        if (destination == HomeView.ARCHIVE && !archivedLoaded && !loadingArchive) refreshArchive();
+        showHome();
+    }
+
+    private void updateNavigation() {
+        if (navigation == null) return;
+        List<ProjectNavigation.Entry> rows = new ArrayList<>();
+        boolean search = !navigationQuery.isEmpty();
+        if (!search) {
+            rows.add(new ProjectNavigation.Entry("recent", "最近会话", "", HomeIcon.Kind.CLOCK,
+                chat == null && homeView == HomeView.RECENT, () -> navigate(HomeView.RECENT, "")));
+            rows.add(new ProjectNavigation.Entry("directory", "桌面目录", "", HomeIcon.Kind.STACK,
+                chat == null && homeView == HomeView.DESKTOP, () -> navigate(HomeView.DESKTOP, "")));
+            if (config != null) {
+                rows.add(new ProjectNavigation.Entry("archive", "已归档会话", "", HomeIcon.Kind.ARCHIVE,
+                    chat == null && homeView == HomeView.ARCHIVE, () -> navigate(HomeView.ARCHIVE, "")));
+            }
+            rows.add(ProjectNavigation.Entry.heading("projects", "电脑项目"));
+            if (supports(CREATE_PROJECT)) {
+                rows.add(new ProjectNavigation.Entry("new-project", "新增项目", "", HomeIcon.Kind.PLUS, false, () -> {
+                    closeNavigation();
+                    createProject();
+                }));
+            }
+        }
+        List<JSONObject> catalog = projectChoices();
+        int matching = 0;
+        for (JSONObject project : catalog) {
+            String id = Json.string(project, "id");
+            String label = Json.first(Json.string(project, "name"), "未命名项目");
+            if (!matches(navigationQuery, label, ProjectNavigation.firstRoot(project))) continue;
+            rows.add(new ProjectNavigation.Entry("project:" + id, label, "", HomeIcon.Kind.FOLDER,
+                id.equals(chat == null ? selectedProject : chat.projectId()),
+                () -> navigate(HomeView.PROJECT, id)));
+            matching++;
+        }
+        if (!search && matching == 0 && !supports(CREATE_PROJECT)) {
+            rows.add(ProjectNavigation.Entry.heading("no-projects", ready() ? "暂无可用的电脑项目" : "连接电脑后显示项目"));
+        }
+        List<HomeRow> recent = flatRows(navigationQuery, "", search ? 45 : 6, false, pendingCounts());
+        if (!recent.isEmpty()) {
+            rows.add(ProjectNavigation.Entry.heading("recent-shortcuts", search ? "匹配的会话" : "继续会话"));
+            for (HomeRow row : recent) {
+                String id = Json.string(row.thread, "id");
+                String detail = Json.first(conversationState(row), row.subtitle);
+                rows.add(new ProjectNavigation.Entry("continue:" + id, row.title, detail, HomeIcon.Kind.CHAT,
+                    chat != null && chat.threadId.equals(id), () -> { closeNavigation(); select(row); }));
+            }
+        }
+        if (rows.isEmpty()) rows.add(ProjectNavigation.Entry.heading("no-matches", "没有匹配的项目或会话"));
+        String action = (chat == null ? homeView == HomeView.PROJECT : !chat.projectId().isEmpty())
+            ? "在项目中新建会话" : "新建会话";
+        String connection = config == null ? "连接电脑" : requestingProject ? "等待电脑选择文件夹" : connectionLabel();
+        navigation.update(rows, connection, ready(), action);
     }
 
     private void pairing() {
         LinearLayout fields = ui.vertical();
+        fields.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         ui.inset(fields, 22, 10, 22, 12);
         TextView intro = ui.text("扫描电脑上的配对码，或手动填写连接资料。", 14, MUTED);
         fields.addView(intro, ui.whole());
@@ -646,8 +900,10 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         TextView scan = ui.button("扫码连接", true, () -> {});
         fields.addView(scan, ui.whole());
         ui.gap(fields, 12);
-        EditText address = ui.input("中转地址（HTTPS 或 WSS）", 1);
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText address = ui.input("中转地址（HTTPS / WSS / 局域网 WS）", 1);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        TextView mode = ui.text("", 12, ACCENT);
+        ConnectionConfig[] importedConfig = {config};
         EditText token = ui.input("手机配对令牌", 1);
         token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         EditText secret = ui.input("端到端配对密钥", 1);
@@ -658,20 +914,43 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             secret.setText(config.encodedKey());
         }
         for (EditText child : new EditText[]{address, token, secret}) {
+            child.setImeOptions(child.getImeOptions() | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             fields.addView(child, ui.whole());
+            if (child == address) fields.addView(mode, ui.whole());
             ui.gap(fields, 8);
         }
-        fields.addView(ui.button("粘贴配对信息", false, () -> {
+        Runnable updateMode = () -> {
+            String value = address.getText().toString().trim();
+            try {
+                RelayEndpoint endpoint = RelayEndpoint.parse(value, BuildConfig.DEBUG, usesImportedLanMode(value, importedConfig[0]));
+                mode.setText(switch (endpoint.mode()) {
+                    case LAN -> "局域网 · 端到端加密";
+                    case TLS -> "TLS · 端到端加密";
+                    case DEBUG_PREVIEW -> "设备调试预览";
+                });
+            } catch (IllegalArgumentException invalid) {
+                mode.setText("公网使用 WSS，局域网支持私网 WS。");
+            }
+        };
+        watch(address, ignored -> updateMode.run());
+        updateMode.run();
+        LinearLayout importActions = ui.horizontal();
+        importActions.addView(ui.button("粘贴配对信息", false, () -> {
             ClipboardManager clipboard = getSystemService(ClipboardManager.class);
             try {
                 var clip = clipboard == null ? null : clipboard.getPrimaryClip();
                 if (clip == null || clip.getItemCount() == 0) throw new IllegalArgumentException("剪贴板没有配对信息。");
                 ConnectionConfig imported = ConnectionConfig.fromPairingText(clip.getItemAt(0).coerceToText(this));
+                importedConfig[0] = imported;
                 address.setText(imported.endpoint);
                 token.setText(imported.token);
                 secret.setText(imported.encodedKey());
             } catch (IllegalArgumentException invalid) { toast(invalid.getMessage()); }
-        }), ui.whole());
+        }), ui.weight());
+        ui.hgap(importActions, 8);
+        TextView importFile = ui.button("从文件导入", false, () -> {});
+        importActions.addView(importFile, ui.weight());
+        fields.addView(importActions, ui.whole());
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(fields);
@@ -680,6 +959,16 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (config != null) builder.setNeutralButton("解除本机配对", (dialog, which) -> clearPairing());
         AlertDialog dialog = builder.create();
         dialog.show();
+        importFile.setOnClickListener(button -> {
+            try {
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/json");
+                startActivityForResult(picker, IMPORT_PAIRING);
+                dialog.dismiss();
+            } catch (RuntimeException unavailable) {
+                toast("暂时无法打开文件选择器，可扫描配对码。");
+            }
+        });
         scan.setOnClickListener(button -> {
             if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
                 toast("这台设备没有可用的摄像头。");
@@ -703,7 +992,9 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
             try {
-                ConnectionConfig newConfig = new ConnectionConfig(address.getText().toString(), token.getText().toString(), secret.getText().toString());
+                String value = address.getText().toString().trim();
+                ConnectionConfig newConfig = new ConnectionConfig(value, token.getText().toString(), secret.getText().toString(),
+                    usesImportedLanMode(value, importedConfig[0]));
                 applyPairing(newConfig);
                 dialog.dismiss();
             } catch (IllegalArgumentException invalid) {
@@ -714,12 +1005,47 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         });
     }
 
+    private static boolean usesImportedLanMode(String address, ConnectionConfig imported) {
+        return imported != null && imported.isLanEndpoint() && imported.endpoint.equals(address);
+    }
+
+    private void importPairing(Uri uri) {
+        ConnectionConfig previous = config;
+        Thread reader = new Thread(() -> {
+            try (var input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IllegalArgumentException();
+                byte[] content = new byte[4097];
+                int size = 0;
+                while (size < content.length) {
+                    int count = input.read(content, size, content.length - size);
+                    if (count <= 0) break;
+                    size += count;
+                }
+                if (size >= content.length) throw new IllegalArgumentException();
+                String text = new String(content, 0, size, StandardCharsets.UTF_8);
+                if (text.startsWith("\uFEFF")) text = text.substring(1);
+                ConnectionConfig imported = ConnectionConfig.fromPairingText(text);
+                main.post(() -> {
+                    if (destroyed || config != previous) return;
+                    try { applyPairing(imported); }
+                    catch (Exception unavailable) { toast("配对信息无法写入本机安全存储。"); }
+                });
+            } catch (Exception invalid) {
+                main.post(() -> {
+                    if (!destroyed && config == previous) toast("无法读取配对文件。请选择电脑生成的 pairing-phone.json。");
+                });
+            }
+        }, "codex-pairing-import");
+        reader.start();
+    }
+
     private void applyPairing(ConnectionConfig newConfig) throws Exception {
         newConfig.save(this);
         EncryptedCache next = EncryptedCache.forPairing(this, newConfig);
         if (encryptedCache == null || !encryptedCache.samePairing(next)) {
             if (encryptedCache != null) encryptedCache.clear();
             encryptedCache = next;
+            setDraftCache(next);
             clearCachedState();
             loadSidebarCache();
         }
@@ -735,6 +1061,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 config = null;
                 if (encryptedCache != null) encryptedCache.clear();
                 encryptedCache = null;
+                setDraftCache(null);
                 clearCachedState();
                 link.connect(null);
             }).show();
@@ -746,7 +1073,15 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         projects.clear();
         sections.clear();
         archive.clear();
-        drafts.clear();
+        openedThreads.clear();
+        selectedProject = lastProject = startingProject = pendingProjectRequest = "";
+        requestingProject = false;
+        earlyProjectResults.clear();
+        projectRequestScreen = null;
+        main.removeCallbacks(projectTimeout);
+        homeView = HomeView.RECENT;
+        query = "";
+        firstTop = firstRow = 0;
         statuses.clear();
         prompts.clear();
         methods.clear();
@@ -756,10 +1091,13 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         syncing = false;
         connectGeneration++;
         homeError = "";
+        archiveError = "";
         sidebarError = "";
         epoch = "";
         lastSequence = 0;
         archivedLoaded = false;
+        loadingArchive = false;
+        loadingThreads = false;
         desktopSidebar = null;
         loadingSidebar = false;
         loadingSidebarCache = false;
@@ -771,6 +1109,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         folded.clear();
         uiPreferences.edit().remove("desktop-expansion").remove("folded").apply();
         listGeneration++;
+        archiveGeneration++;
         catalogGeneration++;
         sidebarGeneration++;
         main.removeCallbacks(delayedRefresh);
@@ -779,13 +1118,16 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (chat != null) {
             chat.close();
             chat = null;
-            showHome();
         }
+        showHome();
         queueHome();
     }
 
     private void loadSidebarCache() {
-        if (encryptedCache == null && config != null) encryptedCache = EncryptedCache.forPairing(this, config);
+        if (encryptedCache == null && config != null) {
+            encryptedCache = EncryptedCache.forPairing(this, config);
+            setDraftCache(encryptedCache);
+        }
         EncryptedCache cache = encryptedCache;
         if (cache == null) return;
         loadingSidebarCache = true;
@@ -807,6 +1149,12 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             }
             queueHome();
             refreshSidebar();
+        });
+    }
+
+    private void setDraftCache(EncryptedCache cache) {
+        drafts.setCache(cache, () -> {
+            if (!destroyed && chat != null) chat.restoreDraft(drafts.get(chat.threadId));
         });
     }
 
@@ -858,17 +1206,26 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (!ready()) return;
         refreshSidebar();
         boolean nativeMetadata = supports(DesktopSidebar.GET) && sidebarHasThreadMetadata;
-        if (tab != 3 && (!nativeMetadata || !catalogsLoaded)) {
+        if (!nativeMetadata || !catalogsLoaded) {
             int generation = ++catalogGeneration;
             catalogsLoaded = true;
             if (supports("project/list")) listCatalog("project/list", projects, "", generation, 0);
             if (supports("threadSection/list")) listCatalog("threadSection/list", sections, "", generation, 0);
             else if (supports("thread/section/list")) listCatalog("thread/section/list", sections, "", generation, 0);
         }
-        if (tab == 3 || !nativeMetadata) {
+        if (homeView == HomeView.ARCHIVE) refreshArchive();
+        if (!nativeMetadata && supports("thread/list")) {
             loadingThreads = true;
-            listThreads("", tab == 3, ++listGeneration, 0, new LinkedHashMap<>());
+            listThreads("", false, ++listGeneration, connectGeneration, 0, new LinkedHashMap<>());
         }
+        queueHome();
+    }
+
+    private void refreshArchive() {
+        if (!ready() || !supports("thread/list")) return;
+        loadingArchive = true;
+        archiveError = "";
+        listThreads("", true, ++archiveGeneration, connectGeneration, 0, new LinkedHashMap<>());
         queueHome();
     }
 
@@ -933,7 +1290,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         JSONObject args = cursor.isEmpty() ? Json.of("limit", 80) : Json.of("limit", 80, "cursor", cursor);
         call(method, args, (response, error) -> {
             if (generation != catalogGeneration) return;
-            if (error != null) {
+            if (error != null || response == null) {
                 catalogsLoaded = false;
                 return;
             }
@@ -948,20 +1305,28 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         });
     }
 
-    private void listThreads(String cursor, boolean archived, int generation, int page, Map<String, JSONObject> collected) {
+    private void listThreads(String cursor, boolean archived, int generation, int connection, int page,
+                             Map<String, JSONObject> collected) {
         JSONObject args = cursor.isEmpty()
             ? Json.of("limit", 80, "archived", archived)
             : Json.of("limit", 80, "archived", archived, "cursor", cursor);
         call("thread/list", args, (response, error) -> {
-            if (generation != listGeneration) return;
-            if (error != null) {
-                loadingThreads = false;
-                homeError = error;
+            if (generation != (archived ? archiveGeneration : listGeneration) || connection != connectGeneration) return;
+            JSONArray data = response == null ? null : response.optJSONArray("data");
+            if (error != null || data == null) {
+                String failure = Json.first(error, "电脑返回的会话列表格式无效。");
+                if (archived) {
+                    loadingArchive = false;
+                    archiveError = failure;
+                } else {
+                    loadingThreads = false;
+                    homeError = failure;
+                }
                 queueHome();
                 return;
             }
             boolean cacheChanged = false;
-            for (JSONObject entry : Json.rows(response.optJSONArray("data"))) {
+            for (JSONObject entry : Json.rows(data)) {
                 String id = Json.string(entry, "id");
                 if (!id.isEmpty()) {
                     collected.put(id, entry);
@@ -973,24 +1338,32 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             }
             if (cacheChanged) persistSidebarSoon();
             Map<String, JSONObject> target = archived ? archive : threads;
-            target.clear();
-            target.putAll(collected);
-            homeError = "";
-            if (archived) archivedLoaded = true;
             String next = Json.string(response, "nextCursor");
-            boolean more = !next.isEmpty() && page + 1 < MAX_PAGES && collected.size() < MAX_THREADS;
-            loadingThreads = more;
+            boolean more = !next.isEmpty() && !next.equals(cursor) && page + 1 < MAX_PAGES && collected.size() < MAX_THREADS;
+            if (!archived || !more) target.clear();
+            target.putAll(collected);
+            if (archived) {
+                archiveError = "";
+                archivedLoaded = !more;
+                loadingArchive = more;
+            } else {
+                homeError = "";
+                loadingThreads = more;
+            }
             queueHome();
-            if (more) listThreads(next, archived, generation, page + 1, collected);
+            if (more) listThreads(next, archived, generation, connection, page + 1, collected);
         });
     }
 
     void refreshPending() {
-        if (!ready()) return;
+        if (!ready() || !supports("remote/pending/list")) return;
+        int connection = connectGeneration;
         call("remote/pending/list", Json.of(), (response, error) -> {
-            if (error != null) return;
+            if (error != null || response == null || connection != connectGeneration) return;
+            JSONArray data = response.optJSONArray("data");
+            if (data == null) return;
             prompts.clear();
-            for (JSONObject entry : Json.rows(response.optJSONArray("data"))) {
+            for (JSONObject entry : Json.rows(data)) {
                 String id = Json.string(entry, "requestId");
                 if (!id.isEmpty()) prompts.put(id, entry);
             }
@@ -1022,7 +1395,19 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         return "未归入项目";
     }
 
-    List<JSONObject> projectChoices() { return new ArrayList<>(projects.values()); }
+    private String projectTitle(String id) {
+        return Json.first(Json.string(projects.get(id), "name"),
+            desktopSidebar == null ? "项目" : Json.first(desktopSidebar.projectLabel(id), "项目"));
+    }
+
+    List<JSONObject> projectChoices() {
+        if (desktopSidebar == null) return new ArrayList<>(projects.values());
+        List<JSONObject> choices = new ArrayList<>(projects.values());
+        desktopSidebar.projects().forEach((id, label) -> {
+            if (!projects.containsKey(id)) choices.add(Json.of("id", id, "name", label));
+        });
+        return choices;
+    }
     List<JSONObject> sectionChoices() { return new ArrayList<>(sections.values()); }
 
     private void appendThread(JSONObject thread) {
@@ -1047,7 +1432,15 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 openChat(row.thread);
             }
         } else if (row.folder != null) {
-            if (!query.trim().isEmpty() || (row.desktop && tab != 0)) return;
+            if (row.folder.startsWith("open-project:")) {
+                navigate(HomeView.PROJECT, row.folder.substring(13));
+                return;
+            }
+            if (row.folder.startsWith("project:") && !query.trim().isEmpty()) {
+                navigate(HomeView.PROJECT, row.folder.substring(8));
+                return;
+            }
+            if (!query.trim().isEmpty()) return;
             if (row.desktop) {
                 boolean expanded = folderExpansion.getOrDefault(row.folder, row.desktopDefaultExpanded);
                 folderExpansion.put(row.folder, !expanded);
@@ -1080,13 +1473,19 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             firstTop = homeList.getChildCount() == 0 ? 0 : homeList.getChildAt(0).getTop();
         }
         if (chat != null) {
-            drafts.put(chat.threadId, chat.draft());
+            if (chat.threadId.equals(id)) return;
             chat.close();
         }
+        String project = Json.string(thread, "projectId");
+        if (!project.isEmpty()) lastProject = project;
+        openedThreads.remove(id);
+        openedThreads.add(id);
+        while (openedThreads.size() > 40) openedThreads.remove(openedThreads.iterator().next());
+        closeNavigation();
         dismissKeyboard();
         sidebarThreadSeed = null;
         root.removeAllViews();
-        chat = new ChatScreen(this, thread, name, drafts.getOrDefault(id, ""));
+        chat = new ChatScreen(this, thread, name, drafts.get(id));
         root.addView(chat.view, new LinearLayout.LayoutParams(-1, -1));
         chat.reload(false);
     }
@@ -1118,31 +1517,185 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (refresh) refreshHome();
     }
 
-    private void createThread() {
+    private boolean ensureOnline(String message) {
         if (!ready()) {
             if (config == null) pairing();
-            else toast("电脑上线后即可新建会话。");
+            else toast(message);
+            return false;
+        }
+        return true;
+    }
+
+    private void createThread() { startChatFromProject(selectedProject); }
+
+    void startChatFrom(JSONObject thread) { startChatFromProject(Json.string(thread, "projectId")); }
+
+    private void startChatFromProject(String id) {
+        if (!ensureOnline("电脑上线后即可新建会话。")) return;
+        if (!id.isEmpty()) {
+            startThread(id);
             return;
         }
-        var options = new ArrayList<>(projects.values());
-        if (options.isEmpty()) {
-            toast("电脑上没有可用项目。请先打开一个工作区。");
+        List<JSONObject> options = projectChoices();
+        if (!catalogsLoaded && options.isEmpty()) refreshHome();
+        ProjectNavigation.pick(this, options, lastProject, this::startThread,
+            supports(CREATE_PROJECT) ? this::createProject : null);
+    }
+
+    private void startThread(String projectId) {
+        if (!ensureOnline("电脑上线后即可新建会话。")) return;
+        if (!supports("thread/start")) {
+            toast("这台电脑的桥接暂不支持新建会话。");
             return;
         }
-        List<String> labels = new ArrayList<>();
-        for (JSONObject project : options) labels.add(Json.first(Json.string(project, "name"), "未命名项目"));
-        new AlertDialog.Builder(this).setTitle("选择电脑上的项目")
-            .setItems(labels.toArray(new String[0]), (dialog, which) -> {
-                JSONObject args = Json.of("projectId", Json.string(options.get(which), "id"));
-                call("thread/start", args, (response, error) -> {
-                    if (error != null) { toast(error); return; }
-                    newThread(response);
-                });
-            }).show();
+        if (!startingProject.isEmpty()) {
+            toast("正在电脑上创建会话…");
+            return;
+        }
+        startingProject = projectId;
+        ChatScreen sourceChat = chat;
+        LinearLayout sourceScreen = screen;
+        call("thread/start", Json.of("projectId", projectId), (response, error) -> {
+            startingProject = "";
+            if (error != null) { toast(error); return; }
+            JSONObject nativeThread = response == null ? null : response.optJSONObject("thread");
+            if (nativeThread == null || Json.string(nativeThread, "id").isEmpty()) {
+                toast("未收到新会话，请刷新电脑目录。");
+                return;
+            }
+            if (chat == sourceChat && screen == sourceScreen) {
+                if (chat == null && homeView != HomeView.PROJECT) {
+                    homeView = HomeView.RECENT;
+                    selectedProject = query = "";
+                    firstTop = firstRow = 0;
+                }
+                newThread(response);
+            } else {
+                appendThread(nativeThread);
+                queueHome();
+                toast("会话已创建，可在项目中打开。");
+            }
+        });
+    }
+
+    private final Runnable projectTimeout = () -> {
+        if (!requestingProject) return;
+        pendingProjectRequest = "";
+        requestingProject = false;
+        projectRequestScreen = null;
+        toast("尚未收到项目结果。请在电脑选文件夹，或刷新项目列表。");
+        queueHome();
+    };
+
+    private void createProject() {
+        if (!ensureOnline("电脑上线后即可新增项目。")) return;
+        if (!supports(CREATE_PROJECT)) {
+            toast("请更新电脑桥接后新增项目。");
+            return;
+        }
+        if (requestingProject) {
+            toast("请在电脑弹出的窗口中选择文件夹。");
+            return;
+        }
+        ProjectNavigation.projectName(this, true, "", name -> {
+            requestingProject = true;
+            projectRequestScreen = screen;
+            call(CREATE_PROJECT, Json.of("name", name), (result, error) -> {
+                if (!requestingProject) return;
+                String id = Json.string(result, "requestId");
+                if (error != null || result == null || !result.optBoolean("pending") || id.isEmpty()) {
+                    requestingProject = false;
+                    projectRequestScreen = null;
+                    releaseProjectResults();
+                    toast(Json.first(error, "未能在电脑打开文件夹选择器。"));
+                    queueHome();
+                    return;
+                }
+                pendingProjectRequest = id;
+                releaseProjectResults();
+                if (!requestingProject) return;
+                main.removeCallbacks(projectTimeout);
+                main.postDelayed(projectTimeout, 150_000);
+                queueHome();
+                toast("请在电脑弹出的窗口选文件夹。");
+            });
+        });
+    }
+
+    private void projectCreated(JSONObject result) {
+        String request = Json.string(result, "requestId");
+        if (request.isEmpty()) return;
+        if (requestingProject && pendingProjectRequest.isEmpty()) {
+            earlyProjectResults.put(request, result);
+            if (earlyProjectResults.size() > 8) earlyProjectResults.remove(earlyProjectResults.keySet().iterator().next());
+            return;
+        }
+        boolean ownRequest = requestingProject && pendingProjectRequest.equals(request);
+        boolean openProject = ownRequest && chat == null && projectRequestScreen == screen;
+        if (ownRequest) {
+            requestingProject = false;
+            pendingProjectRequest = "";
+            projectRequestScreen = null;
+            main.removeCallbacks(projectTimeout);
+        }
+        if (result.optBoolean("ok")) {
+            JSONObject project = result.optJSONObject("project");
+            String id = Json.string(project, "id");
+            if (!id.isEmpty()) projects.put(id, project);
+            catalogsLoaded = false;
+            scheduleHomeRefresh();
+            if (ownRequest) {
+                if (!id.isEmpty() && openProject) navigate(HomeView.PROJECT, id);
+                toast("项目已添加到电脑。");
+            }
+        } else if (ownRequest) {
+            toast(result.optBoolean("cancelled") ? "已取消新增项目。" :
+                Json.first(Json.string(result, "error"), "未能添加项目。"));
+        }
+        queueHome();
+    }
+
+    private void releaseProjectResults() {
+        List<JSONObject> received = new ArrayList<>(earlyProjectResults.values());
+        earlyProjectResults.clear();
+        for (JSONObject result : received) projectCreated(result);
+    }
+
+    private void projectActions() {
+        String id = selectedProject;
+        if (id.isEmpty()) return;
+        String name = projectTitle(id);
+        String path = ProjectNavigation.firstRoot(projects.get(id));
+        AlertDialog.Builder actions = new AlertDialog.Builder(this).setTitle(name)
+            .setNegativeButton("关闭", null);
+        if (!path.isEmpty()) actions.setMessage(path);
+        if (supports("project/update")) {
+            actions.setPositiveButton("重命名", (dialog, which) -> {
+                if (!ensureOnline("电脑上线后即可重命名项目。")) return;
+                ProjectNavigation.projectName(this, false, name, newName -> renameProject(id, newName));
+            });
+        }
+        actions.show();
+    }
+
+    private void renameProject(String id, String name) {
+        call("project/update", Json.of("projectId", id, "name", name), (response, error) -> {
+            if (error != null) { toast(error); return; }
+            JSONObject project = response == null ? null : response.optJSONObject("project");
+            if (project == null || !id.equals(Json.string(project, "id"))) {
+                project = Json.of("id", id, "name", name);
+                JSONArray roots = projects.get(id) == null ? null : projects.get(id).optJSONArray("roots");
+                if (roots != null) project = Json.of("id", id, "name", name, "roots", roots);
+            }
+            projects.put(id, project);
+            catalogsLoaded = false;
+            scheduleHomeRefresh();
+            queueHome();
+        });
     }
 
     void newThread(JSONObject response) {
-        JSONObject nativeThread = response.optJSONObject("thread");
+        JSONObject nativeThread = response == null ? null : response.optJSONObject("thread");
         if (nativeThread == null || Json.string(nativeThread, "id").isEmpty()) {
             toast("电脑未返回会话，请刷新会话列表。");
             return;
@@ -1153,111 +1706,229 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
 
     private void renderHome() {
         if (chat != null || homeAdapter == null) return;
-        if (styledHomeTab != tab) {
-            for (int i = 0; i < tabs.length; i++) {
-                TextView filter = tabs[i];
-                boolean active = i == tab;
-                filter.setSelected(active);
-                filter.setTextColor(active ? ACCENT : MUTED);
-                filter.setBackground(ui.ripple(active ? PANEL : Color.TRANSPARENT, 14));
-            }
-            styledHomeTab = tab;
-        }
-        boolean desktop = tab != 3 && showDesktopSidebar();
-        searchContents.setVisibility(ready() && supports("thread/search") ? View.VISIBLE : View.GONE);
-        String note = "";
-        if (desktop && desktopSidebar != null && (!sidebarVerified || !sidebarError.isEmpty())) {
+        homeTitle.setText(switch (homeView) {
+            case RECENT -> "最近会话";
+            case DESKTOP -> "桌面目录";
+            case PROJECT -> projectTitle(selectedProject);
+            case ARCHIVE -> "已归档会话";
+        });
+        boolean archived = homeView == HomeView.ARCHIVE;
+        boolean desktop = !archived && showDesktopSidebar();
+        searchContents.setVisibility(!archived && ready() && supports("thread/search") ? View.VISIBLE : View.GONE);
+        clearSearch.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+        List<HomeRow> visible = buildRows();
+        String note;
+        if (archived && !visible.isEmpty()) {
+            if (!ready()) note = "电脑离线，显示此手机上次读取的记录。";
+            else if (!archiveError.isEmpty()) note = "暂时无法更新归档记录。";
+            else if (supports("thread/unarchive")) note = "可打开会话，在右上角菜单选择「恢复会话」。";
+            else note = "";
+        } else if (requestingProject) {
+            note = "等待电脑选择项目文件夹…";
+        } else if (desktop && desktopSidebar != null && (!sidebarVerified || !sidebarError.isEmpty())) {
             note = "暂未同步 · 显示上次读取的桌面目录";
-        }
-        else if (desktop && desktopSidebar != null) note = Timeline.truncate(desktopSidebar.warning(), 140);
-        else if (tab != 3 && !desktop && ready()) note = "兼容目录 · 旧版电脑桥接";
+        } else if (desktop && desktopSidebar != null) note = Timeline.truncate(desktopSidebar.warning(), 140);
+        else if (homeView == HomeView.DESKTOP && !desktop && ready()) note = "通过旧版桌面桥接读取目录";
+        else note = "";
         homeSubtitle.setText(note);
         homeSubtitle.setVisibility(note.isEmpty() ? View.GONE : View.VISIBLE);
-        List<HomeRow> visible = buildRows();
-        homeAdapter.rows = visible;
-        homeAdapter.notifyDataSetChanged();
-        empty.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
-        if (visible.isEmpty()) {
-            if (desktop && !sidebarError.isEmpty()) empty.setText(Timeline.truncate(sidebarError, 180));
-            else if (!desktop && !homeError.isEmpty()) empty.setText(homeError);
-            else if (desktop && desktopSidebar == null && ready()) empty.setText(
-                loadingSidebar ? "正在读取桌面目录…" : "等待同步桌面目录。");
-            else if (!desktop && loadingThreads) empty.setText("正在读取电脑上的会话…");
-            else if (!query.trim().isEmpty()) empty.setText("没有匹配的项目或会话。");
-            else if (config == null) empty.setText("点「连接电脑」开始配对");
-            else if (!ready()) empty.setText("电脑上线后会自动同步。");
-            else empty.setText(tab == 1 ? "当前没有运行中的会话。" :
-                tab == 2 ? "当前没有需要处理的请求。" : "此处暂无会话。");
+        if (!homeAdapter.rows.equals(visible)) {
+            homeAdapter.rows = visible;
+            homeAdapter.notifyDataSetChanged();
         }
+        emptyPanel.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
+        if (visible.isEmpty()) {
+            if (config == null) showEmpty("连接电脑开始", "配对后可查看电脑上的 Codex 项目和会话。",
+                "连接电脑", this::pairing);
+            else if (archived) showArchiveEmpty();
+            else if (!ready() && desktopSidebar == null) showEmpty("等待电脑上线", "连接恢复后会自动同步。",
+                "管理连接", this::pairing);
+            else if (!sidebarError.isEmpty() && desktopSidebar == null && desktop) showEmpty("暂时读不到目录",
+                Timeline.truncate(sidebarError, 180), "重试", this::refreshConnection);
+            else if (!homeError.isEmpty() && !desktop) showEmpty("未能读取会话", homeError, "重试", this::refreshConnection);
+            else if (loadingThreads || desktop && desktopSidebar == null && (loadingSidebar || loadingSidebarCache)) {
+                showEmpty("正在同步会话", "", "", null);
+            } else if (!query.trim().isEmpty()) showEmpty("没有匹配的结果", "试试更短的关键词，或按项目名称搜索。", "", null);
+            else showEmpty("还没有会话", "", "新建会话", this::createThread);
+        }
+    }
+
+    private void showArchiveEmpty() {
+        if (!ready() && archive.isEmpty()) {
+            showEmpty("等待电脑上线", "归档记录会在连接后从电脑读取。", "管理连接", this::pairing);
+        } else if (ready() && !supports("thread/list")) {
+            showEmpty("当前连接暂不支持归档历史", "更新电脑桥接后即可查看。", "", null);
+        } else if (!archiveError.isEmpty() && archive.isEmpty()) {
+            showEmpty("未能读取已归档会话", Timeline.truncate(archiveError, 180), "重试", this::refreshArchive);
+        } else if (loadingArchive && archive.isEmpty()) {
+            showEmpty("正在读取已归档会话", "", "", null);
+        } else if (!query.trim().isEmpty()) {
+            showEmpty("没有匹配的已归档会话", "试试会话标题里的关键词。", "", null);
+        } else {
+            showEmpty("还没有已归档会话", "在会话菜单中选择归档后，可在这里找到它并恢复。", "", null);
+        }
+    }
+
+    private void showEmpty(String title, String detail, String action, Runnable handleAction) {
+        emptyTitle.setText(title);
+        emptyDetail.setText(detail);
+        emptyDetail.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+        emptyAction.setText(action);
+        emptyAction.setVisibility(action.isEmpty() ? View.GONE : View.VISIBLE);
+        emptyAction.setOnClickListener(handleAction == null ? null : click -> handleAction.run());
     }
 
     private List<HomeRow> buildRows() {
         String term = query.trim().toLowerCase(Locale.ROOT);
-        Map<String, Integer> waiting = new LinkedHashMap<>();
-        for (JSONObject prompt : prompts.values()) {
-            String thread = Json.string(prompt.optJSONObject("params"), "threadId");
-            waiting.put(thread, waiting.getOrDefault(thread, 0) + 1);
+        if (homeView == HomeView.ARCHIVE) return buildArchiveRows(term);
+        Map<String, Integer> waiting = pendingCounts();
+        if (homeView != HomeView.DESKTOP) {
+            int limit = homeView == HomeView.PROJECT || !term.isEmpty() ? MAX_THREADS : RECENT_ROW_LIMIT;
+            return flatRows(term, selectedProject, limit, homeView == HomeView.RECENT, waiting);
         }
-        if (tab != 3 && showDesktopSidebar()) return buildDesktopRows(term, waiting);
+        if (showDesktopSidebar()) return buildDesktopRows(term, waiting);
         ArrayList<HomeRow> rows = new ArrayList<>();
         Map<String, List<JSONObject>> children = new LinkedHashMap<>();
         Map<String, String> headings = new LinkedHashMap<>();
-        if (tab == 0 || tab == 3) {
-            for (JSONObject section : sections.values()) headings.put("section:" + Json.string(section, "id"), Json.string(section, "name"));
-            for (JSONObject project : projects.values()) headings.put("project:" + Json.string(project, "id"), Json.string(project, "name"));
-            headings.put("standalone", "未归入项目");
-        }
-        for (JSONObject thread : (tab == 3 ? archive : threads).values()) {
+        for (JSONObject section : sections.values()) headings.put("section:" + Json.string(section, "id"), Json.string(section, "name"));
+        for (JSONObject project : projects.values()) headings.put("project:" + Json.string(project, "id"), Json.string(project, "name"));
+        headings.put("standalone", "未归入项目");
+        for (JSONObject thread : threads.values()) {
             String id = Json.string(thread, "id");
-            String status = Json.first(status(id), Json.string(thread.optJSONObject("status"), "type"));
-            int waits = waiting.getOrDefault(id, 0);
-            if (tab == 1 && !isRunning(status)) continue;
-            if (tab == 2 && waits == 0) continue;
+            if (archive.containsKey(id)) continue;
             String folder = folderFor(thread, headings);
             String folderName = headings.getOrDefault(folder, "");
             if (!term.isEmpty() && !matches(term, threadName(thread), folderName, projectName(thread), Json.string(thread, "cwd"))) continue;
-            if (tab == 1 || tab == 2) rows.add(legacyThreadRow(thread, waits, status, 0));
-            else children.computeIfAbsent(folder, key -> new ArrayList<>()).add(thread);
-        }
-        if (tab == 2 && rows.isEmpty()) {
-            for (JSONObject request : prompts.values()) {
-                JSONObject params = request.optJSONObject("params");
-                String id = Json.string(params, "threadId");
-                if (!id.isEmpty() && !threads.containsKey(id)) {
-                    JSONObject placeholder = Json.of("id", id, "name", "等待处理的会话");
-                    if (term.isEmpty()) rows.add(legacyThreadRow(placeholder, 1, "", 0));
-                }
-            }
+            children.computeIfAbsent(folder, key -> new ArrayList<>()).add(thread);
         }
         for (String key : children.keySet()) {
             if (!headings.containsKey(key)) headings.put(key, key.startsWith("cwd:") ? key.substring(4) : "目录");
         }
-        if (tab == 0 || tab == 3) {
-            for (var heading : headings.entrySet()) {
-                String key = heading.getKey();
-                String label = Json.first(heading.getValue(), "未命名目录");
-                List<JSONObject> list = children.getOrDefault(key, Collections.emptyList());
-                if (list.isEmpty() && (!key.startsWith("project:") || tab == 3 || !matches(term, label))) continue;
-                boolean hide = folded.contains(key) && term.isEmpty();
-                rows.add(new HomeRow("legacy-folder:" + key, key, label, list.size() + " 条会话", null,
-                    0, "", 0, false, !hide, true));
-                if (!hide) for (JSONObject thread : list) {
-                    String id = Json.string(thread, "id");
-                    rows.add(legacyThreadRow(thread, waiting.getOrDefault(id, 0), status(id), 1));
-                }
+        for (var heading : headings.entrySet()) {
+            String key = heading.getKey();
+            String label = Json.first(heading.getValue(), "未命名目录");
+            List<JSONObject> list = children.getOrDefault(key, Collections.emptyList());
+            if (list.isEmpty() && (!key.startsWith("project:") || !matches(term, label))) continue;
+            boolean hide = folded.contains(key) && term.isEmpty();
+            rows.add(new HomeRow("legacy-folder:" + key, key, label, list.size() + " 条会话", null,
+                0, "", 0, false, !hide, true));
+            if (!hide) for (JSONObject thread : list) {
+                String id = Json.string(thread, "id");
+                rows.add(legacyThreadRow(thread, waiting.getOrDefault(id, 0), desktopThreadStatus(id), 1));
             }
         }
         return rows;
     }
 
+    private List<HomeRow> buildArchiveRows(String term) {
+        List<HomeRow> rows = new ArrayList<>();
+        for (JSONObject thread : archive.values()) {
+            if (!matches(term, threadName(thread), projectName(thread))) continue;
+            rows.add(legacyThreadRow(thread, 0, "", 0));
+        }
+        return rows;
+    }
+
+    private Map<String, Integer> pendingCounts() {
+        if (!ready()) return Collections.emptyMap();
+        Map<String, Integer> waiting = new LinkedHashMap<>();
+        for (JSONObject prompt : prompts.values()) {
+            String thread = Json.string(prompt.optJSONObject("params"), "threadId");
+            if (!thread.isEmpty()) waiting.merge(thread, 1, Integer::sum);
+        }
+        return waiting;
+    }
+
+    private List<HomeRow> flatRows(String term, String inProject, int limit, boolean showProjects,
+                                   Map<String, Integer> waiting) {
+        List<HomeRow> rows = new ArrayList<>();
+        if (showProjects && !term.isEmpty()) {
+            for (JSONObject project : projectChoices()) {
+                String id = Json.string(project, "id");
+                String label = Json.string(project, "name");
+                String path = ProjectNavigation.firstRoot(project);
+                if (!matches(term, label, path)) continue;
+                rows.add(new HomeRow("matched-project:" + id, "open-project:" + id, label, path,
+                    null, 0, "", 0, false, false, false));
+            }
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        if (term.isEmpty()) {
+            for (String id : waiting.keySet()) {
+                DesktopSidebar.Thread leaf = desktopSidebar == null ? null : desktopSidebar.thread(id);
+                JSONObject metadata = threads.get(id);
+                if (leaf == null && metadata == null) metadata = Json.of("id", id, "name", "电脑上的会话");
+                appendFlatRow(rows, seen, metadata, leaf, term, inProject, waiting);
+                if (rows.size() >= limit) return rows;
+            }
+            List<String> opened = new ArrayList<>(openedThreads);
+            Collections.reverse(opened);
+            for (String id : opened) {
+                DesktopSidebar.Thread leaf = desktopSidebar == null ? null : desktopSidebar.thread(id);
+                if (leaf != null || threads.containsKey(id)) {
+                    appendFlatRow(rows, seen, threads.get(id), leaf, term, inProject, waiting);
+                    if (rows.size() >= limit) return rows;
+                }
+            }
+        }
+        if (desktopSidebar != null) {
+            List<JSONObject> beforeSync = new ArrayList<>();
+            for (JSONObject item : threads.values()) {
+                if (desktopSidebar.thread(Json.string(item, "id")) == null) beforeSync.add(item);
+            }
+            beforeSync.sort(Comparator.comparingLong(MainActivity::threadUpdatedAt).reversed());
+            for (JSONObject item : beforeSync) {
+                appendFlatRow(rows, seen, item, null, term, inProject, waiting);
+                if (rows.size() >= limit) return rows;
+            }
+            for (DesktopSidebar.Thread leaf : desktopSidebar.recent()) {
+                if (!inProject.isEmpty() && !leaf.projectId().isEmpty() && !inProject.equals(leaf.projectId())) continue;
+                appendFlatRow(rows, seen, threads.get(leaf.threadId()), leaf, term, inProject, waiting);
+                if (rows.size() >= limit) return rows;
+            }
+        } else {
+            List<JSONObject> latest = new ArrayList<>(threads.values());
+            latest.sort(Comparator.comparingLong(MainActivity::threadUpdatedAt).reversed());
+            for (JSONObject item : latest) {
+                appendFlatRow(rows, seen, item, null, term, inProject, waiting);
+                if (rows.size() >= limit) break;
+            }
+        }
+        return rows;
+    }
+
+    private static long threadUpdatedAt(JSONObject item) {
+        return item.optLong("recencyAt", item.optLong("updatedAt", item.optLong("createdAt")));
+    }
+
+    private void appendFlatRow(List<HomeRow> rows, Set<String> seen, JSONObject metadata, DesktopSidebar.Thread leaf,
+                               String term, String inProject, Map<String, Integer> waiting) {
+        String id = leaf != null ? leaf.threadId() : Json.string(metadata, "id");
+        if (id.isEmpty() || seen.contains(id) || archive.containsKey(id)) return;
+        CachedThread cached = cachedThreads.get(id);
+        String project = leaf != null ? Json.first(leaf.projectId(), Json.string(metadata, "projectId")) :
+            Json.string(metadata, "projectId");
+        if (project.isEmpty() && metadata == null && cached != null) project = cached.projectId();
+        if (!inProject.isEmpty() && !inProject.equals(project)) return;
+        String status = desktopThreadStatus(id);
+        int pending = waiting.getOrDefault(id, 0);
+        String label = leaf != null ? leaf.label() : threadName(metadata);
+        String projectName = project.isEmpty() ? "" : projectTitle(project);
+        String cwd = Json.first(Json.string(metadata, "cwd"), cached == null ? "" : cached.cwd());
+        if (!term.isEmpty() && !matches(term, label, projectName, cwd)) return;
+        JSONObject thread = metadata;
+        if (thread == null || !project.equals(Json.string(thread, "projectId"))) {
+            thread = Json.of("id", id, "name", label, "projectId", project, "cwd", cwd);
+        }
+        seen.add(id);
+        rows.add(new HomeRow("thread:" + id, null, label.replace('\n', ' '), inProject.isEmpty() ? projectName : "",
+            thread, pending, status, 0, leaf != null, false, false));
+    }
+
     private List<HomeRow> buildDesktopRows(String term, Map<String, Integer> waiting) {
         if (desktopSidebar == null) return Collections.emptyList();
-        List<DesktopSidebar.Row> visible = desktopSidebar.rows(term, folderExpansion, tab == 0,
-            thread -> switch (tab) {
-                case 1 -> isRunning(desktopThreadStatus(thread.threadId()));
-                case 2 -> waiting.getOrDefault(thread.threadId(), 0) > 0;
-                default -> true;
-            },
+        List<DesktopSidebar.Row> visible = desktopSidebar.rows(term, folderExpansion, true,
+            thread -> !archive.containsKey(thread.threadId()),
             thread -> {
                 JSONObject metadata = threads.get(thread.threadId());
                 if (metadata != null) return matches(term, Json.string(metadata, "cwd"), projectName(metadata));
@@ -1301,6 +1972,12 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     private static boolean isRunning(String status) {
         return status.equals("active") || status.equals("inProgress") || status.equals("in_progress")
             || status.equals("running");
+    }
+
+    private static String conversationState(HomeRow row) {
+        if (row.pending == 1) return "待你确认";
+        if (row.pending > 1) return row.pending + " 项待确认";
+        return isRunning(row.status) ? "Codex 执行中" : "";
     }
 
     private String folderFor(JSONObject thread, Map<String, String> headings) {
@@ -1386,6 +2063,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 views = (RowViews) layout.getTag();
             }
             boolean folder = row.folder != null;
+            boolean projectShortcut = folder && row.folder.startsWith("open-project:");
             boolean group = folder && row.desktop && row.depth == 0;
             boolean pins = group && "pinned".equals(row.folder);
             int indent = Math.min(row.depth, 7) * 12;
@@ -1399,15 +2077,15 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             views.title.setTextSize(group ? 13 : 15);
             views.title.setTextColor(group ? MUTED : TEXT);
             views.title.setTypeface(folder ? ROW_HEADING : ROW_BODY);
-            String accessibility = folder ? row.title + (row.expanded ? "，已展开" : "，已折叠") : row.title;
+            String accessibility = folder && !projectShortcut ? row.title + (row.expanded ? "，已展开" : "，已折叠") : row.title;
             views.title.setContentDescription(accessibility);
             views.details.setText(row.subtitle);
             views.details.setVisibility(row.subtitle.isEmpty() ? View.GONE : View.VISIBLE);
-            String state = row.pending > 0 ? row.pending + " 项待处理" : isRunning(row.status) ? "运行中" : "";
+            String state = conversationState(row);
             views.state.setText(state);
             views.state.setTextColor(row.pending > 0 ? ALERT : ACCENT);
             views.state.setVisibility(state.isEmpty() ? View.GONE : View.VISIBLE);
-            if (Build.VERSION.SDK_INT >= 28) layout.setAccessibilityHeading(folder);
+            if (Build.VERSION.SDK_INT >= 28) layout.setAccessibilityHeading(folder && !projectShortcut);
             return layout;
         }
     }

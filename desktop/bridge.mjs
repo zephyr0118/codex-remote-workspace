@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -7,9 +7,9 @@ import { createController } from "./controller.mjs";
 import { connectRelay } from "./protocol.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
 export function officialCodex() {
-  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const command = [
     "$p=Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1",
     "if (!$p -or !$p.InstallLocation) { exit 4 }",
@@ -23,6 +23,56 @@ export function officialCodex() {
     throw new Error("找不到当前已登记的 Codex 桌面程序");
   }
   return resolve(executable);
+}
+
+function chooseProjectFolder(name, signal) {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object Windows.Forms.Form
+$owner.Text = '远程工作台 · 新增项目'
+$owner.ShowInTaskbar = $true
+$owner.TopMost = $true
+$owner.StartPosition = 'CenterScreen'
+$owner.ClientSize = New-Object Drawing.Size(380, 100)
+$owner.FormBorderStyle = 'FixedDialog'
+$owner.MinimizeBox = $false
+$owner.MaximizeBox = $false
+$notice = New-Object Windows.Forms.Label
+$notice.Text = '请在文件夹选择窗口完成选择。'
+$notice.AutoSize = $true
+$notice.Location = New-Object Drawing.Point(18, 24)
+$owner.Controls.Add($notice)
+$dialog = New-Object Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Codex Remote 要在电脑上添加项目“' + $env:CODEX_REMOTE_PROJECT_NAME + '”。请选择文件夹，或新建文件夹。'
+$dialog.ShowNewFolderButton = $true
+$hint = $env:CODEX_REMOTE_PROJECT_FOLDER_HINT
+if ($hint -and (Test-Path -LiteralPath $hint -PathType Container)) { $dialog.SelectedPath = $hint }
+try {
+  $owner.Show()
+  $owner.Activate()
+  if ($dialog.ShowDialog($owner) -eq 'OK') {
+    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath))
+  }
+} finally {
+  $dialog.Dispose()
+  $owner.Dispose()
+}
+`;
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return new Promise((resolve, reject) => {
+    execFile(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded], {
+      encoding: "utf8", timeout: 120_000, windowsHide: false, maxBuffer: 32_768, signal,
+      env: { ...process.env, CODEX_REMOTE_PROJECT_NAME: name },
+    }, (error, stdout) => {
+      if (error) {
+        reject(new Error(error.killed ? "电脑端目录选择已超时" : "无法打开电脑端目录选择窗口"));
+        return;
+      }
+      const selected = stdout.trim();
+      resolve(selected ? Buffer.from(selected, "base64").toString("utf8") : null);
+    });
+  });
 }
 
 // Keep the official transport byte-for-byte, including an oversized frame.
@@ -97,6 +147,7 @@ function acquire(folder) {
 }
 
 export function wireDesktop(child, { config, lockFolder, streams = process }) {
+  const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
   let relay;
   let release;
@@ -118,6 +169,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process }) {
   }
 
   function send(frame, guard) {
+    if (trace && frame.method) streams.stderr.write(`App Server ← ${frame.method}\n`);
     if (finished || child.stdin.destroyed) return Promise.reject(new Error("Codex 桌面连接已关闭"));
     return new Promise((resolve, reject) => {
       const task = { frame, guard, resolve, reject };
@@ -141,9 +193,15 @@ export function wireDesktop(child, { config, lockFolder, streams = process }) {
       }
       controller = createController({
         send, deliver: (message) => relay?.deliver(message), experimental: desktopExperimental, sidebarHome: codexHome,
+        ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
       });
-      relay = connectRelay(config, controller.receive);
+      relay = connectRelay(config, (command) => {
+        if (trace && typeof command?.method === "string") {
+          streams.stderr.write(`手机 → ${JSON.stringify(command.method.slice(0, 100))}\n`);
+        }
+        controller.receive(command);
+      }, controller.peerChanged);
     } catch {
       controller?.close();
       controller = undefined;

@@ -2,6 +2,7 @@ package local.codex.remote;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class TimelineSmoke {
@@ -12,6 +13,7 @@ public final class TimelineSmoke {
         liveProcess();
         cacheRoundTrip();
         targetedUpdatesAndRevert();
+        desktopQuestions();
         System.out.println("Timeline smoke tests passed");
     }
 
@@ -68,8 +70,10 @@ public final class TimelineSmoke {
             .put(Json.of("step", "编译", "status", "inProgress"))));
         equal("→ 编译", timeline.at("plan/turn").text.toString());
         timeline.apply("thread/tokenUsage/updated", Json.of("turnId", "turn",
-            "tokenUsage", Json.of("total", Json.of("totalTokens", 125), "modelContextWindow", 4096)));
+            "tokenUsage", Json.of("total", Json.of("totalTokens", 125), "last", Json.of("totalTokens", 40),
+                "modelContextWindow", 4096)));
         equal(125L, timeline.totalTokens);
+        equal(40L, timeline.latestRequestTokens);
         timeline.apply("turn/completed", Json.of("turn", Json.of("id", "other", "status", "completed")));
         equal("turn", timeline.activeTurn);
     }
@@ -111,6 +115,37 @@ public final class TimelineSmoke {
         equal(List.of("A"), timeline.display("chat").stream().map(item -> item.id).toList());
         timeline.clear();
         equal(0, timeline.display("chat").size());
+    }
+
+    private static void desktopQuestions() {
+        Timeline timeline = new Timeline();
+        String id = "call_example";
+        String title = "你想怎样继续？";
+        String fallback = title + "\n- 开始\n- 稍后";
+        JSONObject prompt = Json.of("id", id, "type", "agentMessage", "delivery", "async", "text", fallback,
+            "questions", new JSONArray().put(Json.of("title", title, "options", new JSONArray().put("开始").put("稍后"))));
+        timeline.mergeEntries(List.of(Json.of("turnId", "ask-turn", "item", prompt, "completedAtMs", 100)), "", 0);
+        Timeline.Item item = timeline.at(id);
+        equal(List.of(new ConversationQuestions.Question(0, title, List.of("开始", "稍后"))), item.questions);
+        equal(true, ConversationQuestions.isQuestionFallback(item.text, item.questions));
+        equal(false, ConversationQuestions.isQuestionFallback("普通回复\n" + fallback, item.questions));
+
+        String answer = "我想自己填写。\n这里是第二行 😀";
+        ConversationQuestions.Reply reply = new ConversationQuestions.Reply(id, 0, title, answer);
+        String text = ConversationQuestions.encode(List.of(reply));
+        equal(List.of(reply), ConversationQuestions.decode(text + "\n"));
+        equal(List.of(), ConversationQuestions.decode(text + "\n普通消息"));
+        equal(List.of(), ConversationQuestions.decode(text.replace("request_user_input_async", "unrelated_tool")));
+        timeline.apply("item/completed", Json.of("turnId", "reply-turn", "item", Json.of("id", "reply",
+            "type", "userMessage", "content", new JSONArray().put(Json.of("type", "text", "text", text)))));
+        equal(answer, timeline.at("reply").displayText().toString());
+        equal(List.of(reply), timeline.at("reply").questionReplies);
+
+        Timeline restored = new Timeline();
+        restored.restore(timeline.snapshot().json());
+        equal(item.questions, restored.at(id).questions);
+        equal(answer, restored.at("reply").displayText().toString());
+        equal(List.of(reply), restored.at("reply").questionReplies);
     }
 
     private static JSONObject turnMessage(String turn, String id, String text) {

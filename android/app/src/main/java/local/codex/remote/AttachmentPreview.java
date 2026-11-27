@@ -114,7 +114,7 @@ final class AttachmentPreview {
     private void display(String filename, String description, Bitmap bitmap) {
         name.setText(filename);
         details.setText(description);
-        details.setVisibility(description.isBlank() ? View.GONE : View.VISIBLE);
+        details.setVisibility(description.codePoints().allMatch(Character::isWhitespace) ? View.GONE : View.VISIBLE);
         thumbnail.setImageBitmap(bitmap);
         thumbnail.setVisibility(bitmap == null ? View.GONE : View.VISIBLE);
         document.setVisibility(bitmap == null ? View.VISIBLE : View.GONE);

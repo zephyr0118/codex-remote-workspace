@@ -11,24 +11,37 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Typeface;
+import android.graphics.drawable.InsetDrawable;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.text.InputFilter;
 import android.text.Spannable;
 import android.text.SpannableString;
+import android.text.SpannedString;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.util.Base64;
+import android.util.LruCache;
+import android.view.ActionMode;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.PopupMenu;
 import android.widget.PopupWindow;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -38,9 +51,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -49,6 +67,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
+import java.util.concurrent.atomic.AtomicReference;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 
@@ -56,8 +76,16 @@ final class ChatScreen {
     private static final int HISTORY_LIMIT = 40;
     private static final int REPLAY_PAGES = 6;
     private static final int MAX_IMAGE_BYTES = 320_000;
-    private static final int DRAW_CHARS = 45_000;
-    private record Attachment(JSONObject input, String name, String details, Bitmap thumbnail, int bytes) {}
+    private static final String SNAPSHOT_PREFIX = "codex-upload-";
+    private static final int DRAW_CHARS = 16_000;
+    private static final int DRAW_CODE_CHARS = 6_000;
+    private static final int MESSAGE_ACTION_MENU_ID = 42;
+    private record Attachment(JSONObject input, String name, String details, Bitmap thumbnail, int bytes, File snapshot) {
+        boolean staged() { return snapshot != null; }
+    }
+    private record PendingSend(String method, String running, String typed, String quote, String text, List<Attachment> selected,
+                               String model, String effort) {}
+    private record Preparation(Thread worker, AtomicReference<List<Attachment>> ready) {}
     private record SentAttachment(String name, String details, Bitmap thumbnail, String imageData) {}
     private record SentPayload(String text, List<SentAttachment> attachments) {}
     private final MainActivity app;
@@ -72,21 +100,36 @@ final class ChatScreen {
     private final ImageButton stop;
     private final HorizontalScrollView attachmentTray;
     private final LinearLayout attachmentCards;
+    private final LinearLayout transferControls;
+    private final ProgressBar transferProgress;
+    private final TextView transferStatus;
     private final ImageButton picker;
+    private final ImageButton newChat;
+    private final ImageButton moreActions;
     private final LinearLayout loadingControls;
+    private final LinearLayout tabBar;
     private final TextView[] tabs = new TextView[3];
-    private final View[] tabIndicators = new View[3];
     private final LinearLayout approvals;
     private final ListView list;
+    private final TextView jump;
+    private final LinearLayout empty;
+    private final TextView emptyTitle;
     private final ScrollView diffScroll;
     private final TextView diffText;
     private final TextView diffFile;
     private final EditText composer;
+    private final LinearLayout inputCard;
+    private final LinearLayout replyBar;
+    private final TextView replyExcerpt;
     private final MessageAdapter adapter = new MessageAdapter();
     private final Set<String> dirty = new HashSet<>();
     private final Map<String, SentPayload> sentAttachments = new LinkedHashMap<>();
     private final Set<String> expandedCommands = new HashSet<>();
+    private final Map<String, Integer> commandsPerTurn = new HashMap<>();
+    private final Set<String> conversationCommands = new HashSet<>();
+    private final Map<String, ScrollPosition> tabPositions = new HashMap<>(2);
     private final SimpleDateFormat timeLabel = new SimpleDateFormat("MM-dd  HH:mm", Locale.getDefault());
+    private final SimpleDateFormat dateLabel = new SimpleDateFormat("M月d日", Locale.getDefault());
     private final Runnable draw = this::render;
     private final Runnable delayedReload = () -> reload(false);
     private final Runnable saveCache = this::persistCache;
@@ -104,12 +147,21 @@ final class ChatScreen {
     private List<DiffPart> diffParts = new ArrayList<>();
     private boolean reading;
     private boolean sending;
+    private boolean sendingAnswer;
+    private String replyQuote = "";
     private boolean loadingImage;
+    private Preparation preparingAttachments;
+    private AttachmentTransfer attachmentTransfer;
     private boolean previewDecoding;
     private boolean closed;
+    private boolean draftEdited;
+    private boolean restoringDraft;
     private boolean scheduled;
     private boolean rebuildRows = true;
     private boolean stickToEnd = true;
+    private boolean scrolling;
+    private boolean unseenUpdates;
+    private boolean pendingJump;
     private boolean timelineLoaded;
     private boolean renderingPending;
     private int historyGeneration;
@@ -137,6 +189,7 @@ final class ChatScreen {
     private long seenSequence;
     private boolean lostEventsWhileReadingCache;
     private record QueuedEvent(String method, JSONObject params, long sequence, String epoch) {}
+    private record ScrollPosition(String id, int top, boolean follow) {}
     private final List<QueuedEvent> eventsWhileReadingCache = new ArrayList<>();
 
     ChatScreen(MainActivity app, JSONObject thread, String name, String draft) {
@@ -151,15 +204,15 @@ final class ChatScreen {
         view.setBackgroundColor(BG);
 
         LinearLayout heading = ui.horizontal();
-        ui.inset(heading, 12, 5, 12, 3);
-        heading.addView(ui.icon(Symbol.BACK, "返回会话列表", TEXT, PANEL, () -> app.backToHome(false)));
-        ui.hgap(heading, 7);
+        ui.inset(heading, 10, 6, 10, 6);
+        heading.addView(ui.icon(Symbol.MENU, "打开导航", TEXT, Color.TRANSPARENT, app::openNavigation));
+        ui.hgap(heading, 4);
         LinearLayout names = ui.vertical();
-        names.setBackground(ui.shape(PANEL, 25, 0));
-        ui.inset(names, 14, 7, 14, 7);
-        title = ui.bold(name.replace('\n', ' '), 16, TEXT);
+        ui.inset(names, 2, 4, 4, 4);
+        title = ui.bold(name.replace('\n', ' '), 17, TEXT);
         title.setMaxLines(1);
         title.setEllipsize(TextUtils.TruncateAt.END);
+        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         names.addView(title, ui.whole());
         status = ui.text("", 12, MUTED);
         ui.inset(status, 0, 3, 0, 0);
@@ -167,33 +220,27 @@ final class ChatScreen {
         status.setEllipsize(TextUtils.TruncateAt.END);
         names.addView(status, ui.whole());
         heading.addView(names, ui.weight());
-        ui.hgap(heading, 7);
-        heading.addView(ui.icon(Symbol.MORE, "会话操作", TEXT, PANEL, this::actions));
+        newChat = ui.icon(Symbol.NEW_CHAT, "新建会话", TEXT, Color.TRANSPARENT, () -> app.startChatFrom(thread));
+        heading.addView(newChat);
+        moreActions = ui.icon(Symbol.MORE, "会话操作", TEXT, Color.TRANSPARENT, this::actions);
+        heading.addView(moreActions);
         view.addView(heading, ui.whole());
 
-        LinearLayout tabBar = ui.horizontal();
-        ui.inset(tabBar, 14, 0, 14, 0);
-        String[] labels = {"对话", "过程", "变更"};
+        tabBar = ui.horizontal();
+        ui.inset(tabBar, 5, 0, 5, 0);
+        tabBar.setBackground(ui.shape(CARD, 15, 0));
+        String[] labels = {"对话", "执行过程", "文件变更"};
         String[] codes = {"chat", "activity", "diff"};
         for (int i = 0; i < codes.length; i++) {
             String code = codes[i];
-            LinearLayout item = ui.vertical();
             tabs[i] = ui.quietButton(labels[i], () -> showTab(code));
-            ui.inset(tabs[i], 8, 6, 8, 6);
-            item.addView(tabs[i], ui.whole());
-            View marker = new View(app);
-            marker.setBackground(ui.shape(ACCENT, 1, 0));
-            var indicatorBounds = new LinearLayout.LayoutParams(ui.dp(20), ui.dp(2));
-            indicatorBounds.gravity = Gravity.CENTER_HORIZONTAL;
-            item.addView(marker, indicatorBounds);
-            tabIndicators[i] = marker;
-            tabBar.addView(item, new LinearLayout.LayoutParams(ui.dp(72), -2));
+            ui.inset(tabs[i], 4, 6, 4, 6);
+            tabs[i].setMaxLines(1);
+            tabBar.addView(tabs[i], ui.weight());
         }
-        updateTabs();
-        view.addView(tabBar, ui.whole());
-        View divider = new View(app);
-        divider.setBackgroundColor(LINE);
-        view.addView(divider, new LinearLayout.LayoutParams(-1, ui.dp(1)));
+        LinearLayout.LayoutParams tabBounds = ui.whole();
+        tabBounds.setMargins(ui.dp(16), 0, ui.dp(16), ui.dp(4));
+        view.addView(tabBar, tabBounds);
 
         approvals = ui.vertical();
         ui.inset(approvals, 16, 4, 16, 0);
@@ -203,6 +250,7 @@ final class ChatScreen {
         loadingControls = ui.horizontal();
         ui.inset(loadingControls, 20, 0, 14, 0);
         notice = ui.text("", 12, MUTED);
+        ui.inset(notice, 0, 5, 0, 5);
         notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         loadingControls.addView(notice, ui.weight());
         older = ui.quietButton("更早消息", () -> reload(true));
@@ -211,11 +259,51 @@ final class ChatScreen {
         view.addView(loadingControls, ui.whole());
 
         list = new ListView(app);
-        ui.inset(list, 18, 10, 18, 14);
+        ui.inset(list, 18, 9, 18, 16);
         list.setDivider(null);
         list.setClipToPadding(false);
+        list.setOverscrollFooter(null);
+        list.setVerticalScrollBarEnabled(false);
+        list.setSelector(android.R.color.transparent);
         list.setAdapter(adapter);
-        view.addView(list, ui.fill());
+        FrameLayout transcript = new FrameLayout(app);
+        transcript.addView(list, new FrameLayout.LayoutParams(-1, -1));
+        empty = ui.vertical();
+        empty.setGravity(Gravity.CENTER);
+        ui.inset(empty, 28, 10, 28, 10);
+        emptyTitle = ui.bold("", 21, TEXT);
+        emptyTitle.setGravity(Gravity.CENTER);
+        empty.addView(emptyTitle, ui.whole());
+        empty.setVisibility(View.GONE);
+        transcript.addView(empty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        jump = ui.button("↓   回到最新", false, this::jumpToLatest);
+        jump.setElevation(ui.dp(4));
+        jump.setVisibility(View.GONE);
+        FrameLayout.LayoutParams jumpBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        jumpBounds.bottomMargin = ui.dp(6);
+        transcript.addView(jump, jumpBounds);
+        list.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override public void onScrollStateChanged(AbsListView source, int state) {
+                if (state == SCROLL_STATE_TOUCH_SCROLL) pendingJump = false;
+                scrolling = state != SCROLL_STATE_IDLE;
+                if (!scrolling) updateScrollPosition();
+            }
+
+            @Override public void onScroll(AbsListView source, int first, int visible, int total) {
+                updateOlderControl();
+                if (scrolling) updateScrollPosition();
+                else updateJump();
+            }
+        });
+        list.addOnLayoutChangeListener((source, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int width = right - left;
+            if (width != oldRight - oldLeft) {
+                int margin = Math.max(0, width - ui.dp(660)) / 2 + ui.dp(18);
+                list.setPaddingRelative(margin, ui.dp(9), margin, ui.dp(16));
+            }
+            if (stickToEnd && bottom - top != oldBottom - oldTop) followLayout();
+        });
+        view.addView(transcript, ui.fill());
         diffFile = ui.button("全部文件", false, this::chooseDiffFile);
         LinearLayout.LayoutParams filterSpace = ui.whole();
         filterSpace.setMargins(ui.dp(14), 0, ui.dp(14), ui.dp(5));
@@ -231,14 +319,40 @@ final class ChatScreen {
         diffScroll.setVisibility(View.GONE);
         view.addView(diffScroll, ui.fill());
 
-        LinearLayout inputCard = ui.vertical();
-        ui.inset(inputCard, 3, 3, 3, 3);
-        inputCard.setBackground(ui.shape(PANEL, 27, LINE));
+        inputCard = ui.vertical();
+        ui.inset(inputCard, 4, 2, 4, 2);
+        inputCard.setBackground(ui.shape(PANEL, 24, LINE));
         inputCard.setElevation(ui.dp(2));
-        composer = ui.chatComposer("发消息给 Codex");
+        transferControls = ui.vertical();
+        ui.inset(transferControls, 10, 0, 5, 0);
+        LinearLayout transferRow = ui.horizontal();
+        transferStatus = ui.text("", 13, MUTED);
+        transferRow.addView(transferStatus, ui.weight());
+        transferRow.addView(ui.quietButton("取消", this::cancelAttachmentWork), ui.stand());
+        transferControls.addView(transferRow, ui.whole());
+        transferProgress = new ProgressBar(app, null, android.R.attr.progressBarStyleHorizontal);
+        transferProgress.setMax(100);
+        transferProgress.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        transferControls.addView(transferProgress, new LinearLayout.LayoutParams(-1, ui.dp(4)));
+        transferControls.setVisibility(View.GONE);
+        inputCard.addView(transferControls, ui.whole());
+        composer = ui.chatComposer("问问 Codex");
         composer.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24_000)});
         composer.setText(draft);
         composer.setContentDescription("给 Codex 发消息");
+        replyBar = ui.horizontal();
+        replyBar.setGravity(Gravity.CENTER_VERTICAL);
+        replyBar.setBackground(ui.shape(BUBBLE, 13, 0));
+        ui.inset(replyBar, 11, 0, 0, 0);
+        replyExcerpt = ui.text("", 13, MUTED);
+        replyExcerpt.setMaxLines(2);
+        replyExcerpt.setEllipsize(TextUtils.TruncateAt.END);
+        replyBar.addView(replyExcerpt, ui.weight());
+        replyBar.addView(ui.icon(Symbol.CLOSE, "移除引用", MUTED, Color.TRANSPARENT, () -> setReplyQuote("")));
+        LinearLayout.LayoutParams replyBounds = ui.whole();
+        replyBounds.setMargins(ui.dp(5), ui.dp(5), ui.dp(5), 0);
+        inputCard.addView(replyBar, replyBounds);
+        replyBar.setVisibility(View.GONE);
         attachmentTray = new HorizontalScrollView(app);
         attachmentTray.setHorizontalScrollBarEnabled(false);
         attachmentTray.setVisibility(View.GONE);
@@ -249,19 +363,27 @@ final class ChatScreen {
         inputCard.addView(attachmentTray, attachmentBounds);
         LinearLayout inputRow = ui.horizontal();
         inputRow.setGravity(Gravity.BOTTOM);
-        picker = ui.icon(Symbol.ATTACH, "选择图片或文档附件", TEXT, Color.TRANSPARENT, this::chooseAttachment);
+        picker = ui.icon(Symbol.ATTACH, "添加附件或选择模型", TEXT, Color.TRANSPARENT, this::chooseAttachment);
         inputRow.addView(picker);
         inputRow.addView(composer, ui.weight());
-        stop = ui.icon(Symbol.STOP, "停止电脑正在执行的轮次", ERROR, Color.TRANSPARENT, this::confirmStop);
+        stop = ui.icon(Symbol.STOP, "停止当前执行", ERROR, Color.TRANSPARENT, this::confirmStop);
         stop.setVisibility(View.GONE);
         inputRow.addView(stop);
         send = ui.icon(Symbol.SEND, "发送给 Codex", INK, ACCENT, this::dispatch);
+        send.setBackground(new InsetDrawable(ui.ripple(ACCENT, 22), ui.dp(4)));
         inputRow.addView(send);
         inputCard.addView(inputRow, ui.whole());
         LinearLayout.LayoutParams composerBounds = ui.whole();
-        composerBounds.setMargins(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(8));
+        composerBounds.setMargins(ui.dp(13), ui.dp(3), ui.dp(13), ui.dp(9));
         view.addView(inputCard, composerBounds);
-        MainActivity.watch(composer, ignored -> refreshComposer());
+        updateTabs();
+        MainActivity.watch(composer, typedText -> {
+            refreshComposer();
+            if (!restoringDraft) {
+                draftEdited = true;
+                app.rememberDraft(threadId, typedText);
+            }
+        });
         view.requestFocus();
         pendingChanged();
         statusChanged();
@@ -270,10 +392,24 @@ final class ChatScreen {
     }
 
     String draft() { return composer.getText().toString(); }
+    String projectId() { return Json.string(thread, "projectId"); }
+
+    void restoreDraft(String text) {
+        if (closed || draftEdited || text.isEmpty() || composer.length() > 0) return;
+        restoringDraft = true;
+        try {
+            composer.setText(text);
+            composer.setSelection(composer.length());
+        } finally {
+            restoringDraft = false;
+        }
+    }
 
     void close() {
         flushCache();
         closed = true;
+        cancelAttachmentWork();
+        discardSnapshots(attachments);
         app.main.removeCallbacks(draw);
         app.main.removeCallbacks(delayedReload);
         app.main.removeCallbacks(saveCache);
@@ -362,13 +498,20 @@ final class ChatScreen {
         if (!app.ready() && timelineLoaded) cacheStale = true;
         String project = app.projectName(thread);
         if (project.equals("未归入项目")) project = "";
-        String tokenSummary = screen.equals("activity") && timeline.totalTokens > 0
-            ? "  ·  " + compactCount(timeline.totalTokens) + (timeline.contextWindow > 0 ? "/" + compactCount(timeline.contextWindow) : "") + " tokens" : "";
+        String tokenSummary = screen.equals("activity") && timeline.latestRequestTokens > 0
+            ? "  ·  最近使用 " + compactCount(timeline.latestRequestTokens) + " tokens" : "";
         String connection = cacheStale ? (app.ready() ? "正在核对手机缓存" : "离线 · 手机缓存") : app.healthText();
-        String state = app.ready() && !cacheStale
-            ? Json.mapStatus(Json.first(timeline.latestStatus, app.status(threadId))) + tokenSummary : connection;
-        status.setText(project.isEmpty() ? state : project + "  ·  " + state);
-        status.setTextColor(activeStatus() && app.ready() && !cacheStale ? ACCENT : MUTED);
+        boolean ready = app.ready();
+        boolean running = activeStatus() || !timeline.activeTurn.isEmpty();
+        String latest = Json.mapStatus(timeline.latestStatus);
+        String state = ready && !cacheStale ? (running ? "Codex 正在处理"
+            : latest.equals("失败") || latest.equals("已停止") ? "上次" + latest : "桌面已连接") + tokenSummary : connection;
+        String context = project.isEmpty() ? state : !ready || cacheStale || running
+            ? state + " · " + project : project + " · " + state;
+        setLabel(status, context);
+        status.setTextColor(ready && running && !cacheStale ? ACCENT : MUTED);
+        newChat.setEnabled(ready && app.supports("thread/start"));
+        newChat.setAlpha(newChat.isEnabled() ? 1f : 0.45f);
         refreshComposer();
     }
 
@@ -402,7 +545,7 @@ final class ChatScreen {
                     if (closed || generation != historyGeneration) return;
                     if (error != null) {
                         desktopMarker = "";
-                        loadRecent(generation, false, false);
+                        if (!finishUnmaterializedHistory(error, "thread/turns/list")) loadRecent(generation, false, false);
                         return;
                     }
                     List<JSONObject> latest = Json.rows(response.optJSONArray("data"));
@@ -415,6 +558,7 @@ final class ChatScreen {
                             loadRecent(generation, false, false);
                             return;
                         }
+                        if (!timelineLoaded) showHistory(true);
                         finishHistory(null);
                         return;
                     }
@@ -577,6 +721,7 @@ final class ChatScreen {
         app.call("thread/items/list", args, (response, error) -> {
             if (closed || generation != historyGeneration) return;
             if (error != null) {
+                if (newest && cursor.isEmpty() && finishUnmaterializedHistory(error, "thread/items/list")) return;
                 if (tooLarge(error) && limit > 1) {
                     historyItems(generation, cursor, anchor, Math.max(1, limit / 4), deferred, page, older, recovering, newest);
                 } else if (tooLarge(error) && !deferred) {
@@ -627,6 +772,7 @@ final class ChatScreen {
         long requested = timeline.revision();
         app.call("thread/turns/list", args, (response, error) -> {
             if (closed || generation != historyGeneration) return;
+            if (!previous && cursor.isEmpty() && finishUnmaterializedHistory(error, "thread/turns/list")) return;
             if (error != null && tooLarge(error) && limit > 1) {
                 legacyTurns(generation, previous, cursor, Math.max(1, limit / 4), details);
             } else if (error != null && tooLarge(error) && details.equals("full") && app.supports("thread/items/list")) {
@@ -704,6 +850,17 @@ final class ChatScreen {
         return error.contains("过大") || error.contains("超过") || error.contains("too large");
     }
 
+    private boolean finishUnmaterializedHistory(String error, String method) {
+        if (error == null) return false;
+        String unmaterialized = "thread " + threadId + " is not materialized yet; " + method
+            + " is unavailable before first user message";
+        String message = error.trim();
+        if (!message.equals(unmaterialized) && !message.equals(unmaterialized + ".")) return false;
+        showHistory(true);
+        finishHistory(null);
+        return true;
+    }
+
     private void showHistory(boolean recent) {
         stickToEnd = recent && (!timelineLoaded || nearBottom());
         timelineLoaded = true;
@@ -768,22 +925,29 @@ final class ChatScreen {
                 markCacheChanged();
             }
         }
-        if (method.equals("thread/status/changed") || method.startsWith("turn/")) statusChanged();
         if (cacheStale && !app.ready() && timelineLoaded && (sequence <= 0 || epoch.isEmpty())) return;
         Timeline.Item row = timeline.apply(method, params);
         if (row != null) {
-            dirty.add(row.id);
-            if (screen.equals("chat") == row.chat() && adapter.indexOf(row.id) < 0) rebuildRows = true;
-            schedule();
+            boolean inChat = screen.equals("chat");
+            boolean newCommand = inChat && row.type.equals("commandExecution") && conversationCommands.add(row.id);
+            if (screen.equals("diff")) {
+                if (row.type.equals("fileChange") && timeline.diff.isEmpty()) schedule();
+            } else if (inChat ? row.chat() || newCommand : !row.chat()) {
+                dirty.add(row.id);
+                if (newCommand || adapter.indexOf(row.id) < 0 || !row.questionReplies.isEmpty()) rebuildRows = true;
+                if (!stickToEnd) unseenUpdates = true;
+                schedule();
+            }
         }
         if (row != null || method.startsWith("turn/") || method.equals("thread/tokenUsage/updated")) {
             savedMarker = desktopMarker = "";
             markCacheChanged();
         }
-        if (method.startsWith("turn/") || method.equals("item/completed") || method.equals("thread/tokenUsage/updated")) {
+        if (method.equals("thread/status/changed") || method.equals("turn/started") || method.equals("turn/completed")
+            || method.equals("thread/tokenUsage/updated")) {
             statusChanged();
-            if (screen.equals("diff")) schedule();
         }
+        if (screen.equals("diff") && method.startsWith("turn/")) schedule();
         if (method.equals("turn/completed") || method.equals("remote/reload")) {
             app.main.removeCallbacks(delayedReload);
             app.main.postDelayed(delayedReload, 250);
@@ -804,11 +968,13 @@ final class ChatScreen {
         if (closed) return;
         boolean active = !timeline.activeTurn.isEmpty();
         boolean busyUnknown = activeStatus() && !active;
-        boolean enabled = app.ready() && !sending && !loadingImage && !busyUnknown
-            && (!draft().trim().isEmpty() || !attachments.isEmpty());
+        boolean enabled = app.ready() && !sending && !sendingAnswer && !loadingImage && !busyUnknown
+            && (TextUtils.getTrimmedLength(composer.getText()) > 0 || !attachments.isEmpty());
         send.setEnabled(enabled);
-        send.setAlpha(enabled ? 1f : 0.55f);
+        send.setAlpha(enabled ? 1f : 0.40f);
         send.setContentDescription(sending ? "正在发送" : active ? "选择发送方式，改方向或排队" : "发送给 Codex");
+        picker.setEnabled(!loadingImage && !sending);
+        picker.setAlpha(picker.isEnabled() ? 1f : 0.50f);
         stop.setVisibility(active && app.supports("turn/interrupt") ? View.VISIBLE : View.GONE);
         stop.setEnabled(app.ready() && !sending);
         older.setEnabled(!reading && app.ready());
@@ -819,65 +985,146 @@ final class ChatScreen {
     }
 
     private void showTab(String tab) {
+        if (tab.equals(screen)) return;
+        if (!screen.equals("diff")) tabPositions.put(screen, currentPosition());
+        if (screen.equals("chat")) app.dismissKeyboard();
         screen = tab;
-        stickToEnd = true;
+        scrolling = pendingJump = unseenUpdates = false;
+        ScrollPosition saved = tabPositions.get(tab);
+        stickToEnd = saved == null || saved.follow;
         rebuildRows = true;
         updateTabs();
-        render();
+        render(saved);
         statusChanged();
     }
 
     private void updateTabs() {
+        boolean conversation = screen.equals("chat");
+        tabBar.setVisibility(conversation ? View.GONE : View.VISIBLE);
+        updateInputVisibility();
         int selection = screen.equals("chat") ? 0 : screen.equals("activity") ? 1 : 2;
         for (int i = 0; i < tabs.length; i++) {
-            boolean selected = i == selection;
-            tabs[i].setTextColor(selected ? ACCENT : MUTED);
-            tabs[i].setSelected(selected);
-            tabIndicators[i].setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+            ui.selected(tabs[i], i == selection);
         }
     }
 
+    private void updateInputVisibility() {
+        inputCard.setVisibility(screen.equals("chat") || transferControls.getVisibility() == View.VISIBLE
+            ? View.VISIBLE : View.GONE);
+    }
+
+    boolean backToConversation() {
+        if (screen.equals("chat")) return false;
+        showTab("chat");
+        return true;
+    }
+
     private boolean nearBottom() {
-        return adapter.getCount() == 0 || list.getLastVisiblePosition() >= adapter.getCount() - 2;
+        if (adapter.getCount() == 0) return true;
+        int children = list.getChildCount();
+        return children > 0 && list.getLastVisiblePosition() == adapter.getCount() - 1
+            && list.getChildAt(children - 1).getBottom() <= list.getHeight() - list.getPaddingBottom() + ui.dp(32);
+    }
+
+    private void updateScrollPosition() {
+        if (!screen.equals("diff")) stickToEnd = nearBottom();
+        updateJump();
+    }
+
+    private void updateJump() {
+        boolean visible = !screen.equals("diff") && adapter.getCount() > 0 && !stickToEnd && !nearBottom();
+        jump.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible) setLabel(jump, unseenUpdates ? "↓   有新内容" : "↓   回到最新");
+        else if (stickToEnd) unseenUpdates = false;
+    }
+
+    private ScrollPosition currentPosition() {
+        int first = list.getFirstVisiblePosition();
+        String id = first >= 0 && first < adapter.getCount() ? adapter.getItem(first).id : "";
+        int top = list.getChildCount() == 0 ? 0 : list.getChildAt(0).getTop() - list.getPaddingTop();
+        return new ScrollPosition(id, top, stickToEnd);
+    }
+
+    private void jumpToLatest() {
+        if (closed || screen.equals("diff") || adapter.getCount() == 0) return;
+        stickToEnd = true;
+        unseenUpdates = scrolling = false;
+        list.setSelection(adapter.getCount() - 1);
+        followLayout();
+        updateJump();
+    }
+
+    private void followLayout() {
+        if (pendingJump || scrolling) return;
+        pendingJump = true;
+        ViewTreeObserver observer = list.getViewTreeObserver();
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                ViewTreeObserver next = list.getViewTreeObserver();
+                if (next.isAlive()) next.removeOnPreDrawListener(this);
+                if (observer != next && observer.isAlive()) observer.removeOnPreDrawListener(this);
+                if (!pendingJump) return true;
+                pendingJump = false;
+                int children = list.getChildCount();
+                if (!closed && stickToEnd && !scrolling && !screen.equals("diff") && children > 0
+                    && list.getLastVisiblePosition() == adapter.getCount() - 1) {
+                    int overflow = list.getChildAt(children - 1).getBottom() - list.getHeight() + list.getPaddingBottom();
+                    if (overflow > 0) {
+                        View last = list.getChildAt(children - 1);
+                        list.setSelectionFromTop(adapter.getCount() - 1, last.getTop() - overflow - list.getPaddingTop());
+                    }
+                }
+                return true;
+            }
+        });
+    }
+
+    private void revealRow(String tab, String id) {
+        if (!tab.equals(screen)) showTab(tab);
+        int index = adapter.indexOf(id);
+        if (index < 0) return;
+        stickToEnd = pendingJump = false;
+        list.setSelectionFromTop(index, 0);
+        updateJump();
     }
 
     private void schedule() {
         if (scheduled || closed) return;
         scheduled = true;
-        stickToEnd = nearBottom();
         app.main.postDelayed(draw, 32);
     }
 
-    private void render() {
+    private void render() { render(null); }
+
+    private void render(ScrollPosition savedPosition) {
         if (closed) return;
+        if (scheduled) app.main.removeCallbacks(draw);
         scheduled = false;
         boolean showingDiff = screen.equals("diff");
-        list.setVisibility(showingDiff ? View.GONE : View.VISIBLE);
+        ((View) list.getParent()).setVisibility(showingDiff ? View.GONE : View.VISIBLE);
         diffScroll.setVisibility(showingDiff ? View.VISIBLE : View.GONE);
-        older.setText(gapCursor.isEmpty() ? "更早消息" : "补齐消息");
+        setLabel(older, gapCursor.isEmpty() ? "更早消息" : "补齐消息");
         older.setEnabled(!reading && app.ready());
-        older.setVisibility(!showingDiff && (!olderCursor.isEmpty() || !gapCursor.isEmpty() || needOlderCursor)
-            ? View.VISIBLE : View.GONE);
+        updateOlderControl();
         if (showingDiff) {
-            String diff = Json.first(timeline.diff, collectedChanges());
+            String diff = timeline.diff.isEmpty() ? collectedChanges() : timeline.diff;
             if (!diff.equals(diffSource)) {
                 diffSource = diff;
                 diffParts = splitDiff(diff);
             }
             displayDiff();
             showHistoryControls();
+            dirty.clear();
             return;
         }
         diffFile.setVisibility(View.GONE);
+        boolean rowsChanged = rebuildRows || !dirty.isEmpty();
         if (rebuildRows) {
-            int first = list.getFirstVisiblePosition();
-            String anchor = first >= 0 && first < adapter.getCount() ? adapter.getItem(first).id : "";
-            int top = list.getChildCount() > 0 ? list.getChildAt(0).getTop() : 0;
-            adapter.setRows(timeline.display(screen.equals("chat") ? "conversation" : screen));
-            if (stickToEnd && adapter.getCount() > 0) list.setSelection(adapter.getCount() - 1);
-            else if (!anchor.isEmpty()) {
-                int moved = adapter.indexOf(anchor);
-                if (moved >= 0) list.setSelectionFromTop(moved, top);
+            ScrollPosition anchor = savedPosition == null ? currentPosition() : savedPosition;
+            adapter.setRows(screen.equals("chat") ? conversationRows() : timeline.display("activity"));
+            if (!stickToEnd && !anchor.id.isEmpty()) {
+                int moved = adapter.indexOf(anchor.id);
+                if (moved >= 0) list.setSelectionFromTop(moved, anchor.top);
             }
             rebuildRows = false;
         } else {
@@ -889,17 +1136,39 @@ final class ChatScreen {
                 adapter.rows.set(index, latest);
                 int child = index - offset;
                 if (child >= 0 && child < list.getChildCount()) {
-                    adapter.bind((MessageAdapter.Holder) list.getChildAt(child).getTag(), latest, index);
+                    MessageAdapter.Holder holder = (MessageAdapter.Holder) list.getChildAt(child).getTag();
+                    // ListView can still show the previous layout after a structural update.
+                    if (holder.item.id.equals(latest.id)) adapter.bind(holder, latest, index);
                 }
             }
         }
         dirty.clear();
-        if (timelineLoaded && adapter.getCount() == 0 && !reading && !loadingImage) {
-            renderNotice(screen.equals("chat") ? "向这个原会话发出第一条消息" : "暂时没有处理活动");
-        } else if (!reading && adapter.getCount() > 0 && !sending && !loadingImage && !stickyError) {
+        if (rowsChanged && stickToEnd && !scrolling && adapter.getCount() > 0) {
+            if (list.getLastVisiblePosition() != adapter.getCount() - 1) list.setSelection(adapter.getCount() - 1);
+            followLayout();
+        }
+        boolean emptyTimeline = timelineLoaded && adapter.getCount() == 0 && !reading && !loadingImage;
+        if (emptyTimeline) setLabel(emptyTitle, screen.equals("chat") ? "问问 Codex" : "还没有执行活动");
+        empty.setVisibility(emptyTimeline ? View.VISIBLE : View.GONE);
+        if (!reading && !sending && !loadingImage && !stickyError) {
             renderNotice("");
         }
+        updateJump();
         showHistoryControls();
+    }
+
+    private List<Timeline.Item> conversationRows() {
+        List<Timeline.Item> rows = new ArrayList<>();
+        commandsPerTurn.clear();
+        conversationCommands.clear();
+        for (Timeline.Item item : timeline.display("conversation")) {
+            if (item.chat()) rows.add(item);
+            else {
+                conversationCommands.add(item.id);
+                if (item.turn.isEmpty() || commandsPerTurn.merge(item.turn, 1, Integer::sum) == 1) rows.add(item);
+            }
+        }
+        return rows;
     }
 
     private String collectedChanges() {
@@ -948,7 +1217,7 @@ final class ChatScreen {
             if (!found) selectedDiff = "";
         }
         diffFile.setVisibility(diffParts.size() > 1 ? View.VISIBLE : View.GONE);
-        diffFile.setText(selectedDiff.isEmpty() ? "查看全部 " + diffParts.size() + " 个文件  ▾" : selectedDiff + "  ▾");
+        setLabel(diffFile, selectedDiff.isEmpty() ? "查看全部 " + diffParts.size() + " 个文件  ▾" : selectedDiff + "  ▾");
         if (!selected.equals(displayedDiff) || diffText.length() == 0) {
             displayedDiff = selected;
             diffText.setText(selected.isEmpty() ? "当前轮尚无可显示的文件变更。" : colorPatch(Timeline.truncate(selected, 110_000)));
@@ -975,17 +1244,35 @@ final class ChatScreen {
     }
 
     private void renderNotice(String message) {
-        notice.setText(message);
+        setLabel(notice, message);
         notice.setVisibility(message.isEmpty() ? View.INVISIBLE : View.VISIBLE);
         showHistoryControls();
+    }
+
+    private static void setLabel(TextView field, String value) {
+        if (!TextUtils.equals(field.getText(), value)) field.setText(value);
     }
 
     private void showHistoryControls() {
         loadingControls.setVisibility(notice.length() == 0 && older.getVisibility() != View.VISIBLE ? View.GONE : View.VISIBLE);
     }
 
+    private boolean hasEarlierMessages() {
+        return !olderCursor.isEmpty() || !gapCursor.isEmpty() || needOlderCursor;
+    }
+
+    private void updateOlderControl() {
+        boolean visible = !screen.equals("diff") && hasEarlierMessages()
+            && (!screen.equals("chat") || list.getFirstVisiblePosition() == 0);
+        int target = visible ? View.VISIBLE : View.GONE;
+        if (older.getVisibility() != target) {
+            older.setVisibility(target);
+            showHistoryControls();
+        }
+    }
+
     private void dispatch() {
-        if (sending || (draft().trim().isEmpty() && attachments.isEmpty())) return;
+        if (sending || sendingAnswer || (draft().trim().isEmpty() && attachments.isEmpty())) return;
         String running = timeline.activeTurn;
         if (running.isEmpty()) {
             send("turn/start", "");
@@ -1014,11 +1301,19 @@ final class ChatScreen {
     }
 
     private void send(String method, String running) {
-        if (!app.ready() || sending) return;
-        String text = draft().trim();
+        if (!app.ready() || sending || sendingAnswer || loadingImage) return;
+        String typed = draft();
+        String text = typed.trim();
         List<Attachment> selected = new ArrayList<>(attachments);
         if (text.isEmpty() && selected.isEmpty()) return;
-        if (selected.size() > app.attachmentCount() || attachmentBytes(selected) > app.attachmentBudget()) {
+        String quote = replyQuote;
+        if (!quote.isEmpty()) text = "> " + quote + (text.isEmpty() ? "" : "\n\n" + text);
+        int inline = attachmentBytes(selected, false);
+        int staged = attachmentBytes(selected, true);
+        int uploadBudget = app.documentUploadBudget();
+        if (selected.size() > app.attachmentCount() || inline > app.attachmentBudget()
+            || staged > 0 && staged + inline > uploadBudget
+            || selected.stream().anyMatch(item -> item.staged() && item.bytes > app.documentUploadLimit())) {
             app.toast("当前连接的附件上限已变化，请减少附件后再发送。");
             return;
         }
@@ -1026,24 +1321,84 @@ final class ChatScreen {
             app.toast("原会话已切换到其他轮次。请重新选择发送方式。");
             return;
         }
-        String client = UUID.randomUUID().toString();
-        JSONArray input = new JSONArray();
-        if (!text.isEmpty()) input.put(Json.of("type", "text", "text", text, "text_elements", new JSONArray()));
-        for (Attachment item : selected) input.put(item.input);
-        JSONObject args;
-        if (method.equals("remote/queue")) args = Json.of("threadId", threadId, "text", text);
-        else if (method.equals("thread/queue/add")) args = Json.of("threadId", threadId, "input", input);
-        else if (method.equals("turn/steer")) args = Json.of("threadId", threadId, "expectedTurnId", running,
-            "input", input, "clientUserMessageId", client);
-        else if (!model.isEmpty() && !effort.isEmpty()) args = Json.of("threadId", threadId, "input", input, "model", model, "effort", effort,
-            "clientUserMessageId", client);
-        else if (!model.isEmpty()) args = Json.of("threadId", threadId, "input", input, "model", model, "clientUserMessageId", client);
-        else args = Json.of("threadId", threadId, "input", input, "clientUserMessageId", client);
+        PendingSend pending = new PendingSend(method, running, typed, quote, text, selected, model, effort);
         sending = true;
         stickyError = false;
         refreshComposer();
+        if (staged == 0) {
+            dispatchTurn(pending, Collections.emptyList(), app::call);
+            return;
+        }
+
+        ArrayList<AttachmentTransfer.Part> parts = new ArrayList<>();
+        for (Attachment item : selected) {
+            if (item.staged()) parts.add(new AttachmentTransfer.Part(item.name, item.snapshot, item.bytes));
+        }
+        String epoch = app.eventEpoch();
+        AttachmentTransfer.Call sameDesktop = (operation, params, callback) -> {
+            if (epoch.equals(app.eventEpoch())) app.call(operation, params, callback);
+            else callback.done(null, "桌面连接已更新，请重试发送。");
+        };
+        attachmentTransfer = new AttachmentTransfer(app.main, sameDesktop, threadId, parts, app.documentUploadChunk(),
+            new AttachmentTransfer.Listener() {
+                @Override public void progress(int sent, int total) {
+                    if (!closed) showTransfer("正在上传 " + attachmentSize(sent) + " / " + attachmentSize(total),
+                        (int) (sent * 100L / total));
+                }
+                @Override public void done(List<String> ids, String error, boolean canceled) {
+                    attachmentTransfer = null;
+                    if (closed) {
+                        AttachmentTransfer.release(app.main, sameDesktop, ids);
+                        return;
+                    }
+                    hideTransfer();
+                    if (canceled || error != null) {
+                        sending = false;
+                        refreshComposer();
+                        if (error != null) failure(error);
+                        else app.toast("已取消附件上传，可以重新发送。");
+                        return;
+                    }
+                    if (!pending.running.isEmpty() && !pending.running.equals(timeline.activeTurn)
+                        || pending.method.equals("turn/start") && (!timeline.activeTurn.isEmpty() || activeStatus())) {
+                        AttachmentTransfer.release(app.main, sameDesktop, ids);
+                        sending = false;
+                        refreshComposer();
+                        failure("上传期间会话状态发生变化，请重新选择发送方式。");
+                        return;
+                    }
+                    dispatchTurn(pending, ids, sameDesktop);
+                }
+            });
+        renderNotice("");
+        showTransfer("准备上传 " + attachmentSize(staged), 0);
+        attachmentTransfer.start();
+    }
+
+    private void dispatchTurn(PendingSend pending, List<String> ids, AttachmentTransfer.Call remote) {
+        String method = pending.method;
+        String text = pending.text;
+        List<Attachment> selected = pending.selected;
+        String client = UUID.randomUUID().toString();
+        JSONArray input = new JSONArray();
+        if (!text.isEmpty()) input.put(Json.of("type", "text", "text", text, "text_elements", new JSONArray()));
+        int uploaded = 0;
+        for (Attachment item : selected) {
+            input.put(item.staged() ? Json.of("type", "file", "name", item.name, "uploadId", ids.get(uploaded++)) : item.input);
+        }
+        JSONObject args;
+        if (method.equals("remote/queue")) args = Json.of("threadId", threadId, "text", text);
+        else if (method.equals("thread/queue/add")) args = Json.of("threadId", threadId, "input", input);
+        else if (method.equals("turn/steer")) args = Json.of("threadId", threadId, "expectedTurnId", pending.running,
+            "input", input, "clientUserMessageId", client);
+        else if (!pending.model.isEmpty() && !pending.effort.isEmpty()) args = Json.of("threadId", threadId, "input", input,
+            "model", pending.model, "effort", pending.effort,
+            "clientUserMessageId", client);
+        else if (!pending.model.isEmpty()) args = Json.of("threadId", threadId, "input", input, "model", pending.model, "clientUserMessageId", client);
+        else args = Json.of("threadId", threadId, "input", input, "clientUserMessageId", client);
         renderNotice("等待电脑确认…");
-        app.call(method, args, (result, error) -> {
+        remote.send(method, args, (result, error) -> {
+            if (error != null) AttachmentTransfer.release(app.main, remote, ids);
             if (closed) return;
             sending = false;
             if (error != null) {
@@ -1051,10 +1406,17 @@ final class ChatScreen {
                 refreshComposer();
                 return;
             }
-            if (composer.getText().toString().trim().equals(text)) composer.setText("");
+            if (draft().equals(pending.typed) && replyQuote.equals(pending.quote)) {
+                composer.setText("");
+                setReplyQuote("");
+                app.dismissKeyboard();
+            }
             if (attachments.removeAll(selected)) showSelectedAttachments();
-            if (method.equals("remote/queue") || method.equals("thread/queue/add")) renderNotice("已进入桌面端待发送队列");
-            else {
+            discardSnapshots(selected);
+            if (method.equals("remote/queue") || method.equals("thread/queue/add")) {
+                renderNotice("");
+                app.toast("已加入待发送队列");
+            } else {
                 JSONObject turn = result.optJSONObject("turn");
                 String id = Json.string(turn, "id");
                 if (!id.isEmpty()) {
@@ -1069,7 +1431,6 @@ final class ChatScreen {
                 rebuildRows = true;
                 render();
             }
-            app.dismissKeyboard();
             statusChanged();
         });
     }
@@ -1140,62 +1501,188 @@ final class ChatScreen {
             .show();
     }
 
-    private record Answer(String id, RadioGroup options, EditText custom) {}
+    private record AnswerChoice(String label, String detail) {}
+    private record AnswerPrompt(String id, String title, List<AnswerChoice> choices, boolean allowCustom) {}
+    private record AnswerField(RadioGroup options, EditText custom) {
+        String value() {
+            RadioButton selected = options.findViewById(options.getCheckedRadioButtonId());
+            if (custom != null && custom.getVisibility() == View.VISIBLE) return custom.getText().toString().trim();
+            return selected != null && selected.getTag() instanceof String option ? option : "";
+        }
+    }
 
     private void answerDialog(String requestId, JSONObject params) {
-        LinearLayout questions = ui.vertical();
-        ui.inset(questions, 20, 8, 20, 11);
-        ArrayList<Answer> answers = new ArrayList<>();
+        ArrayList<AnswerPrompt> prompts = new ArrayList<>();
         for (JSONObject question : Json.rows(params.optJSONArray("questions"))) {
             String id = Json.string(question, "id");
             if (id.isEmpty()) continue;
             String label = Json.first(Json.string(question, "question"), Json.string(question, "header"));
-            questions.addView(ui.bold(label, 15, TEXT), ui.whole());
-            ui.gap(questions, 4);
-            RadioGroup options = new RadioGroup(app);
+            ArrayList<AnswerChoice> choices = new ArrayList<>();
             for (JSONObject item : Json.rows(question.optJSONArray("options"))) {
                 String option = Json.string(item, "label");
-                RadioButton choice = new RadioButton(app);
-                choice.setId(View.generateViewId());
-                choice.setTag(option);
-                String detail = Json.string(item, "description");
-                choice.setText(detail.isEmpty() ? option : option + "\n" + detail);
-                options.addView(choice, ui.whole());
+                if (!option.trim().isEmpty()) choices.add(new AnswerChoice(option, Json.string(item, "description")));
             }
-            if (options.getChildCount() > 0) questions.addView(options, ui.whole());
-            EditText text = null;
-            if (options.getChildCount() == 0 || question.optBoolean("isOther")) {
-                text = ui.input("输入回答", 3);
-                questions.addView(text, ui.whole());
-            }
-            answers.add(new Answer(id, options, text));
-            ui.gap(questions, 14);
+            prompts.add(new AnswerPrompt(id, label, choices, choices.isEmpty() || question.optBoolean("isOther")));
         }
-        if (answers.isEmpty()) {
+        if (prompts.isEmpty()) {
             app.toast("此请求没有可填写的问题。");
             return;
         }
-        ScrollView scroll = new ScrollView(app);
-        scroll.addView(questions);
-        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("回答 Codex")
-            .setView(scroll).setNegativeButton("取消", null).setPositiveButton("提交", null).create();
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+        answerForm(prompts, null, (answers, done) -> {
             JSONObject response = Json.of();
             try {
-                for (Answer answer : answers) {
-                    RadioButton chosen = answer.options.findViewById(answer.options.getCheckedRadioButtonId());
-                    String text = answer.custom == null ? "" : answer.custom.getText().toString().trim();
-                    if (text.isEmpty() && chosen != null) text = (String) chosen.getTag();
-                    if (text.isEmpty()) {
-                        app.toast("请完成每个问题。");
-                        return;
-                    }
-                    response.put(answer.id, Json.of("answers", new JSONArray().put(text)));
+                for (int i = 0; i < prompts.size(); i++) {
+                    response.put(prompts.get(i).id, Json.of("answers", new JSONArray().put(answers.get(i))));
                 }
             } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
-            resolve(Json.of("requestId", requestId, "answers", response));
-            dialog.dismiss();
+            app.call("remote/pending/respond", Json.of("requestId", requestId, "answers", response), done);
+        });
+    }
+
+    private void answerForm(List<AnswerPrompt> prompts, String preselected,
+                            BiConsumer<List<String>, RemoteLink.Result> submit) {
+        LinearLayout fields = ui.vertical();
+        ui.inset(fields, 22, 10, 22, 12);
+        ArrayList<AnswerField> answers = new ArrayList<>();
+        EditText initialInput = null;
+        for (AnswerPrompt prompt : prompts) {
+            fields.addView(ui.bold(prompt.title, 16, TEXT), ui.whole());
+            ui.gap(fields, 6);
+            RadioGroup options = new RadioGroup(app);
+            for (AnswerChoice choice : prompt.choices) {
+                RadioButton button = answerChoice(choice.detail.isEmpty() ? choice.label : choice.label + "\n" + choice.detail);
+                button.setTag(choice.label);
+                options.addView(button);
+                if (choice.label.equals(preselected)) options.check(button.getId());
+            }
+            EditText custom = prompt.allowCustom ? ui.input("输入你的回答", 4) : null;
+            if (!prompt.choices.isEmpty() && custom != null) {
+                RadioButton other = answerChoice("自己填写");
+                options.addView(other);
+                options.setOnCheckedChangeListener((group, id) -> {
+                    custom.setVisibility(id == other.getId() ? View.VISIBLE : View.GONE);
+                    if (id == other.getId() && group.isShown()) focusInput(custom);
+                });
+                if ("".equals(preselected)) options.check(other.getId());
+                custom.setVisibility(options.getCheckedRadioButtonId() == other.getId() ? View.VISIBLE : View.GONE);
+            }
+            if (options.getChildCount() > 0) fields.addView(options, ui.whole());
+            if (custom != null) {
+                fields.addView(custom, ui.whole());
+                if (initialInput == null && custom.getVisibility() == View.VISIBLE) initialInput = custom;
+            }
+            ui.gap(fields, 14);
+            answers.add(new AnswerField(options, custom));
+        }
+        ScrollView scroll = new ScrollView(app);
+        scroll.addView(fields);
+        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("回答 Codex")
+            .setView(scroll).setNegativeButton("取消", null).setPositiveButton("发送回答", null).create();
+        dialog.show();
+        if (dialog.getWindow() != null && prompts.stream().anyMatch(AnswerPrompt::allowCustom)) {
+            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        if (initialInput != null) focusInput(initialInput);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            List<String> values = new ArrayList<>();
+            for (AnswerField field : answers) {
+                String value = field.value();
+                if (value.isEmpty()) {
+                    app.toast("请选择选项或填写回答。");
+                    return;
+                }
+                values.add(value);
+            }
+            button.setEnabled(false);
+            dialog.setCancelable(false);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+            submit.accept(values, (result, error) -> {
+                if (!dialog.isShowing()) return;
+                if (error != null) {
+                    app.toast(error);
+                    button.setEnabled(true);
+                    dialog.setCancelable(true);
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                } else {
+                    dialog.dismiss();
+                    app.toast("回答已发送");
+                    app.refreshPending();
+                }
+            });
+        });
+    }
+
+    private RadioButton answerChoice(String label) {
+        RadioButton option = new RadioButton(app);
+        option.setId(View.generateViewId());
+        option.setText(label);
+        option.setTextSize(15);
+        option.setMinHeight(ui.dp(48));
+        return option;
+    }
+
+    private void focusInput(EditText input) {
+        input.requestFocus();
+        input.post(() -> {
+            InputMethodManager keyboard = app.getSystemService(InputMethodManager.class);
+            if (keyboard != null && input.hasFocus()) keyboard.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
+    private void openQuestion(Timeline.Item item, ConversationQuestions.Question question, String preselected) {
+        if (!app.ready()) {
+            app.toast("电脑当前未连接，请连接后回答。");
+            return;
+        }
+        List<AnswerChoice> options = new ArrayList<>();
+        for (String label : question.options()) options.add(new AnswerChoice(label, ""));
+        AnswerPrompt prompt = new AnswerPrompt("", question.title(), options, true);
+        answerForm(Collections.singletonList(prompt), preselected, (values, done) -> sendQuestionReply(item.id, question, values.get(0), done));
+    }
+
+    private void sendQuestionReply(String itemId, ConversationQuestions.Question question, String answer, RemoteLink.Result done) {
+        if (!app.ready() || sending || sendingAnswer) {
+            done.done(null, "电脑未就绪，请稍后重试。");
+            return;
+        }
+        if (adapter.answered(itemId, question)) {
+            done.done(null, "这道题已在原会话中回答。关闭窗口即可看到更新。");
+            return;
+        }
+        ConversationQuestions.Reply reply = new ConversationQuestions.Reply(itemId, question.index(), question.title(), answer);
+        String text = ConversationQuestions.encode(Collections.singletonList(reply));
+        if (text.length() > 40_000) {
+            done.done(null, "回答超过电脑端的消息长度限制，请缩短后重试。");
+            return;
+        }
+        String client = UUID.randomUUID().toString();
+        JSONArray input = new JSONArray().put(Json.of("type", "text", "text", text, "text_elements", new JSONArray()));
+        JSONObject params = Json.of("threadId", threadId, "input", input, "clientUserMessageId", client);
+        String active = timeline.activeTurn;
+        boolean steer = !active.isEmpty() && app.supports("turn/steer");
+        if (steer) {
+            try { params.put("expectedTurnId", active); }
+            catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
+        sendingAnswer = true;
+        refreshComposer();
+        app.call(steer ? "turn/steer" : "turn/start", params, (result, error) -> {
+            sendingAnswer = false;
+            if (!closed) {
+                if (error == null) {
+                    JSONObject turn = result.optJSONObject("turn");
+                    String turnId = Json.string(turn, "id");
+                    if (!turnId.isEmpty() && Json.string(turn, "status").equals("inProgress")) timeline.activeTurn = turnId;
+                    timeline.sent(client, text);
+                    savedMarker = desktopMarker = "";
+                    markCacheChanged();
+                    rebuildRows = true;
+                    schedule();
+                }
+                refreshComposer();
+            }
+            done.done(result, error);
         });
     }
 
@@ -1212,6 +1699,14 @@ final class ChatScreen {
     private void actions() {
         ArrayList<String> labels = new ArrayList<>();
         ArrayList<Runnable> tasks = new ArrayList<>();
+        action(labels, tasks, null, "执行过程", () -> showTab("activity"));
+        action(labels, tasks, null, "文件变更", () -> showTab("diff"));
+        if (hasEarlierMessages()) {
+            action(labels, tasks, null, gapCursor.isEmpty() ? "加载更早消息" : "补齐消息", () -> reload(true));
+        }
+        if (!timeline.activeTurn.isEmpty() && app.supports("turn/interrupt")) {
+            action(labels, tasks, null, "停止当前执行", this::confirmStop);
+        }
         action(labels, tasks, null, "刷新原会话", () -> reload(false));
         action(labels, tasks, null, "查找已载入的会话内容", this::findContent);
         if (screen.equals("diff") && !displayedDiff.isEmpty()) {
@@ -1237,22 +1732,46 @@ final class ChatScreen {
             (result, error) -> { if (error != null) failure(error); else renderNotice("上下文整理已启动"); }));
         if (app.isArchived(threadId)) action(labels, tasks, "thread/unarchive", "恢复会话", () -> archive(false));
         else action(labels, tasks, "thread/archive", "归档会话", () -> archive(true));
-        new AlertDialog.Builder(app).setTitle("原会话操作")
-            .setItems(labels.toArray(new String[0]), (dialog, entry) -> tasks.get(entry).run()).show();
+        PopupMenu menu = new PopupMenu(app, moreActions, Gravity.END);
+        for (int i = 0; i < labels.size(); i++) menu.getMenu().add(Menu.NONE, i, i, labels.get(i));
+        menu.setOnMenuItemClickListener(item -> {
+            tasks.get(item.getItemId()).run();
+            return true;
+        });
+        menu.show();
     }
 
     private void messageActions(Timeline.Item item) {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
-        action(labels, actions, null, "复制消息", () -> copyContent(item.text));
-        action(labels, actions, "thread/fork", "从这轮创建分支", () ->
-            app.call("thread/fork", Json.of("threadId", threadId, "lastTurnId", item.turn),
-                (result, error) -> { if (error != null) failure(error); else app.newThread(result); }));
-        if (timeline.activeTurn.isEmpty() && !activeStatus()) {
-            action(labels, actions, "thread/revert", "恢复到这轮之前", () -> confirmRevert(item));
+        action(labels, actions, null, "复制消息", () -> copyContent(item.displayText()));
+        if (item.type.equals("agentMessage")) action(labels, actions, null, "回复这条消息", () -> replyTo(item));
+        if (item.nativeSeen && !item.turn.isEmpty() && app.ready()) {
+            action(labels, actions, "thread/fork", "从这轮创建分支", () ->
+                app.call("thread/fork", Json.of("threadId", threadId, "lastTurnId", item.turn),
+                    (result, error) -> { if (error != null) failure(error); else app.newThread(result); }));
+            if (timeline.activeTurn.isEmpty() && !activeStatus()) {
+                action(labels, actions, "thread/revert", "恢复到这轮之前", () -> confirmRevert(item));
+            }
         }
         new AlertDialog.Builder(app).setTitle("原消息操作").setItems(labels.toArray(new String[0]),
             (dialog, index) -> actions.get(index).run()).setNegativeButton("取消", null).show();
+    }
+
+    private void replyTo(Timeline.Item item) {
+        String excerpt = Json.first(item.text.toString(), item.title).replaceAll("\\s+", " ").trim();
+        setReplyQuote(Timeline.truncate(excerpt, 150));
+        composer.setSelection(composer.length());
+        focusInput(composer);
+    }
+
+    private void setReplyQuote(String excerpt) {
+        replyQuote = excerpt;
+        boolean quoting = !excerpt.isEmpty();
+        replyBar.setVisibility(quoting ? View.VISIBLE : View.GONE);
+        setLabel(replyExcerpt, excerpt);
+        composer.setHint(quoting ? "填写回复" : "问问 Codex");
+        composer.setContentDescription(quoting ? "填写回复" : "给 Codex 发消息");
     }
 
     private void confirmRevert(Timeline.Item item) {
@@ -1290,7 +1809,7 @@ final class ChatScreen {
             app.dismissKeyboard();
             ArrayList<String> hints = new ArrayList<>();
             for (Timeline.Item item : matches) {
-                String snippet = Json.first(item.text.toString().replace('\n', ' '), item.detail);
+                String snippet = Json.first(item.displayText().toString().replace('\n', ' '), item.detail);
                 int start = snippet.toLowerCase(Locale.ROOT).indexOf(term.toLowerCase(Locale.ROOT));
                 if (start > 32) snippet = "…" + snippet.substring(Math.min(snippet.length(), start - 20));
                 hints.add(item.title + " · " + Timeline.truncate(snippet, 104));
@@ -1298,9 +1817,7 @@ final class ChatScreen {
             new AlertDialog.Builder(app).setTitle("匹配内容")
                 .setItems(hints.toArray(new String[0]), (dialog, index) -> {
                     Timeline.Item item = matches.get(index);
-                    showTab(item.chat() ? "chat" : "activity");
-                    int result = adapter.indexOf(item.id);
-                    if (result >= 0) list.setSelectionFromTop(result, ui.dp(6));
+                    revealRow(item.chat() ? "chat" : "activity", item.id);
                 }).show();
         });
     }
@@ -1339,7 +1856,13 @@ final class ChatScreen {
         new AlertDialog.Builder(app).setTitle(archive ? "归档原会话？" : "恢复原会话？")
             .setNegativeButton("取消", null).setPositiveButton(archive ? "归档" : "恢复", (dialog, index) ->
                 app.call(archive ? "thread/archive" : "thread/unarchive", Json.of("threadId", threadId),
-                    (result, error) -> { if (error != null) failure(error); else app.backToHome(true); })).show();
+                    (result, error) -> {
+                        if (error != null) failure(error);
+                        else {
+                            app.archiveChanged(thread, archive);
+                            app.backToHome(true);
+                        }
+                    })).show();
     }
 
     private void moveTo(boolean project) {
@@ -1549,13 +2072,20 @@ final class ChatScreen {
         popup.setBackgroundDrawable(ui.shape(PANEL, 21, 0));
         popup.setElevation(ui.dp(14));
         popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+        TextView heading = ui.bold("添加到消息", 12, MUTED);
+        ui.inset(heading, 13, 9, 13, 5);
+        if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        menu.addView(heading, ui.whole());
         if (app.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) {
             addInputAction(menu, popup, Symbol.CAMERA, "拍照", app::takePhoto);
         }
         addInputAction(menu, popup, Symbol.PHOTO, "上传照片", () -> openPicker(true));
-        if (app.documentLimit() > 0) addInputAction(menu, popup, Symbol.FILE, "上传文件", () -> openPicker(false));
+        int maximumDocument = Math.max(app.documentLimit(), app.documentUploadLimit());
+        if (maximumDocument > 0) {
+            addInputAction(menu, popup, Symbol.FILE, "上传文件 · 最大 " + attachmentSize(maximumDocument), () -> openPicker(false));
+        }
         if (app.ready() && app.supports("model/list")) {
-            addInputAction(menu, popup, Symbol.MODEL, "选择模型", this::chooseModel);
+            addInputAction(menu, popup, Symbol.MODEL, model.isEmpty() ? "选择模型" : "模型 · " + model, this::chooseModel);
         }
         menu.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
@@ -1571,8 +2101,12 @@ final class ChatScreen {
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(icon);
         TextView text = ui.bold(label, 15, TEXT);
+        text.setMaxLines(1);
+        text.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(text, ui.weight());
         row.setFocusable(true);
+        row.setContentDescription(label);
+        text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.setOnClickListener(view -> {
             popup.dismiss();
             action.run();
@@ -1640,7 +2174,12 @@ final class ChatScreen {
         composer.setMaxLines(attachments.isEmpty() ? 4 : 2);
         for (Attachment item : attachments) {
             AttachmentPreview card = new AttachmentPreview(app, ui, null, () -> {
-                attachments.remove(item);
+                if (sending) {
+                    app.toast(attachmentTransfer != null ? "取消上传后可移除附件。" : "正在等待电脑确认发送。");
+                    return;
+                }
+                if (!attachments.remove(item)) return;
+                discardSnapshots(Collections.singletonList(item));
                 showSelectedAttachments();
                 refreshComposer();
             });
@@ -1666,8 +2205,34 @@ final class ChatScreen {
             .setPositiveButton("关闭", null).show();
     }
 
+    private void showTransfer(String message, int percent) {
+        setLabel(transferStatus, message);
+        transferProgress.setIndeterminate(percent < 0);
+        if (percent >= 0) transferProgress.setProgress(percent);
+        transferControls.setVisibility(View.VISIBLE);
+        updateInputVisibility();
+    }
+
+    private void hideTransfer() {
+        transferControls.setVisibility(View.GONE);
+        updateInputVisibility();
+    }
+
+    private void cancelAttachmentWork() {
+        if (attachmentTransfer != null) attachmentTransfer.cancel();
+        if (preparingAttachments != null) {
+            preparingAttachments.worker.interrupt();
+            List<Attachment> pending = preparingAttachments.ready.getAndSet(null);
+            if (pending != null) discardSnapshots(pending);
+            preparingAttachments = null;
+            loadingImage = false;
+            hideTransfer();
+            if (!closed) refreshComposer();
+        }
+    }
+
     void attach(List<Uri> uris, boolean imagesOnly, Runnable cleanup) {
-        if (closed || loadingImage || uris.isEmpty()) {
+        if (closed || loadingImage || sending || uris.isEmpty()) {
             cleanup.run();
             return;
         }
@@ -1677,72 +2242,130 @@ final class ChatScreen {
             app.toast(slots > 0 ? "还可以添加 " + slots + " 个附件，请少选一些。" : "附件已达到数量上限。");
             return;
         }
-        int budget = app.attachmentBudget() - attachmentBytes(attachments);
-        if (budget <= 0) {
+        int inlineUsed = attachmentBytes(attachments, false);
+        int inlineRemaining = app.attachmentBudget() - inlineUsed;
+        int uploadLimit = app.documentUploadLimit();
+        int totalRemaining = uploadLimit <= 0 ? inlineRemaining
+            : app.documentUploadBudget() - inlineUsed - attachmentBytes(attachments, true);
+        if (totalRemaining <= 0 || imagesOnly && inlineRemaining <= 0) {
             cleanup.run();
             app.toast("附件已达到大小上限。请先移除一个附件。");
             return;
         }
         loadingImage = true;
-        renderNotice("正在准备 " + uris.size() + " 个附件…");
+        showTransfer("正在准备 " + uris.size() + " 个附件…", -1);
         refreshComposer();
         int maxDocument = app.documentLimit();
         Set<String> extensions = app.documentExtensions();
-        new Thread(() -> {
+        Set<File> selectedSnapshots = new HashSet<>();
+        for (Attachment item : attachments) if (item.staged()) selectedSnapshots.add(item.snapshot);
+        AtomicReference<List<Attachment>> ready = new AtomicReference<>();
+        Thread worker = new Thread(() -> {
+            Thread current = Thread.currentThread();
             List<Attachment> prepared = null;
             String issue = null;
             try {
-                prepared = prepareAttachments(uris, imagesOnly, maxDocument, extensions, budget);
+                if (uploadLimit > 0) deleteExpiredSnapshots(selectedSnapshots);
+                prepared = prepareAttachments(uris, imagesOnly, maxDocument, uploadLimit, extensions, inlineRemaining, totalRemaining);
             } catch (IllegalArgumentException invalid) { issue = invalid.getMessage(); }
             catch (Exception unreadable) {
                 issue = "有附件无法读取，或压缩后仍超过大小限制。";
             } finally {
                 cleanup.run();
             }
-            List<Attachment> files = prepared;
+            ready.set(prepared);
+            if (current.isInterrupted()) {
+                List<Attachment> canceled = ready.getAndSet(null);
+                if (canceled != null) discardSnapshots(canceled);
+                return;
+            }
             String error = issue;
             app.main.post(() -> {
-                if (closed) return;
+                List<Attachment> files = ready.getAndSet(null);
+                if (closed || preparingAttachments == null || preparingAttachments.worker != current) {
+                    if (files != null) discardSnapshots(files);
+                    return;
+                }
+                preparingAttachments = null;
                 loadingImage = false;
-                renderNotice("");
+                hideTransfer();
                 if (files == null) app.toast(error);
                 else attachments.addAll(files);
                 showSelectedAttachments();
                 refreshComposer();
             });
-        }, "image-picker").start();
+        }, "attachment-picker");
+        preparingAttachments = new Preparation(worker, ready);
+        worker.start();
     }
 
-    private List<Attachment> prepareAttachments(List<Uri> uris, boolean imagesOnly, int documentLimit,
-                                                 Set<String> extensions, int budget) throws IOException {
+    private List<Attachment> prepareAttachments(List<Uri> uris, boolean imagesOnly, int inlineLimit, int uploadLimit,
+                                                 Set<String> extensions, int inlineRemaining, int totalRemaining) throws IOException {
         Attachment[] result = new Attachment[uris.size()];
         int images = 0;
-        int remaining = budget;
-        for (int i = 0; i < uris.size(); i++) {
-            Uri uri = uris.get(i);
-            String type = imagesOnly ? "image/*" : app.getContentResolver().getType(uri);
-            if (type != null && type.startsWith("image/")) images++;
-            else {
-                result[i] = document(uri, documentLimit, extensions);
-                remaining -= result[i].bytes;
-                if (remaining < 0) throw new IllegalArgumentException("所有附件超过本次剩余的 " + attachmentSize(budget) + "。");
+        boolean completed = false;
+        try {
+            for (int i = 0; i < uris.size(); i++) {
+                checkPreparation();
+                Uri uri = uris.get(i);
+                String type = imagesOnly ? "image/*" : app.getContentResolver().getType(uri);
+                if (type != null && type.startsWith("image/")) images++;
+                else {
+                    boolean staged = uploadLimit > 0;
+                    int max = staged ? Math.min(uploadLimit, totalRemaining)
+                        : Math.min(inlineLimit, Math.min(inlineRemaining, totalRemaining));
+                    if (max <= 0) throw new IllegalArgumentException("附件已达到大小上限。请先移除一个附件。");
+                    result[i] = document(uri, max, extensions, staged);
+                    totalRemaining -= result[i].bytes;
+                    if (!staged) inlineRemaining -= result[i].bytes;
+                }
+            }
+            for (int i = 0; i < result.length; i++) {
+                checkPreparation();
+                if (result[i] != null) continue;
+                int imageBudget = Math.min(MAX_IMAGE_BYTES, Math.min(inlineRemaining, totalRemaining) / images--);
+                if (imageBudget < 1024) throw new IllegalArgumentException("剩余附件空间不足以加入这些照片。");
+                result[i] = imageAttachment(uris.get(i), imageBudget);
+                inlineRemaining -= result[i].bytes;
+                totalRemaining -= result[i].bytes;
+            }
+            completed = true;
+            return Collections.unmodifiableList(Arrays.asList(result));
+        } finally {
+            if (!completed) for (Attachment item : result) {
+                if (item != null && item.staged()) item.snapshot.delete();
             }
         }
-        for (int i = 0; i < result.length; i++) {
-            if (result[i] != null) continue;
-            int imageBudget = Math.min(MAX_IMAGE_BYTES, remaining / images--);
-            if (imageBudget < 1024) throw new IllegalArgumentException("附件大小不足以加入这些照片。");
-            result[i] = imageAttachment(uris.get(i), imageBudget);
-            remaining -= result[i].bytes;
+    }
+
+    private static int attachmentBytes(List<Attachment> values, boolean staged) {
+        return values.stream().filter(item -> item.staged() == staged).mapToInt(Attachment::bytes).sum();
+    }
+
+    private void deleteExpiredSnapshots(Set<File> selected) {
+        File[] files = app.getCacheDir().listFiles((folder, name) -> name.startsWith(SNAPSHOT_PREFIX) && name.endsWith(".part"));
+        if (files == null) return;
+        long oldest = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        for (File file : files) {
+            if (!selected.contains(file) && file.isFile() && file.lastModified() < oldest) file.delete();
         }
-        return List.of(result);
     }
 
-    private static int attachmentBytes(List<Attachment> values) {
-        return values.stream().mapToInt(Attachment::bytes).sum();
+    private static void discardSnapshots(List<Attachment> items) {
+        ArrayList<File> snapshots = new ArrayList<>();
+        for (Attachment item : items) if (item.staged()) snapshots.add(item.snapshot);
+        if (!snapshots.isEmpty()) {
+            new Thread(() -> {
+                for (File snapshot : snapshots) snapshot.delete();
+            }, "attachment-cleanup").start();
+        }
     }
 
-    private Attachment document(Uri uri, int max, Set<String> extensions) throws IOException {
+    private static void checkPreparation() throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new IOException("Attachment preparation cancelled");
+    }
+
+    private Attachment document(Uri uri, int max, Set<String> extensions, boolean staged) throws IOException {
         String name = null;
         try (var metadata = app.getContentResolver().query(uri,
             new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
@@ -1751,7 +2374,7 @@ final class ChatScreen {
                 int sizeColumn = metadata.getColumnIndex(OpenableColumns.SIZE);
                 if (nameColumn >= 0) name = metadata.getString(nameColumn);
                 if (sizeColumn >= 0 && !metadata.isNull(sizeColumn) && metadata.getLong(sizeColumn) > max) {
-                    throw new IllegalArgumentException("文档最大允许 " + (max / 1024) + " KiB。");
+                    throw new IllegalArgumentException("这次可添加的单个文件上限为 " + attachmentSize(max) + "。");
                 }
             }
         }
@@ -1763,20 +2386,51 @@ final class ChatScreen {
         if (dot <= 0 || !extensions.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException("支持的文档格式为 " + TextUtils.join("、", extensions) + "。");
         }
+        String label = name.substring(dot + 1).toUpperCase(Locale.ROOT);
+        if (staged) return snapshotDocument(uri, name, label, max);
         ByteArrayOutputStream content = new ByteArrayOutputStream(Math.min(32_768, max));
-        byte[] block = new byte[8_192];
         try (InputStream source = app.getContentResolver().openInputStream(uri)) {
-            if (source == null) throw new IOException("Missing document");
-            int bytes;
-            while ((bytes = source.read(block)) >= 0) {
-                if (content.size() + bytes > max) throw new IllegalArgumentException("文档最大允许 " + (max / 1024) + " KiB。");
-                content.write(block, 0, bytes);
-            }
+            copyDocument(source, content, max);
         }
-        if (content.size() == 0) throw new IllegalArgumentException("文档没有可发送的内容。");
         return new Attachment(Json.of("type", "file", "name", name,
             "base64", Base64.encodeToString(content.toByteArray(), Base64.NO_WRAP)), name,
-            name.substring(dot + 1).toUpperCase(Locale.ROOT) + "  ·  " + attachmentSize(content.size()), null, content.size());
+            label + " · " + attachmentSize(content.size()), null, content.size(), null);
+    }
+
+    private Attachment snapshotDocument(Uri uri, String name, String label, int max) throws IOException {
+        File snapshot = File.createTempFile(SNAPSHOT_PREFIX, ".part", app.getCacheDir());
+        boolean retained = false;
+        try {
+            int size;
+            try (InputStream source = app.getContentResolver().openInputStream(uri);
+                 FileOutputStream output = new FileOutputStream(snapshot)) {
+                size = copyDocument(source, output, max);
+            }
+            Attachment result = new Attachment(Json.of("type", "file", "name", name), name,
+                label + " · " + attachmentSize(size), null, size, snapshot);
+            retained = true;
+            return result;
+        } finally {
+            if (!retained) snapshot.delete();
+        }
+    }
+
+    private static int copyDocument(InputStream source, OutputStream output, int max) throws IOException {
+        if (source == null) throw new IOException("Missing document");
+        byte[] block = new byte[32 * 1024];
+        int total = 0;
+        while (true) {
+            checkPreparation();
+            int bytes = source.read(block);
+            if (bytes < 0) break;
+            if (bytes > max - total) {
+                throw new IllegalArgumentException("这次可添加的单个文件上限为 " + attachmentSize(max) + "。");
+            }
+            output.write(block, 0, bytes);
+            total += bytes;
+        }
+        if (total == 0) throw new IllegalArgumentException("文档没有可发送的内容。");
+        return total;
     }
 
     private Attachment imageAttachment(Uri image, int budget) throws IOException {
@@ -1824,7 +2478,7 @@ final class ChatScreen {
                         thumbnailSize.inSampleSize = imageSample(thumbnailSize, 224);
                         Bitmap thumbnail = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, thumbnailSize);
                         return new Attachment(Json.of("type", "image", "url", imageUrl), name,
-                            "图片  ·  " + attachmentSize(encoded.length), thumbnail, encoded.length);
+                            "图片  ·  " + attachmentSize(encoded.length), thumbnail, encoded.length, null);
                     }
                 }
                 if (Math.max(bitmap.getWidth(), bitmap.getHeight()) <= 320) throw new IOException("Image too large");
@@ -1854,7 +2508,10 @@ final class ChatScreen {
     }
 
     private static String attachmentSize(int bytes) {
-        return bytes < 1024 ? bytes + " B" : Math.round(bytes / 1024f) + " KB";
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return Math.round(bytes / 1024f) + " KiB";
+        if (bytes % (1024 * 1024) == 0) return bytes / (1024 * 1024) + " MiB";
+        return String.format(Locale.ROOT, "%.1f MiB", bytes / (1024f * 1024f));
     }
 
     private static CharSequence colorPatch(String diff) {
@@ -1878,7 +2535,7 @@ final class ChatScreen {
     private void openOutput(Timeline.Item item) {
         boolean canReloadClipped = item.clipped && item.nativeSeen && !item.turn.isEmpty() && app.supports("thread/items/read");
         if (!item.outputDeferred && !canReloadClipped) {
-            showOutput(item.title, item.text.toString() + (item.clipped ? "\n\n… 单项内容达到手机显示上限" : ""));
+            showOutput(item.title, item.displayText().toString() + (item.clipped ? "\n\n… 单项内容达到手机显示上限" : ""));
             return;
         }
         if (!app.supports("thread/items/read")) { app.toast("当前 Codex 版本未提供单项完整输出。"); return; }
@@ -1894,7 +2551,7 @@ final class ChatScreen {
                 if (loaded != null) {
                     dirty.add(loaded.id);
                     schedule();
-                    showOutput(loaded.title, loaded.text.toString() + (loaded.clipped ? "\n\n… 单项内容达到手机显示上限" : ""));
+                    showOutput(loaded.title, loaded.displayText().toString() + (loaded.clipped ? "\n\n… 单项内容达到手机显示上限" : ""));
                 }
             });
     }
@@ -1912,16 +2569,109 @@ final class ChatScreen {
 
     private final class MessageAdapter extends BaseAdapter {
         private final Map<String, Integer> indexes = new HashMap<>();
+        private final Map<String, Map<Integer, ConversationQuestions.Reply>> answers = new HashMap<>();
         private List<Timeline.Item> rows = new ArrayList<>();
-        private record Holder(LinearLayout line, LinearLayout bubble, TextView time, TextView title, TextView command,
-                              TextView detail, TextView body, LinearLayout media, TextView image, TextView more,
-                              ImageButton action, ImageButton copy) {}
+        private record Formatted(String source, CharSequence text) {}
+        private final LruCache<String, Formatted> markdown = new LruCache<>(160_000) {
+            @Override protected int sizeOf(String key, Formatted formatted) { return formatted.source.length() + 1; }
+        };
+
+        private final class Holder {
+            final LinearLayout line;
+            final LinearLayout bubble;
+            final TextView time;
+            final TextView title;
+            final TextView command;
+            final TextView detail;
+            final TextView body;
+            final LinearLayout questions;
+            final LinearLayout media;
+            final TextView image;
+            final TextView more;
+            final ImageButton copy;
+            final LinearLayout messageTools;
+            Timeline.Item item;
+            int index;
+            String styling = "";
+            String bodySource = "";
+            boolean styledBody;
+            List<ConversationQuestions.Question> shownQuestions = Collections.emptyList();
+            Map<Integer, ConversationQuestions.Reply> shownAnswers = Collections.emptyMap();
+            String questionItemId = "";
+
+            Holder(LinearLayout line, LinearLayout bubble, TextView time, TextView title, TextView command,
+                   TextView detail, TextView body, LinearLayout questions, LinearLayout media, TextView image, TextView more,
+                   ImageButton copy, LinearLayout messageTools, TextView reply) {
+                this.line = line;
+                this.bubble = bubble;
+                this.time = time;
+                this.title = title;
+                this.command = command;
+                this.detail = detail;
+                this.body = body;
+                this.questions = questions;
+                this.media = media;
+                this.image = image;
+                this.more = more;
+                this.copy = copy;
+                this.messageTools = messageTools;
+                copy.setOnClickListener(view -> copyContent(item.displayText()));
+                reply.setOnClickListener(view -> replyTo(item));
+                image.setOnClickListener(view -> preview(item));
+                more.setOnClickListener(view -> openOutput(item));
+                bubble.setOnLongClickListener(clicked -> {
+                    if (!canUseMessageActions(item)) return false;
+                    messageActions(item);
+                    return true;
+                });
+                body.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
+                    @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) { return true; }
+                    @Override public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+                        boolean available = canUseMessageActions(item);
+                        boolean present = menu.findItem(MESSAGE_ACTION_MENU_ID) != null;
+                        if (available && !present) menu.add(Menu.NONE, MESSAGE_ACTION_MENU_ID, Menu.NONE, "消息操作");
+                        if (!available && present) menu.removeItem(MESSAGE_ACTION_MENU_ID);
+                        return available != present;
+                    }
+                    @Override public boolean onActionItemClicked(ActionMode mode, MenuItem menuItem) {
+                        if (menuItem.getItemId() != MESSAGE_ACTION_MENU_ID || !canUseMessageActions(item)) return false;
+                        mode.finish();
+                        messageActions(item);
+                        return true;
+                    }
+                    @Override public void onDestroyActionMode(ActionMode mode) {}
+                });
+                command.setOnClickListener(view -> {
+                    if (screen.equals("chat")) revealRow("activity", item.id);
+                    else {
+                        if (!expandedCommands.add(item.id)) expandedCommands.remove(item.id);
+                        bind(this, item, index);
+                    }
+                });
+            }
+        }
 
         void setRows(List<Timeline.Item> rows) {
             this.rows = rows;
             indexes.clear();
-            for (int i = 0; i < rows.size(); i++) indexes.put(rows.get(i).id, i);
+            answers.clear();
+            for (int i = 0; i < rows.size(); i++) {
+                Timeline.Item item = rows.get(i);
+                indexes.put(item.id, i);
+                for (ConversationQuestions.Reply reply : item.questionReplies) {
+                    answers.computeIfAbsent(reply.itemId(), ignored -> new HashMap<>()).putIfAbsent(reply.index(), reply);
+                }
+            }
             notifyDataSetChanged();
+        }
+
+        boolean answered(String itemId, ConversationQuestions.Question question) {
+            return answered(answers.getOrDefault(itemId, Collections.emptyMap()), question);
+        }
+
+        private boolean answered(Map<Integer, ConversationQuestions.Reply> replies, ConversationQuestions.Question question) {
+            ConversationQuestions.Reply reply = replies.get(question.index());
+            return reply != null && reply.question().equals(question.title());
         }
 
         int indexOf(String id) {
@@ -1938,42 +2688,48 @@ final class ChatScreen {
             Holder holder;
             if (reuse == null) {
                 outer = ui.vertical();
-                ui.inset(outer, 0, 5, 0, 9);
                 TextView time = ui.text("", 11, DIM);
                 time.setGravity(Gravity.CENTER);
-                ui.inset(time, 0, 8, 0, 9);
+                ui.inset(time, 0, 10, 0, 8);
                 outer.addView(time, ui.whole());
                 LinearLayout line = ui.horizontal();
-                line.setGravity(Gravity.END | Gravity.TOP);
-                ImageButton action = ui.icon(Symbol.MORE, "原消息操作", DIM, Color.TRANSPARENT, () -> {});
-                line.addView(action);
+                line.setGravity(Gravity.START | Gravity.TOP);
                 LinearLayout bubble = ui.vertical();
                 TextView title = ui.bold("", 13, MUTED);
                 bubble.addView(title, ui.whole());
                 TextView command = ui.quietButton("命令执行", () -> {});
                 command.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                ui.inset(command, 0, 0, 12, 0);
-                bubble.addView(command, ui.whole());
+                ui.inset(command, 0, 0, 10, 0);
+                bubble.addView(command, ui.stand());
                 TextView detail = ui.text("", 12, MUTED);
                 ui.inset(detail, 0, 6, 0, 0);
                 detail.setTextIsSelectable(true);
                 bubble.addView(detail, ui.whole());
-                TextView body = ui.text("", 15, TEXT);
-                body.setLineSpacing(ui.dp(4), 1.10f);
+                TextView body = ui.text("", 16, TEXT);
+                body.setLineSpacing(ui.dp(4), 1.08f);
                 body.setTextIsSelectable(true);
                 MarkdownText.enableLinks(body);
                 bubble.addView(body, ui.whole());
+                LinearLayout questions = ui.vertical();
+                questions.setVisibility(View.GONE);
+                bubble.addView(questions, ui.whole());
                 LinearLayout media = ui.vertical();
+                media.setVisibility(View.GONE);
                 bubble.addView(media, ui.whole());
                 TextView image = ui.button("查看截图", false, () -> {});
                 bubble.addView(image, ui.stand());
-                TextView more = ui.quietButton("查看输出", () -> {});
+                TextView more = ui.quietButton("查看完整内容", () -> {});
                 bubble.addView(more, ui.stand());
                 ImageButton copy = ui.icon(Symbol.COPY, "复制回复", MUTED, Color.TRANSPARENT, () -> {});
-                bubble.addView(copy);
+                LinearLayout messageTools = ui.horizontal();
+                messageTools.addView(copy);
+                TextView reply = ui.quietButton("回复", () -> {});
+                reply.setContentDescription("回复这条消息");
+                messageTools.addView(reply, ui.stand());
+                bubble.addView(messageTools, ui.whole());
                 line.addView(bubble, ui.whole());
                 outer.addView(line, ui.whole());
-                holder = new Holder(line, bubble, time, title, command, detail, body, media, image, more, action, copy);
+                holder = new Holder(line, bubble, time, title, command, detail, body, questions, media, image, more, copy, messageTools, reply);
                 outer.setTag(holder);
             } else {
                 outer = (LinearLayout) reuse;
@@ -1984,65 +2740,155 @@ final class ChatScreen {
         }
 
         void bind(Holder holder, Timeline.Item item, int index) {
+            holder.item = item;
+            holder.index = index;
+            boolean chatView = screen.equals("chat");
             boolean mine = item.type.equals("userMessage");
             boolean reply = item.type.equals("agentMessage");
-            boolean inline = screen.equals("chat") && item.type.equals("commandExecution");
-            boolean collapsed = inline && !expandedCommands.contains(item.id);
-            boolean code = inline || item.type.equals("commandExecution") || item.type.equals("fileChange");
+            boolean command = item.type.equals("commandExecution");
+            boolean summary = chatView && command;
+            boolean collapsed = summary || command && !expandedCommands.contains(item.id);
+            boolean code = command || item.type.equals("fileChange");
             boolean leading = index == 0 || !rows.get(index - 1).turn.equals(item.turn);
-            holder.time.setVisibility(leading && item.startedAtMs > 0 ? View.VISIBLE : View.GONE);
-            if (leading && item.startedAtMs > 0) holder.time.setText(timeLabel.format(new Date(item.startedAtMs)));
-            LinearLayout.LayoutParams bounds = (LinearLayout.LayoutParams) holder.bubble.getLayoutParams();
-            int width = mine ? -2 : -1;
-            if (bounds.width != width) {
-                bounds.width = width;
-                holder.bubble.setLayoutParams(bounds);
+            String date = leading && item.startedAtMs > 0 ? separator(item.startedAtMs, index, chatView) : "";
+            holder.time.setVisibility(date.isEmpty() ? View.GONE : View.VISIBLE);
+            if (!date.isEmpty()) setLabel(holder.time, date);
+            String style = screen + "|" + item.type;
+            if (!style.equals(holder.styling)) {
+                holder.styling = style;
+                boolean flush = reply || summary;
+                holder.line.setGravity((mine ? Gravity.END : Gravity.START) | Gravity.TOP);
+                int readingWidth = Math.min(660, app.getResources().getConfiguration().screenWidthDp);
+                holder.line.setPaddingRelative(mine ? ui.dp(Math.max(48, (readingWidth - 36) / 5)) : 0,
+                    ui.dp(mine ? 10 : summary ? 2 : 8), 0, ui.dp(mine ? 8 : summary ? 2 : 12));
+                holder.bubble.setLayoutParams(mine ? ui.stand() : ui.whole());
+                holder.bubble.setBackground(mine ? ui.shape(BUBBLE, 19, 0)
+                    : flush ? null : ui.shape(PANEL, 16, LINE));
+                if (flush) ui.inset(holder.bubble, 0, 0, 0, 0);
+                else ui.inset(holder.bubble, 15, 11, 15, 11);
+                holder.body.setTypeface(code ? Typeface.MONOSPACE : Typeface.DEFAULT);
+                holder.body.setTextSize(code ? 12 : item.chat() ? 16 : 14);
+                holder.body.setTextColor(code ? CODE : TEXT);
+                holder.detail.setMaxLines(command ? 4 : 12);
             }
-            holder.line.setPaddingRelative(mine ? ui.dp(16) : 0, 0, 0, 0);
-            holder.bubble.setBackground(mine ? ui.shape(BUBBLE, 22, 0)
-                : reply || inline ? null : ui.shape(PANEL, 15, LINE));
-            if (reply || inline) ui.inset(holder.bubble, 0, 0, 0, 0);
-            else ui.inset(holder.bubble, 14, 11, 14, 11);
-            holder.title.setVisibility(mine || inline || reply && item.settled ? View.GONE : View.VISIBLE);
-            holder.title.setText(reply ? "正在回复" : item.title + (item.status.isEmpty() ? "" : "  ·  " + Json.mapStatus(item.status)));
-            holder.title.setTextColor(reply ? ACCENT : MUTED);
-            holder.title.setOnLongClickListener(view -> { copyContent(item.text); return true; });
-            holder.command.setVisibility(inline ? View.VISIBLE : View.GONE);
-            if (inline) {
-                holder.command.setText(item.title + (collapsed ? "  ›" : "  ⌄"));
-                holder.command.setContentDescription((collapsed ? "展开" : "收起") + "命令执行");
-                holder.command.setOnClickListener(view -> {
-                    if (!expandedCommands.add(item.id)) expandedCommands.remove(item.id);
-                    bind(holder, item, index);
-                });
+            boolean labelled = !mine && !reply && !command;
+            holder.title.setVisibility(labelled ? View.VISIBLE : View.GONE);
+            if (labelled) setLabel(holder.title, item.title + (item.status.isEmpty() ? "" : " · " + Json.mapStatus(item.status)));
+            holder.command.setVisibility(command ? View.VISIBLE : View.GONE);
+            if (summary) {
+                int count = commandsPerTurn.getOrDefault(item.turn, 1);
+                setLabel(holder.command, "命令执行" + (count == 1 ? "" : " · " + count + " 项") + "  ›");
+                holder.command.setContentDescription(count + " 项命令执行，查看执行过程");
+            } else if (command) {
+                String statusLabel = item.status.isEmpty() ? "" : " · " + Json.mapStatus(item.status);
+                setLabel(holder.command, item.title + statusLabel + (collapsed ? "   ＋" : "   −"));
+                holder.command.setContentDescription((collapsed ? "展开" : "收起") + "命令输出" + statusLabel);
             }
-            boolean canAct = mine && item.nativeSeen && !item.turn.isEmpty() && app.ready()
-                && (app.supports("thread/fork") || app.supports("thread/revert"));
-            holder.action.setVisibility(canAct ? View.VISIBLE : View.GONE);
-            if (canAct) holder.action.setOnClickListener(view -> messageActions(item));
-            holder.detail.setText(item.detail);
-            holder.detail.setVisibility(collapsed || item.detail.isEmpty() ? View.GONE : View.VISIBLE);
+            holder.bubble.setLongClickable(canUseMessageActions(item));
+            if (!summary) setLabel(holder.detail, item.detail);
+            holder.detail.setVisibility(summary || item.detail.isEmpty() ? View.GONE : View.VISIBLE);
             SentPayload sent = mine ? sentAttachments.get(item.id) : null;
-            String value = Timeline.truncate(sent == null ? item.text.toString() : sent.text, DRAW_CHARS);
-            holder.body.setTypeface(code ? Typeface.MONOSPACE : Typeface.DEFAULT);
-            holder.body.setTextSize(code ? 12 : item.chat() ? 16 : 14);
-            holder.body.setTextColor(code ? CODE : TEXT);
-            boolean rendered = item.type.equals("agentMessage") || item.type.equals("plan");
-            holder.body.setText(rendered && (item.settled || value.length() <= 5_000) ? MarkdownText.format(value) : value);
-            ui.inset(holder.body, 0, holder.title.getVisibility() == View.VISIBLE ? 6 : 0, 0, 0);
+            int limit = code ? DRAW_CODE_CHARS : DRAW_CHARS;
+            CharSequence content = item.displayText();
+            boolean structured = reply && !item.questions.isEmpty();
+            boolean fallback = structured && ConversationQuestions.isQuestionFallback(content, item.questions);
+            String value = collapsed || fallback ? "" : sent == null ? messagePreview(content, limit, reply && !item.settled)
+                : Timeline.truncate(sent.text, limit);
+            boolean format = reply && item.settled || item.type.equals("plan");
+            if (holder.styledBody != format || !holder.bodySource.equals(value)) {
+                holder.styledBody = format;
+                holder.bodySource = value;
+                holder.body.setText(format ? format(item.id, value) : value);
+            }
+            int top = labelled || command ? ui.dp(6) : 0;
+            if (holder.body.getPaddingTop() != top) holder.body.setPadding(0, top, 0, 0);
             holder.body.setVisibility(collapsed || value.isEmpty() ? View.GONE : View.VISIBLE);
-            holder.copy.setVisibility(reply && item.settled && !value.isEmpty() ? View.VISIBLE : View.GONE);
-            if (reply && item.settled) holder.copy.setOnClickListener(view -> copyContent(item.text));
+            holder.messageTools.setVisibility(reply && item.settled && (!value.isEmpty() || structured) ? View.VISIBLE : View.GONE);
+            bindQuestions(holder, item);
             bindMedia(holder.media, sent);
             boolean canOpen = item.type.equals("imageView") && !item.turn.isEmpty() && app.supports("remote/image/read");
             holder.image.setVisibility(canOpen ? View.VISIBLE : View.GONE);
-            if (canOpen) holder.image.setOnClickListener(view -> preview(item));
-            boolean expandable = !collapsed && (item.outputDeferred || item.text.length() > DRAW_CHARS);
+            boolean expandable = !collapsed && (item.outputDeferred || content.length() > limit);
             holder.more.setVisibility(expandable ? View.VISIBLE : View.GONE);
-            if (expandable) {
-                holder.more.setText(item.outputDeferred ? "从电脑读取完整输出" : item.clipped ? "展开已载入内容" : "展开完整内容");
-                holder.more.setOnClickListener(view -> openOutput(item));
+            if (expandable) setLabel(holder.more, item.outputDeferred ? "从电脑读取完整输出"
+                : item.clipped ? "查看已载入内容" : reply ? "查看完整回复" : "查看完整内容");
+        }
+
+        private void bindQuestions(Holder holder, Timeline.Item item) {
+            Map<Integer, ConversationQuestions.Reply> replies = answers.getOrDefault(item.id, Collections.emptyMap());
+            if (holder.questionItemId.equals(item.id) && holder.shownQuestions.equals(item.questions)
+                && holder.shownAnswers.equals(replies)) return;
+            holder.questionItemId = item.id;
+            holder.shownQuestions = item.questions;
+            holder.shownAnswers = replies;
+            holder.questions.removeAllViews();
+            holder.questions.setVisibility(item.questions.isEmpty() ? View.GONE : View.VISIBLE);
+            for (ConversationQuestions.Question question : item.questions) {
+                LinearLayout card = ui.vertical();
+                ui.inset(card, 14, 12, 14, 9);
+                card.setBackground(ui.shape(PANEL, 16, LINE));
+                boolean answered = answered(replies, question);
+                TextView prompt = ui.bold("", 16, TEXT);
+                prompt.setText(MarkdownText.format(question.title()));
+                prompt.setLineSpacing(ui.dp(3), 1f);
+                if (!answered) {
+                    prompt.setOnClickListener(view -> openQuestion(item, question, null));
+                    prompt.setFocusable(true);
+                }
+                card.addView(prompt, ui.whole());
+                ui.gap(card, 8);
+                if (answered) card.addView(ui.text("已回答", 13, MUTED), ui.whole());
+                else {
+                    for (String option : question.options()) {
+                        TextView choice = ui.button(option, false, () -> openQuestion(item, question, option));
+                        choice.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                        LinearLayout.LayoutParams bounds = ui.whole();
+                        bounds.bottomMargin = ui.dp(5);
+                        card.addView(choice, bounds);
+                    }
+                    card.addView(ui.quietButton(question.options().isEmpty() ? "填写回答" : "自己填写",
+                        () -> openQuestion(item, question, "")), ui.stand());
+                }
+                LinearLayout.LayoutParams bounds = ui.whole();
+                bounds.topMargin = ui.dp(7);
+                holder.questions.addView(card, bounds);
             }
+        }
+
+        private String separator(long timestamp, int index, boolean conversation) {
+            Date date = new Date(timestamp);
+            if (!conversation) return timeLabel.format(date);
+            if (index == 0 || rows.get(index - 1).startedAtMs <= 0) return "";
+            String day = dateLabel.format(date);
+            return day.equals(dateLabel.format(new Date(rows.get(index - 1).startedAtMs))) ? "" : day;
+        }
+
+        private boolean canUseMessageActions(Timeline.Item item) {
+            if (item == null) return false;
+            if (item.type.equals("agentMessage")) return item.settled;
+            return item.type.equals("userMessage") && item.nativeSeen && !item.turn.isEmpty() && app.ready()
+                && (app.supports("thread/fork") || app.supports("thread/revert"));
+        }
+
+        private CharSequence format(String id, String source) {
+            Formatted saved = markdown.get(id);
+            if (saved != null && saved.source.equals(source)) return saved.text;
+            CharSequence parsed = MarkdownText.format(source);
+            if (parsed instanceof android.text.Spanned) parsed = new SpannedString(parsed);
+            markdown.put(id, new Formatted(source, parsed));
+            return parsed;
+        }
+
+        private String messagePreview(CharSequence text, int limit, boolean trailing) {
+            if (text.length() <= limit) return text.toString();
+            if (trailing) {
+                int start = text.length() - limit + 2;
+                if (Character.isLowSurrogate(text.charAt(start))) start++;
+                return "…\n" + text.subSequence(start, text.length());
+            }
+            int end = limit - 1;
+            if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+            return text.subSequence(0, end) + "…";
         }
 
         private void bindMedia(LinearLayout media, SentPayload sent) {

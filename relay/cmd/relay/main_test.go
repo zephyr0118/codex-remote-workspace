@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,14 +32,20 @@ func testRelay() *relay {
 
 func connect(t testing.TB, server, side, token string) *websocket.Conn {
 	t.Helper()
+	conn := dial(t, server, side)
+	if err := conn.WriteJSON(map[string]string{"token": token}); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func dial(t testing.TB, server, side string) *websocket.Conn {
+	t.Helper()
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server, "http")+"/v1/"+side, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if err := conn.WriteJSON(map[string]string{"token": token}); err != nil {
-		t.Fatal(err)
-	}
 	return conn
 }
 
@@ -76,6 +85,60 @@ func sealed(payloadBytes int, whitespace bool) []byte {
 		return []byte(" {\n \"sealed\" : \"" + value + "\" } ")
 	}
 	return []byte(`{"sealed":"` + value + `"}`)
+}
+
+func TestEnvelopeValidationCompatibility(t *testing.T) {
+	valid := sealed(30, false)
+	escapedKey := bytes.Replace(valid, []byte("sealed"), []byte(`sea\u006ced`), 1)
+	escapedValue := bytes.Replace(valid, []byte("Y"), []byte(`\u0059`), 1)
+	badPadding := bytes.Replace(valid, []byte("Y2Nj"), []byte("Y==="), 1)
+	cases := []struct {
+		name string
+		raw  []byte
+		ok   bool
+	}{
+		{"compact", valid, true},
+		{"whitespace", sealed(31, true), true},
+		{"escaped key", escapedKey, true},
+		{"escaped value", escapedValue, true},
+		{"two padding bytes", sealed(31, false), true},
+		{"embedded padding", badPadding, false},
+		{"wrong member", bytes.Replace(valid, []byte("sealed"), []byte("token"), 1), false},
+		{"duplicate member", append(append([]byte{}, valid[:len(valid)-1]...), valid[1:]...), false},
+		{"extra member", append(append([]byte{}, valid[:len(valid)-1]...), []byte(`,"other":"value"}`)...), false},
+		{"trailing value", append(append([]byte{}, valid...), []byte(" null")...), false},
+		{"short", sealed(27, false), false},
+	}
+	for _, check := range cases {
+		t.Run(check.name, func(t *testing.T) {
+			if got := validEnvelope(check.raw); got != check.ok {
+				t.Fatalf("validEnvelope returned %t, want %t", got, check.ok)
+			}
+		})
+	}
+}
+
+func BenchmarkValidateAttachmentEnvelope(b *testing.B) {
+	raw := sealed(512*1024, false)
+	b.Run("compact", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if !validEnvelope(raw) {
+				b.Fatal("valid compact envelope rejected")
+			}
+		}
+	})
+	b.Run("decoder", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			value, ok := decodeField(raw, "sealed")
+			if !ok || !validBase64(value) {
+				b.Fatal("valid envelope rejected by decoder")
+			}
+		}
+	})
 }
 
 func TestRelayPreservesFramesAndPresence(t *testing.T) {
@@ -155,11 +218,13 @@ func TestOversizedAndUnexpectedEnvelopes(t *testing.T) {
 }
 
 func TestQueueLimits(t *testing.T) {
-	socket := newSocket(desktop, nil)
-	if !socket.enqueue(make([]byte, 6<<20)) || socket.enqueue(make([]byte, 5<<20)) {
+	hub := testRelay()
+	socket := hub.newSocket(desktop, nil)
+	block := make([]byte, 8<<20)
+	if !socket.enqueue(block) || !socket.enqueue(block) || socket.enqueue([]byte{1}) {
 		t.Fatal("did not enforce the aggregate queued bytes limit")
 	}
-	entries := newSocket(phone, nil)
+	entries := hub.newSocket(phone, nil)
 	for range maxQueueEntries {
 		if !entries.enqueue([]byte{1}) {
 			t.Fatal("unexpected queue rejection")
@@ -167,6 +232,171 @@ func TestQueueLimits(t *testing.T) {
 	}
 	if entries.enqueue([]byte{2}) {
 		t.Fatal("did not enforce the queued messages limit")
+	}
+}
+
+func challenge(t *testing.T, server, role string) (*websocket.Conn, string) {
+	t.Helper()
+	conn := dial(t, server, role)
+	transmit(t, conn, []byte(`{"type":"hello"}`))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var frame struct{ Type, Nonce string }
+	if err := conn.ReadJSON(&frame); err != nil {
+		t.Fatal(err)
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(frame.Nonce)
+	if frame.Type != "challenge" || err != nil || len(nonce) != 32 {
+		t.Fatal("wrong challenge frame")
+	}
+	return conn, frame.Nonce
+}
+
+func prove(t *testing.T, conn *websocket.Conn, role, nonce, token string) {
+	t.Helper()
+	key := sha256.Sum256([]byte(token))
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = io.WriteString(mac, "codex-remote-lan-v1:"+role+":"+nonce)
+	response := map[string]string{"type": "authenticate", "proof": hex.EncodeToString(mac.Sum(nil))}
+	if err := conn.WriteJSON(response); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChallengeOnlyRelayAuthenticatesRolesAndRejectsReplay(t *testing.T) {
+	hub := testRelay()
+	hub.requireChallenge = true
+	server := httptest.NewServer(router(hub, "", nil))
+	defer server.Close()
+
+	expectClose(t, connect(t, server.URL, "desktop", testDesktop), websocket.ClosePolicyViolation)
+	pc, first := challenge(t, server.URL, "desktop")
+	prove(t, pc, "desktop", first, testDesktop)
+	receive(t, pc, readyMessage)
+	receive(t, pc, offlineMessage)
+
+	replayed, second := challenge(t, server.URL, "desktop")
+	if first == second {
+		t.Fatal("challenge repeated on a new connection")
+	}
+	prove(t, replayed, "desktop", first, testDesktop)
+	expectClose(t, replayed, websocket.ClosePolicyViolation)
+	wrongRole, nonce := challenge(t, server.URL, "phone")
+	prove(t, wrongRole, "desktop", nonce, testPhone)
+	expectClose(t, wrongRole, websocket.ClosePolicyViolation)
+
+	mobile, nonce := challenge(t, server.URL, "phone")
+	prove(t, mobile, "phone", nonce, testPhone)
+	receive(t, mobile, readyMessage)
+	receive(t, mobile, onlineMessage)
+	receive(t, pc, onlineMessage)
+	transmit(t, mobile, []byte(`{"type":"ping"}`))
+	receive(t, mobile, pongMessage)
+	payload := sealed(3072, false)
+	transmit(t, mobile, payload)
+	receive(t, pc, payload)
+	transmit(t, pc, payload)
+	receive(t, mobile, payload)
+}
+
+func TestBurstWhilePhoneIsNotReading(t *testing.T) {
+	hub := testRelay()
+	// Hold the receiving writer completely idle and check every burst entry.
+	blocked := hub.newSocket(phone, nil)
+	for i := range 300 {
+		if !blocked.enqueue(sealed(128+i, false)) {
+			t.Fatalf("queue rejected burst event %d", i)
+		}
+	}
+	if blocked.peakEntries != 300 {
+		t.Fatal("did not account for the queue high-water mark")
+	}
+
+	server := httptest.NewServer(router(hub, "", nil))
+	defer server.Close()
+	pc := connect(t, server.URL, "desktop", testDesktop)
+	receive(t, pc, readyMessage)
+	receive(t, pc, offlineMessage)
+	mobile := connect(t, server.URL, "phone", testPhone)
+	receive(t, mobile, readyMessage)
+	receive(t, mobile, onlineMessage)
+	receive(t, pc, onlineMessage)
+
+	for i := range 300 {
+		transmit(t, pc, sealed(8192+3*i, false))
+	}
+	for i := range 300 {
+		receive(t, mobile, sealed(8192+3*i, false))
+	}
+}
+
+func TestGracefulShutdownClosesBothRolesAndPendingHandshakes(t *testing.T) {
+	hub := testRelay()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, &http.Server{Handler: router(hub, "", nil)}, listener, hub) }()
+	url := "http://" + listener.Addr().String()
+	pc := connect(t, url, "desktop", testDesktop)
+	receive(t, pc, readyMessage)
+	receive(t, pc, offlineMessage)
+	mobile := connect(t, url, "phone", testPhone)
+	receive(t, mobile, readyMessage)
+	receive(t, mobile, onlineMessage)
+	receive(t, pc, onlineMessage)
+	pending, _ := challenge(t, url, "phone")
+
+	started := time.Now()
+	stop()
+	for _, conn := range []*websocket.Conn{pc, mobile, pending} {
+		expectClose(t, conn, websocket.CloseGoingAway)
+	}
+	if time.Since(started) >= time.Second {
+		t.Fatal("clients did not see shutdown within a second")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTP server did not shut down")
+	}
+}
+
+func TestQueueConfigurationAndBrowserOrigin(t *testing.T) {
+	t.Setenv("RELAY_MAX_QUEUE_ENTRIES", "333")
+	t.Setenv("RELAY_REQUIRE_CHALLENGE", "1")
+	hub := testRelay()
+	if err := hub.configure(); err != nil || cap(hub.newSocket(desktop, nil).out) != 333 || !hub.requireChallenge {
+		t.Fatalf("relay option not applied: %v", err)
+	}
+	for _, value := range []string{"0", "4097", "abc"} {
+		t.Setenv("RELAY_MAX_QUEUE_ENTRIES", value)
+		if err := testRelay().configure(); err == nil {
+			t.Fatal("accepted invalid queue option")
+		}
+	}
+
+	server := httptest.NewServer(router(hub, "", nil))
+	defer server.Close()
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/desktop"
+	for _, origin := range []string{"", "null", server.URL, "https://example.invalid"} {
+		conn, response, err := websocket.DefaultDialer.Dial(url, http.Header{"Origin": {origin}})
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("browser-origin WebSocket was accepted")
+		}
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		if err == nil || response == nil || response.StatusCode != http.StatusForbidden {
+			t.Fatalf("want server to reject browser Origin, got %v", err)
+		}
 	}
 }
 

@@ -2,22 +2,30 @@ package local.codex.remote;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 
 import org.json.JSONObject;
 
+import java.net.Proxy;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import okhttp3.ConnectionSpec;
+import okhttp3.Dns;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -41,20 +49,33 @@ final class RemoteLink {
     private record Pending(Result callback, Runnable expiry) {}
 
     private static final int LIMIT = 16 * 1024 * 1024;
+    private static final long FOREGROUND_STALE_MS = 30_000;
+    private static final long FOREGROUND_PROBE_MS = 1_500;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String ALGORITHM = "AES/GCM/NoPadding";
     private final OkHttpClient http = new OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS).retryOnConnectionFailure(true).build();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService encryption = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "codex-wire-encryption");
+        worker.setDaemon(true);
+        return worker;
+    });
     private final Map<String, Pending> pending = new HashMap<>();
     private final Listener listener;
     private final Runnable retry = this::open;
     private ConnectionConfig config;
     private WebSocket socket;
     private final Runnable handshake = () -> lose(socket, "配对验证超时。", true);
+    private final Runnable foregroundProbe = this::forceReconnect;
     private State state = State.UNPAIRED;
     private boolean ready;
+    private boolean lanProofSent;
+    private boolean relayHeartbeat;
+    private boolean awaitingProbe;
+    private long lastFrameAt;
     private int failures;
     private String epoch;
 
@@ -83,17 +104,61 @@ final class RemoteLink {
         }
     }
 
+    void onNetworkAvailable() {
+        if (state != State.UNPAIRED && state != State.REJECTED) forceReconnect();
+    }
+
+    void onForegroundResume() {
+        if (state == State.RETRYING) {
+            forceReconnect();
+            return;
+        }
+        if (!ready || socket == null || awaitingProbe || SystemClock.elapsedRealtime() - lastFrameAt < FOREGROUND_STALE_MS) return;
+        if (relayHeartbeat) {
+            if (!socket.send(Json.of("type", "ping").toString())) {
+                forceReconnect();
+                return;
+            }
+        } else if (state == State.ONLINE) {
+            call("remote/status", Json.of(), (ignored, error) -> {});
+        } else {
+            forceReconnect();
+            return;
+        }
+        awaitingProbe = true;
+        main.postDelayed(foregroundProbe, FOREGROUND_PROBE_MS);
+    }
+
+    private OkHttpClient socketClient(RelayEndpoint endpoint) {
+        if (endpoint.mode() == RelayEndpoint.Mode.TLS) return http;
+        return http.newBuilder()
+            .connectionSpecs(java.util.Collections.singletonList(ConnectionSpec.CLEARTEXT))
+            .followRedirects(false).proxy(Proxy.NO_PROXY)
+            .dns(host -> {
+                if (!host.equals(RelayEndpoint.CLEARTEXT_ROUTE)) throw new UnknownHostException("不允许的局域网路由。");
+                return endpoint.approvedAddresses(Dns.SYSTEM.lookup(endpoint.uri().getHost()));
+            })
+            .build();
+    }
+
     private void open() {
         if (config == null || socket != null) return;
         setState(State.CONNECTING, "正在连接服务器");
         if (config == null || socket != null) return;
         ConnectionConfig candidate = config;
-        Request request = new Request.Builder().url(candidate.endpoint).build();
-        socket = http.newWebSocket(request, new WebSocketListener() {
+        RelayEndpoint target = candidate.target;
+        Request.Builder request = new Request.Builder().url(target.socketUrl());
+        if (target.mode() != RelayEndpoint.Mode.TLS) request.header("Host", target.uri().getRawAuthority());
+        socket = socketClient(target).newWebSocket(request.build(), new WebSocketListener() {
             @Override public void onOpen(WebSocket ws, Response response) {
                 main.post(() -> {
-                    if (ws == socket) ws.send(Json.of("token", candidate.token).toString());
-                    else ws.cancel();
+                    if (ws != socket) {
+                        ws.cancel();
+                        return;
+                    }
+                    JSONObject hello = candidate.isLanEndpoint()
+                        ? Json.of("type", "hello") : Json.of("token", candidate.token);
+                    if (!ws.send(hello.toString())) lose(ws, "连接已中断。", true);
                 });
             }
 
@@ -107,7 +172,13 @@ final class RemoteLink {
                     boolean encrypted = frame.has("sealed");
                     JSONObject decoded = encrypted ? unseal(frame, candidate.key) : frame;
                     main.post(() -> {
-                        if (ws == socket) receive(ws, decoded, encrypted);
+                        if (ws != socket) return;
+                        lastFrameAt = SystemClock.elapsedRealtime();
+                        if (awaitingProbe) {
+                            awaitingProbe = false;
+                            main.removeCallbacks(foregroundProbe);
+                        }
+                        receive(ws, decoded, encrypted);
                     });
                 } catch (Exception malformed) {
                     main.post(() -> {
@@ -137,8 +208,16 @@ final class RemoteLink {
         String type = Json.string(frame, "type");
         if (!encrypted) {
             switch (type) {
+                case "challenge" -> {
+                    if (!ready && config.isLanEndpoint()) answerLanChallenge(ws, Json.string(frame, "nonce"));
+                }
                 case "ready" -> {
+                    if (config.isLanEndpoint() && !lanProofSent) {
+                        lose(ws, "中转未启用局域网质询验证。", false);
+                        return;
+                    }
                     ready = true;
+                    relayHeartbeat = frame.optBoolean("heartbeat");
                     failures = 0;
                     main.removeCallbacks(handshake);
                     setState(State.PEER_OFFLINE, "等待电脑上线");
@@ -179,6 +258,19 @@ final class RemoteLink {
         }
     }
 
+    private void answerLanChallenge(WebSocket ws, String nonce) {
+        if (lanProofSent) return;
+        try {
+            String proof = LanChallenge.phoneProof(config.token, nonce);
+            lanProofSent = true;
+            if (!ws.send(Json.of("type", "authenticate", "proof", proof).toString())) {
+                lose(ws, "连接已中断。", true);
+            }
+        } catch (GeneralSecurityException | IllegalArgumentException invalid) {
+            lose(ws, "无法完成局域网质询验证。", false);
+        }
+    }
+
     void setEpoch(String value) {
         if (epoch != null && !value.equals(epoch)) failPending("桌面桥接已重启，请在原会话核对待确认的操作。");
         epoch = value;
@@ -196,6 +288,10 @@ final class RemoteLink {
         String clientId = Json.string(params, "clientUserMessageId");
         String id = (method.equals("turn/start") || method.equals("turn/steer")) && !clientId.isEmpty()
             ? clientId : UUID.randomUUID().toString();
+        if (pending.containsKey(id)) {
+            complete.done(null, "这条消息正在等待电脑确认。");
+            return;
+        }
         Runnable expiry = () -> {
             Pending expired = pending.remove(id);
             if (expired != null) expired.callback.done(null, "电脑回复超时。请先核对是否已执行。");
@@ -205,21 +301,35 @@ final class RemoteLink {
             try { plain.put("epoch", epoch); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
-        try {
-            String encrypted = seal(plain, config.key);
-            if (!socket.send(encrypted)) {
-                complete.done(null, "消息未能发送。");
-                return;
-            }
-        } catch (PayloadTooLarge problem) {
-            complete.done(null, "文字与附件合计超过单次发送上限，请减少内容后重试。");
-            return;
-        } catch (Exception problem) {
-            complete.done(null, "无法加密或发送这项操作。");
-            return;
-        }
-        pending.put(id, new Pending(complete, expiry));
+        WebSocket target = socket;
+        byte[] key = config.key;
+        Pending operation = new Pending(complete, expiry);
+        pending.put(id, operation);
         main.postDelayed(expiry, 18_000);
+        encryption.execute(() -> {
+            try {
+                String encrypted = seal(plain, key);
+                main.post(() -> {
+                    if (pending.get(id) != operation || target != socket) return;
+                    if (!target.send(encrypted)) {
+                        failUnsent(id, operation, "消息未能发送。");
+                    } else if (BuildConfig.DEBUG) {
+                        android.util.Log.d("CodexRemotePreview", "发送 " + method);
+                    }
+                });
+            } catch (PayloadTooLarge problem) {
+                main.post(() -> failUnsent(id, operation, "文字与附件合计超过单次发送上限，请减少内容后重试。"));
+            } catch (Exception problem) {
+                main.post(() -> failUnsent(id, operation, "无法加密或发送这项操作。"));
+            }
+        });
+    }
+
+    private void failUnsent(String id, Pending operation, String error) {
+        if (pending.get(id) != operation) return;
+        pending.remove(id);
+        main.removeCallbacks(operation.expiry);
+        operation.callback.done(null, error);
     }
 
     private void lose(WebSocket ws, String detail, boolean retryable) {
@@ -237,9 +347,14 @@ final class RemoteLink {
     private void detach(String error) {
         main.removeCallbacks(retry);
         main.removeCallbacks(handshake);
+        main.removeCallbacks(foregroundProbe);
         WebSocket previous = socket;
         socket = null;
         ready = false;
+        lanProofSent = false;
+        relayHeartbeat = false;
+        awaitingProbe = false;
+        lastFrameAt = 0;
         if (previous != null) previous.cancel();
         failPending(error);
     }
@@ -255,6 +370,7 @@ final class RemoteLink {
 
     void close() {
         detach("连接已关闭。");
+        encryption.shutdownNow();
         http.dispatcher().executorService().shutdown();
         http.connectionPool().evictAll();
     }

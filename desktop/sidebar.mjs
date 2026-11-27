@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { uuid } from "./protocol.mjs";
 
 // Reserved pinned section ID used by the official App Server and Desktop.
@@ -137,13 +137,20 @@ function withoutWindowsPrefix(value) {
   return value.startsWith("\\\\?\\") ? value.slice(4) : value;
 }
 
-function matchProjectRoot(cwd, roots) {
+function matchProjectRoot(cwd, byRoot, cache) {
   if (typeof cwd !== "string" || !isAbsolute(cwd)) return undefined;
-  const match = roots.find(({ path }) => {
-    const difference = relative(withoutWindowsPrefix(path), withoutWindowsPrefix(cwd));
-    return difference !== ".." && !difference.startsWith(".." + sep) && !isAbsolute(difference);
-  });
-  return match?.projectId;
+  const key = rootIdentity(cwd);
+  if (cache.has(key)) return cache.get(key);
+  let directory = key;
+  let project;
+  for (;;) {
+    project = byRoot.get(directory)?.values().next().value;
+    const parent = dirname(directory);
+    if (project !== undefined || parent === directory) break;
+    directory = parent;
+  }
+  cache.set(key, project);
+  return project;
 }
 
 function rootIdentity(path) {
@@ -186,6 +193,7 @@ export function projectSidebar(catalog, metadata) {
     .filter(({ path }) => typeof path === "string" && isAbsolute(path)).map(({ path }) => ({ path, projectId: project.id })))
     .sort((a, b) => b.path.length - a.path.length);
   const byRoot = new Map();
+  const matchedRoots = new Map();
   for (const { path, projectId } of allRoots) {
     const key = rootIdentity(path);
     const candidates = byRoot.get(key) ?? new Set();
@@ -250,7 +258,7 @@ export function projectSidebar(catalog, metadata) {
     seen.add(thread.id);
     const local = remembered.get(thread.id) ?? {};
     const assigned = canonical(thread.projectId ?? local.project_id ?? record(assignments[thread.id]).projectId);
-    const projectId = projectlessIds.has(thread.id) ? null : projects.has(assigned) ? assigned : matchProjectRoot(thread.cwd ?? local.cwd, allRoots);
+    const projectId = projectlessIds.has(thread.id) ? null : projects.has(assigned) ? assigned : matchProjectRoot(thread.cwd ?? local.cwd, byRoot, matchedRoots);
     const project = projects.get(projectId);
     const oldSection = oldSectionThreads.get(thread.id);
     const sectionId = thread.section?.id ?? local.thread_section_id ?? oldSection?.id;
@@ -271,16 +279,23 @@ export function projectSidebar(catalog, metadata) {
     else loose.push(chat);
   }
 
-  const leaf = ({ threadId, label, projectId, status }) => ({ kind: "thread", threadId, label, projectId, ...(status ? { status } : {}) });
+  const leaf = ({ threadId, label, projectId, status, updated }) => ({
+    kind: "thread", threadId, label, projectId, ...(status ? { status } : {}), ...(updated > 0 ? { updatedAt: updated } : {}),
+  });
   const folder = (key, label, expanded, children) => ({ kind: "folder", key, label, expanded, children });
   const expansion = new Map(Object.entries(preferences.expanded).map(([key, value]) => [canonical(key.slice(projectExpansion.length)), value]));
-  const threadOrder = record(prefs["sidebar-project-thread-orders"]);
+  const threadOrder = new Map();
+  for (const [key, order] of Object.entries(record(prefs["sidebar-project-thread-orders"]))) {
+    const projectId = canonical(key);
+    if (!threadOrder.has(projectId)) threadOrder.set(projectId, record(order));
+  }
   const compareAge = (mode) => (a, b) => mode === "created_at" ? b.created - a.created : b.updated - a.updated;
   const orderProjectThreads = (project) => {
-    const manual = Object.entries(threadOrder).find(([projectId]) => canonical(projectId) === project.id)?.[1];
-    const order = rankIndex(array(record(manual).threadIds));
+    const manual = threadOrder.get(project.id);
+    const order = rankIndex(array(manual?.threadIds));
     const withRanks = sort.projectSortMode === "manual" && sort.manualSortVersion === 1;
-    return [...project.chats].sort((a, b) => (withRanks ? relativeRank(order, a.threadId, b.threadId) : 0) || compareAge(record(manual).sortKey)(a, b));
+    const compare = compareAge(manual?.sortKey);
+    return project.chats.sort((a, b) => (withRanks ? relativeRank(order, a.threadId, b.threadId) : 0) || compare(a, b));
   };
   const projectNode = (project, prefix = "project:") => folder(prefix + project.id, label(project.name, "未命名项目"), expansion.get(project.id) === true, orderProjectThreads(project).map(leaf));
   const manualProjects = sort.projectSortMode === "manual" && sort.manualSortVersion === 1;
@@ -379,12 +394,19 @@ export async function listNativePages(rpc, method, params = {}) {
   throw new Error("Codex 目录分页未完成，请重试");
 }
 
-export async function getSidebar(home, rpc, readMetadata = readDesktopMetadata, rendererFile) {
-  const [metadata, threads, projects, sections, renderer] = await Promise.all([
-    readMetadata(home),
-    listNativePages(rpc, "thread/list", { archived: false, currentAccountOnly: true, useStateDbOnly: true }),
+export async function readNativeSidebarCatalog(rpc) {
+  const [projects, sections] = await Promise.all([
     listNativePages(rpc, "project/list").catch(() => null),
     listNativePages(rpc, "threadSection/list").catch(() => null),
+  ]);
+  return { projects, sections };
+}
+
+export async function getSidebar(home, rpc, readMetadata = readDesktopMetadata, rendererFile, readCatalog = () => readNativeSidebarCatalog(rpc)) {
+  const [metadata, threads, { projects, sections }, renderer] = await Promise.all([
+    readMetadata(home),
+    listNativePages(rpc, "thread/list", { archived: false, currentAccountOnly: true, useStateDbOnly: true }),
+    readCatalog(),
     readRendererSnapshot(rendererFile),
   ]);
   return projectSidebar({ threads, projects: projects ?? metadata.placement.projects, sections: sections ?? metadata.placement.sections, complete: Boolean(projects && sections) }, { ...metadata, renderer });

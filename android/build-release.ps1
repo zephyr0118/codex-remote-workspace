@@ -12,7 +12,9 @@ $localGradle = Join-Path $installedTools 'gradle-dist\gradle-9.4.1\bin\gradle.ba
 if (!$AndroidSdk) { $AndroidSdk = $localSdk }
 if (!(Test-Path -LiteralPath $AndroidSdk -PathType Container)) { throw 'Set ANDROID_HOME to the Android SDK.' }
 if (!$GradleLauncher) {
-    if (Test-Path -LiteralPath $localGradle -PathType Leaf) { $GradleLauncher = $localGradle }
+    $wrapper = Join-Path $root 'gradlew.bat'
+    if (Test-Path -LiteralPath $wrapper -PathType Leaf) { $GradleLauncher = $wrapper }
+    elseif (Test-Path -LiteralPath $localGradle -PathType Leaf) { $GradleLauncher = $localGradle }
     else { $GradleLauncher = (Get-Command gradle.bat -ErrorAction Stop).Source }
 }
 $env:ANDROID_HOME = (Resolve-Path -LiteralPath $AndroidSdk).Path

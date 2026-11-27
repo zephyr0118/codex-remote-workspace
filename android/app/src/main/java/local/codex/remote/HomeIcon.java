@@ -7,7 +7,8 @@ import android.graphics.Path;
 import android.view.View;
 
 final class HomeIcon extends View {
-    enum Kind { SEARCH, PLUS, REFRESH, PIN, STACK, FOLDER, CHAT, RIGHT, DOWN }
+    enum Kind { SEARCH, PLUS, REFRESH, PIN, STACK, FOLDER, CHAT, RIGHT, DOWN, MENU, CLOSE,
+        CLOCK, INBOX, ARCHIVE, COMPUTER, MORE, COMPOSE }
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
@@ -88,6 +89,40 @@ final class HomeIcon extends View {
             }
             case RIGHT -> stroke(9, 6, 15, 12, 9, 18);
             case DOWN -> stroke(6, 9, 12, 15, 18, 9);
+            case MENU -> {
+                stroke(4, 6.5f, 20, 6.5f);
+                stroke(4, 12, 16, 12);
+                stroke(4, 17.5f, 12, 17.5f);
+            }
+            case CLOSE -> {
+                stroke(6.5f, 6.5f, 17.5f, 17.5f);
+                stroke(17.5f, 6.5f, 6.5f, 17.5f);
+            }
+            case CLOCK -> {
+                path.addCircle(12, 12, 8, Path.Direction.CW);
+                stroke(12, 7.5f, 12, 12, 15, 14);
+            }
+            case INBOX -> {
+                stroke(4, 13, 7, 6, 17, 6, 20, 13, 20, 18, 4, 18, 4, 13, 8, 13,
+                    9.5f, 15, 14.5f, 15, 16, 13, 20, 13);
+            }
+            case ARCHIVE -> {
+                stroke(4, 5, 20, 5, 20, 9, 4, 9, 4, 5);
+                stroke(6, 9, 6, 19, 18, 19, 18, 9);
+                stroke(10, 12.5f, 14, 12.5f);
+            }
+            case COMPUTER -> {
+                stroke(4, 5, 20, 5, 20, 16, 4, 16, 4, 5);
+                stroke(12, 16, 12, 19);
+                stroke(8, 19, 16, 19);
+            }
+            case MORE -> {
+                for (int x = 6; x <= 18; x += 6) path.addCircle(x, 12, .85f, Path.Direction.CW);
+            }
+            case COMPOSE -> {
+                stroke(10, 5, 5, 5, 5, 19, 19, 19, 19, 14);
+                stroke(11, 13, 12, 9, 18, 3, 21, 6, 15, 12, 11, 13);
+            }
         }
     }
 

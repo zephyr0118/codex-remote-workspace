@@ -10,9 +10,13 @@
 
 首次部署和配对见[使用手册](docs/user-guide.md)，端到端加密与增量同步见[传输协议](docs/protocol.md)。
 
+正在进行的分阶段重构以 [全栈诊断规格](docs/CODEX_AUDIT_AND_REBUILD_SPEC.md)、[Android 设计规范](docs/ANDROID_UI_DESIGN_SYSTEM_SPEC.md) 和 [逐阶段执行与验收](docs/CODEX_EXECUTION_PROMPTS.md) 为准。
+
+通过 USB 在 Windows 和 Android 上试用 1.2 的独立预览包，见 [Android 改造和真机复现](docs/mobile-overhaul.md)。
+
 ## 从源码部署
 
-克隆本仓库，在 Windows 上用 PowerShell 7 进入仓库根目录。准备 Go 1.26、Node.js 22 或更高版本、Microsoft Store 版 Codex，以及一个有有效 HTTPS 证书的中转地址。下方的 `remote.example.com` 请替换为自己的域名。
+克隆本仓库，在 Windows 上用 PowerShell 7 进入仓库根目录。准备 Go 1.26、Node.js 22 或更高版本和 Microsoft Store 版 Codex。使用公网中转时准备有效的 HTTPS 地址，将下面的 `remote.example.com` 换成自己的域名。局域网和 Tailscale 部署可使用私网 `ws://` 地址，见 [局域网连接步骤](docs/user-guide.md#1-确认服务地址)。
 
 ### 1. 生成配对资料并安装 Windows 桥接
 
@@ -37,7 +41,7 @@ python -m pip install opencv-python-headless Pillow
 
 ### 3. 构建并签名 Android APK
 
-准备 JDK 23、Gradle 9.4.1，以及 Android SDK 的 `platforms;android-37.0` 和 `build-tools;37.0.0`。设置 `JAVA_HOME` 与 `ANDROID_HOME`，将 Gradle 的 `bin` 目录加入 `PATH`。首轮构建需要联网下载 Gradle 依赖。
+准备 JDK 17 或以上，以及 Android SDK 的 `platforms;android-37.0` 和 `build-tools;37.0.0`。设置 `JAVA_HOME` 与 `ANDROID_HOME`。项目内的 Wrapper 会下载并校验 Gradle 9.4.1。首轮构建需要联网下载依赖。
 
 ```powershell
 .\android\build-release.ps1 -Online

@@ -16,11 +16,11 @@ public final class DesktopSidebarSmoke {
             {"kind":"folder","key":"project:native-id","label":"数据库工作区","expanded":false,"children":[
               {"kind":"folder","key":"section:explicit","label":"自定义分组","expanded":true,"children":[
                 {"kind":"thread","threadId":"same-original-id","label":"数据库迁移"},
-                {"kind":"thread","threadId":"other-id","label":"发布检查"}
+                {"kind":"thread","threadId":"other-id","label":"发布检查","updatedAt":1700000000000}
               ]}
             ]}
           ]},
-          {"kind":"thread","threadId":"root-id","label":"独立会话"},
+          {"kind":"thread","threadId":"root-id","label":"独立会话","updatedAt":1700000001000},
           {"kind":"folder","key":"empty","label":"空目录","expanded":true,"children":[]}
         ]}
         """;
@@ -58,6 +58,18 @@ public final class DesktopSidebarSmoke {
         check(tree.isPinned("same-original-id") && !tree.isPinned("other-id"), "Only direct pinned leaves count");
         check(tree.thread("same-original-id").status().equals("active")
             && tree.projectLabel("native-id").equals("数据库工作区"), "Native thread and project metadata are indexed");
+        check(tree.recent().stream().map(DesktopSidebar.Thread::threadId).toList()
+            .equals(List.of("root-id", "other-id", "same-original-id")),
+            "Recent sessions sort by desktop timestamps and deduplicate repeated placements");
+        check(tree.recent().get(2).updatedAt() == 0 && tree.projects().equals(Map.of("native-id", "数据库工作区")),
+            "An old-cache leaf without a timestamp and catalog entries retain backward compatibility");
+        JSONObject recencyDuplicate = new JSONObject(TREE);
+        var occurrence = recencyDuplicate.getJSONArray("roots").getJSONObject(1).getJSONArray("children")
+            .getJSONObject(0).getJSONArray("children").getJSONObject(0).getJSONArray("children").getJSONObject(0);
+        occurrence.put("updatedAt", 1700000002000L);
+        var deduplicated = DesktopSidebar.parse(recencyDuplicate).recent().get(0);
+        check(deduplicated.threadId().equals("same-original-id") && deduplicated.projectId().equals("native-id")
+            && deduplicated.status().equals("active"), "A newer duplicate contributes its time and preserves indexed metadata");
         JSONObject unchanged = new JSONObject("{\"version\":1,\"revision\":\"example\",\"unchanged\":true}");
         check(DesktopSidebar.apply(tree, unchanged) == tree, "Unchanged response keeps the current tree");
         JSONObject delta = new JSONObject("""

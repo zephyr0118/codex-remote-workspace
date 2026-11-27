@@ -5,7 +5,9 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -27,7 +29,7 @@ final class DesktopSidebar {
         @Override public String locationPart() { return "folder:" + key; }
     }
 
-    record Thread(String threadId, String label, String projectId, String status) implements Node {
+    record Thread(String threadId, String label, String projectId, String status, long updatedAt) implements Node {
         @Override public String locationPart() { return "thread:" + threadId; }
     }
 
@@ -39,17 +41,21 @@ final class DesktopSidebar {
     private final List<Node> roots;
     private final Map<String, Thread> threads;
     private final Map<String, String> projectLabels;
+    private final List<Thread> recent;
 
     private DesktopSidebar(String revision, String source, String warning, List<Node> roots) {
         this.revision = revision;
         this.source = source;
         this.warning = warning;
         this.roots = roots;
-        Map<String, Thread> found = new HashMap<>();
-        Map<String, String> labels = new HashMap<>();
+        Map<String, Thread> found = new LinkedHashMap<>();
+        Map<String, String> labels = new LinkedHashMap<>();
         index(roots, found, labels, MAX_NODES);
         threads = Collections.unmodifiableMap(found);
         projectLabels = Collections.unmodifiableMap(labels);
+        List<Thread> ordered = new ArrayList<>(found.values());
+        ordered.sort(Comparator.comparingLong(Thread::updatedAt).reversed());
+        recent = Collections.unmodifiableList(ordered);
     }
 
     String revision() { return revision; }
@@ -57,6 +63,8 @@ final class DesktopSidebar {
     Set<String> threadIds() { return threads.keySet(); }
     Thread thread(String id) { return threads.get(id); }
     String projectLabel(String id) { return projectLabels.getOrDefault(id, ""); }
+    Map<String, String> projects() { return projectLabels; }
+    List<Thread> recent() { return recent; }
 
     boolean isPinned(String id) {
         for (Node root : roots) {
@@ -114,7 +122,8 @@ final class DesktopSidebar {
                     "expanded", folder.expanded(), "children", encode(folder.children())));
             } else if (node instanceof Thread thread) {
                 rows.put(Json.of("kind", "thread", "threadId", thread.threadId(), "label", thread.label(),
-                    "projectId", thread.projectId(), "status", Json.of("type", thread.status())));
+                    "projectId", thread.projectId(), "status", Json.of("type", thread.status()),
+                    "updatedAt", thread.updatedAt()));
             }
         }
         return rows;
@@ -179,7 +188,11 @@ final class DesktopSidebar {
                 if (key.startsWith("project:")) labels.putIfAbsent(key.substring(8), folder.label());
                 else if (key.startsWith("pinned-project:")) labels.putIfAbsent(key.substring(15), folder.label());
                 remaining = index(folder.children(), threads, labels, remaining);
-            } else if (node instanceof Thread thread) threads.putIfAbsent(thread.threadId(), thread);
+            } else if (node instanceof Thread thread) {
+                threads.merge(thread.threadId(), thread, (first, duplicate) -> new Thread(first.threadId(), first.label(),
+                    Json.first(first.projectId(), duplicate.projectId()), Json.first(first.status(), duplicate.status()),
+                    Math.max(first.updatedAt(), duplicate.updatedAt())));
+            }
         }
         return remaining;
     }
@@ -254,7 +267,8 @@ final class DesktopSidebar {
                             read(item.optJSONArray("children"), depth + 1)));
                     }
                     case "thread" -> nodes.add(new Thread(required(item, "threadId"), label,
-                        Json.string(item, "projectId"), Json.string(item.optJSONObject("status"), "type")));
+                        Json.string(item, "projectId"), Json.string(item.optJSONObject("status"), "type"),
+                        Math.max(0, item.optLong("updatedAt"))));
                     default -> throw invalid();
                 }
             }

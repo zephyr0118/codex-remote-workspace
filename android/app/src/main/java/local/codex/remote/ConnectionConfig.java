@@ -8,10 +8,8 @@ import android.util.Base64;
 
 import org.json.JSONObject;
 
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.util.Locale;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -25,11 +23,17 @@ final class ConnectionConfig {
     private static final String AES = "AES/GCM/NoPadding";
 
     final String endpoint;
+    final RelayEndpoint target;
     final String token;
     final byte[] key;
 
     ConnectionConfig(String address, String token, String key) {
-        this.endpoint = endpoint(address);
+        this(address, token, key, false);
+    }
+
+    ConnectionConfig(String address, String token, String key, boolean requireLanAuth) {
+        this.target = RelayEndpoint.parse(address, BuildConfig.DEBUG, requireLanAuth);
+        this.endpoint = target.uri().toString();
         this.token = token.trim();
         if (this.token.length() < 24 || this.token.length() > 512) {
             throw new IllegalArgumentException("请输入手机端配对令牌。");
@@ -38,28 +42,8 @@ final class ConnectionConfig {
         if (this.key.length != 32) throw new IllegalArgumentException("配对密钥必须是 32 字节。");
     }
 
-    private static String endpoint(String input) {
-        try {
-            String url = input.trim();
-            if (!url.contains("://")) url = "wss://" + url;
-            URI parsed = URI.create(url);
-            String scheme = parsed.getScheme().toLowerCase(Locale.ROOT);
-            if ("https".equals(scheme)) scheme = "wss";
-            String host = parsed.getHost();
-            if (host == null || parsed.getUserInfo() != null || parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
-                throw new IllegalArgumentException();
-            }
-            boolean localDebug = BuildConfig.DEBUG && "ws".equals(scheme)
-                && (host.equals("127.0.0.1") || host.equals("localhost") || host.equals("10.0.2.2") || host.equals("[::1]"));
-            if (!"wss".equals(scheme) && !localDebug) throw new IllegalArgumentException();
-            String path = parsed.getRawPath();
-            if (path.isEmpty() || path.equals("/")) path = "/v1/phone";
-            if (path.endsWith("/v1/desktop")) path = path.substring(0, path.length() - 7) + "phone";
-            if (!path.endsWith("/v1/phone")) path = path.replaceFirst("/+$", "") + "/v1/phone";
-            return scheme + "://" + parsed.getRawAuthority() + path;
-        } catch (RuntimeException invalid) {
-            throw new IllegalArgumentException("请输入有效的 HTTPS 或 WSS 中转地址。", invalid);
-        }
+    boolean isLanEndpoint() {
+        return target.mode() == RelayEndpoint.Mode.LAN;
     }
 
     private static byte[] decodeKey(String key) {
@@ -75,7 +59,8 @@ final class ConnectionConfig {
         try {
             JSONObject data = new JSONObject(code.toString().trim());
             return new ConnectionConfig(Json.first(Json.string(data, "url"), Json.string(data, "endpoint")),
-                Json.string(data, "token"), Json.first(Json.string(data, "key"), Json.string(data, "secret")));
+                Json.string(data, "token"), Json.first(Json.string(data, "key"), Json.string(data, "secret")),
+                data.optBoolean("lanMode"));
         } catch (org.json.JSONException invalid) {
             throw new IllegalArgumentException("剪贴板里没有可识别的配对信息。", invalid);
         }
@@ -109,8 +94,9 @@ final class ConnectionConfig {
         SecretKey key = localKey();
         Cipher cipher = Cipher.getInstance(AES);
         cipher.init(Cipher.ENCRYPT_MODE, key);
-        byte[] plain = Json.of("url", endpoint, "token", token, "key", encodedKey())
-            .toString().getBytes(StandardCharsets.UTF_8);
+        JSONObject pairing = Json.of("url", endpoint, "token", token, "key", encodedKey());
+        if (isLanEndpoint()) pairing.put("lanMode", true);
+        byte[] plain = pairing.toString().getBytes(StandardCharsets.UTF_8);
         String iv = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP);
         String ciphertext = Base64.encodeToString(cipher.doFinal(plain), Base64.NO_WRAP);
         if (!preferences(context).edit().putString(PREF_VALUE, iv + ":" + ciphertext).commit()) {

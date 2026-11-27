@@ -1,8 +1,18 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIPv4 } from "node:net";
 
 export const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 export const plainLimit = 680_000;
 const base64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const localHostname = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+local$/u;
+const handshakeTimeout = 10_000;
+const heartbeatCadence = 15_000;
+const receiveTimeout = 45_000;
+const watchdogCadence = 2_000;
+const resumeGap = 6_000;
+const resumeProbeTimeout = 4_000;
 
 export function decodeKey(value) {
   if (typeof value !== "string" || value.length !== 44 || !base64.test(value)) throw new Error("中转加密密钥格式无效");
@@ -32,11 +42,24 @@ export function unseal(key, sealed) {
   return JSON.parse(plain.toString("utf8"));
 }
 
+function privateIpv4(host) {
+  if (!isIPv4(host)) return false;
+  const [first, second] = host.split(".").map(Number);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) || (first === 100 && second >= 64 && second <= 127);
+}
+
 export function serviceUrl(value) {
   const url = new URL(value);
   if (url.username || url.password || url.search || url.hash) throw new Error("中转地址格式无效");
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) throw new Error("中转地址必须使用 WSS");
+  if (url.protocol === "ws:") {
+    const host = url.hostname;
+    const original = /^ws:\/\/(\[[a-f0-9:]+\]|[a-z0-9.-]+)(?::[0-9]+)?(?:\/|$)/iu.exec(String(value));
+    if (original?.[1].toLowerCase() !== host ||
+        !(loopback.has(host) || privateIpv4(host) || (host.length <= 253 && localHostname.test(host)))) {
+      throw new Error("公网中转必须使用 WSS，WS 仅支持局域网或回环地址");
+    }
+  } else if (url.protocol !== "wss:") throw new Error("中转地址必须使用 WSS");
   if (!["/", "/v1/desktop"].includes(url.pathname)) {
     throw new Error("中转地址应使用服务根地址或 /v1/desktop 路径");
   }
@@ -48,64 +71,125 @@ export function connectRelay(config, receive, onPeer = () => {}) {
   const url = serviceUrl(config.relayUrl);
   const key = decodeKey(config.key);
   if (typeof config.token !== "string" || config.token.length < 24 || config.token.length > 256 || /\s/u.test(config.token)) throw new Error("中转连接凭据格式无效");
-  let ws;
+  const lan = url.protocol === "ws:" && (config.lanMode === true || !loopback.has(url.hostname));
+  const verifier = lan ? createHash("sha256").update(config.token, "utf8").digest() : null;
+  let active;
   let reconnect;
-  let handshake;
-  let ready = false;
-  let peer = false;
   let stopped = false;
   let delay = 250;
 
-  function start() {
+  function retire(attempt, code, reason) {
+    if (active !== attempt) return;
+    active = undefined;
+    clearTimeout(attempt.handshake);
+    clearInterval(attempt.watchdog);
+    if (code !== undefined) attempt.socket?.close(code, reason);
     if (stopped) return;
-    const connection = new WebSocket(url);
-    ws = connection;
-    handshake = setTimeout(() => connection.close(), 10_000);
-    handshake.unref();
-    connection.addEventListener("open", () => connection.send(JSON.stringify({ token: config.token })));
-    connection.addEventListener("message", ({ data }) => {
-      if (ws !== connection || typeof data !== "string") return;
+    onPeer(false);
+    reconnect = setTimeout(start, delay + Math.floor(Math.random() * 180));
+    reconnect.unref();
+    delay = Math.min(delay * 2, 8000);
+  }
+
+  function send(attempt, frame) {
+    try { attempt.socket.send(JSON.stringify(frame)); }
+    catch { retire(attempt, 4000, "Relay send failed"); }
+  }
+
+  function watchdog(attempt) {
+    if (active !== attempt) return;
+    const now = Date.now();
+    const resumed = now - attempt.lastCheck > resumeGap;
+    attempt.lastCheck = now;
+    if (attempt.heartbeat && (now - attempt.received >= receiveTimeout ||
+        (attempt.resumeDeadline && now >= attempt.resumeDeadline))) {
+      retire(attempt, 4000, "Relay heartbeat expired");
+    } else if (resumed && !attempt.heartbeat) {
+      // Old relays do not expose control-frame Pongs to Node's WebSocket API.
+      retire(attempt, 4000, "Desktop resumed");
+    } else if (attempt.heartbeat && (resumed || now - attempt.lastPing >= heartbeatCadence)) {
+      if (resumed) attempt.resumeDeadline = now + resumeProbeTimeout;
+      attempt.lastPing = now;
+      send(attempt, { type: "ping" });
+    }
+  }
+
+  function attach(attempt, endpoint) {
+    if (active !== attempt) return;
+    let socket;
+    try { socket = new WebSocket(endpoint); }
+    catch { retire(attempt, 4000, "Relay connection failed"); return; }
+    attempt.socket = socket;
+    socket.addEventListener("open", () => {
+      if (active === attempt) send(attempt, lan ? { type: "hello" } : { token: config.token });
+    });
+    socket.addEventListener("message", ({ data }) => {
+      if (active !== attempt || typeof data !== "string") return;
       try {
         const frame = JSON.parse(data);
-        if (frame.type === "ready") {
-          ready = true;
-          delay = 250;
-          clearTimeout(handshake);
-        } else if (ready && frame.type === "peer" && typeof frame.online === "boolean") {
-          peer = frame.online;
-          onPeer(peer);
-        } else if (ready && typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
+        if (!attempt.ready) {
+          if (lan && !attempt.authenticated && frame.type === "challenge" &&
+              typeof frame.nonce === "string" && /^[A-Za-z0-9_-]{22,86}$/u.test(frame.nonce)) {
+            const proof = createHmac("sha256", verifier).update(`codex-remote-lan-v1:desktop:${frame.nonce}`).digest("hex");
+            attempt.authenticated = true;
+            send(attempt, { type: "authenticate", proof });
+          } else if (attempt.authenticated && frame.type === "ready") {
+            attempt.ready = true;
+            attempt.heartbeat = frame.heartbeat === true;
+            attempt.received = attempt.lastCheck = attempt.lastPing = Date.now();
+            delay = 250;
+            clearTimeout(attempt.handshake);
+            attempt.watchdog = setInterval(() => watchdog(attempt), watchdogCadence);
+            attempt.watchdog.unref();
+          }
+          return;
+        }
+        if (frame.type === "peer" && typeof frame.online === "boolean") {
+          attempt.peer = frame.online;
+          onPeer(attempt.peer);
+        } else if (typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
+        else if (frame.type !== "pong" || !attempt.heartbeat) return;
+        attempt.received = Date.now();
+        attempt.resumeDeadline = 0;
       } catch {}
     });
-    connection.addEventListener("error", () => {});
-    connection.addEventListener("close", () => {
-      if (ws !== connection) return;
-      ready = false;
-      peer = false;
-      onPeer(false);
-      clearTimeout(handshake);
-      if (stopped) return;
-      reconnect = setTimeout(start, delay + Math.floor(Math.random() * 180));
-      reconnect.unref();
-      delay = Math.min(delay * 2, 8000);
-    });
+    socket.addEventListener("error", () => retire(attempt, 4000, "Relay transport failed"));
+    socket.addEventListener("close", () => retire(attempt));
+  }
+
+  function start() {
+    if (stopped) return;
+    const attempt = { authenticated: !lan, ready: false, peer: false, resumeDeadline: 0 };
+    active = attempt;
+    attempt.handshake = setTimeout(() => retire(attempt, 4000, "Relay handshake expired"), handshakeTimeout);
+    attempt.handshake.unref();
+    if (lan && localHostname.test(url.hostname)) {
+      // Pin the socket to the checked result so DNS cannot change it after validation.
+      lookup(url.hostname, { all: true, family: 4 }).then((answers) => {
+        const address = answers.find((answer) => privateIpv4(answer.address))?.address;
+        if (!address) { retire(attempt, 4000, "Relay hostname has no private address"); return; }
+        const endpoint = new URL(url);
+        endpoint.hostname = address;
+        attach(attempt, endpoint);
+      }, () => retire(attempt, 4000, "Relay hostname lookup failed"));
+    } else attach(attempt, url);
   }
 
   start();
   return {
     deliver(message) {
+      const attempt = active;
       // A request can arrive before the relay's presence update reaches this socket.
-      if (ready && (peer || message.type === "result") && ws?.readyState === WebSocket.OPEN) {
-        if (ws.bufferedAmount > 1_000_000) ws.close(4008, "Stream recovery required");
-        else try { ws.send(seal(key, message)); return true; } catch {}
+      if (attempt?.ready && (attempt.peer || message.type === "result") && attempt.socket.readyState === WebSocket.OPEN) {
+        if (attempt.socket.bufferedAmount > 1_000_000) retire(attempt, 4008, "Stream recovery required");
+        else try { attempt.socket.send(seal(key, message)); return true; } catch {}
       }
       return false;
     },
     close() {
       stopped = true;
       clearTimeout(reconnect);
-      clearTimeout(handshake);
-      ws?.close();
+      if (active) retire(active, 1000, "Bridge closed");
     },
   };
 }

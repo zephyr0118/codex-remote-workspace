@@ -17,10 +17,19 @@ if ($pairing.token -isnot [string] -or $pairing.token.Length -lt 24 -or $pairing
 try {
     $keyBytes = [Convert]::FromBase64String($pairing.key)
     if ($keyBytes.Length -ne 32) { throw 'The encryption key is invalid.' }
-    $address = [uri]$pairing.relayUrl
-    if (!$address.IsAbsoluteUri -or $address.UserInfo -or $address.Query -or $address.Fragment) { throw 'Invalid URL' }
-    if ($address.Scheme -ne 'wss' -and !($address.Scheme -eq 'ws' -and $address.IsLoopback)) { throw 'Invalid URL' }
-    if ($address.AbsolutePath -notin '/', '/v1/desktop') { throw 'Invalid URL' }
+    if ($pairing.relayUrl -isnot [string]) { throw 'Invalid URL' }
+    $validateEndpoint = @'
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+try {
+  const { serviceUrl } = await import(pathToFileURL(process.argv[1]));
+  const input = Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8');
+  serviceUrl(input);
+} catch { process.exitCode = 1; }
+'@
+    $encodedEndpoint = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pairing.relayUrl))
+    $encodedEndpoint | & $node.Source '--input-type=module' '--eval' $validateEndpoint (Join-Path $PSScriptRoot 'protocol.mjs')
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid URL' }
 } catch { throw 'Check the relay URL and end-to-end encryption key in the local desktop pairing file.' }
 finally { if ($keyBytes) { [Array]::Clear($keyBytes, 0, $keyBytes.Length) } }
 
@@ -39,6 +48,7 @@ if ($PSScriptRoot -ne $destination) {
     foreach ($name in $bundle) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destination -Force }
 }
 $settings = @{relayUrl = $pairing.relayUrl; token = $pairing.token; key = $pairing.key}
+if ($pairing.lanMode -is [bool] -and $pairing.lanMode) { $settings.lanMode = $true }
 if ($ChainPrevious) { $settings.chainPrevious = $previous }
 [IO.File]::WriteAllText((Join-Path $destination 'desktop-pairing.json'), ($settings | ConvertTo-Json -Compress))
 [IO.File]::WriteAllText((Join-Path $destination 'runtime.json'), (@{nodePath = $node.Source} | ConvertTo-Json -Compress))

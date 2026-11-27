@@ -21,21 +21,21 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 class Ui {
-    static final int BG = 0xFFF5F7FB;
+    static final int BG = 0xFFFAF9F6;
     static final int PANEL = 0xFFFFFFFF;
-    static final int CARD = 0xFFE9EDF5;
-    static final int LINE = 0xFFDDE3ED;
-    static final int TEXT = 0xFF182232;
-    static final int MUTED = 0xFF546174;
-    static final int DIM = 0xFF657284;
-    static final int ACCENT = 0xFF3C4EB1;
+    static final int CARD = 0xFFF1F0EC;
+    static final int LINE = 0xFFE5E2DB;
+    static final int TEXT = 0xFF20242D;
+    static final int MUTED = 0xFF555D69;
+    static final int DIM = 0xFF646D78;
+    static final int ACCENT = 0xFF354D80;
     static final int INK = 0xFFFFFFFF;
     static final int ALERT = 0xFF8A501A;
     static final int ERROR = 0xFFA13640;
-    static final int CODE = 0xFF283D62;
-    static final int BUBBLE = 0xFFE2EEFD;
-    private static final int SELECTED = 0xFFE5EAFF;
-    private static final int SELECTED_BORDER = 0xFF7789CF;
+    static final int CODE = 0xFF35445F;
+    static final int BUBBLE = 0xFFE9EEF7;
+    static final int SELECTED = 0xFFE8EDF7;
+    private static final int SELECTED_BORDER = 0xFF788AB0;
 
     private static final Typeface NORMAL = Typeface.create("sans-serif", Typeface.NORMAL);
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
@@ -101,7 +101,7 @@ class Ui {
         field.setTypeface(NORMAL);
         field.setTextSize(15);
         field.setTextColor(TEXT);
-        field.setHintTextColor(MUTED);
+        field.setHintTextColor(DIM);
         field.setHint(hint);
         field.setSingleLine(lines == 1);
         field.setMaxLines(lines);
@@ -175,11 +175,11 @@ class Ui {
         field.setHorizontallyScrolling(false);
         field.setIncludeFontPadding(false);
         field.setVerticalScrollBarEnabled(true);
-        inset(field, 4, 11, 4, 11);
+        inset(field, 4, 12, 9, 12);
         return field;
     }
 
-    enum Symbol { BACK, MORE, ATTACH, SEND, STOP, CAMERA, PHOTO, FILE, COPY, MODEL }
+    enum Symbol { BACK, MENU, NEW_CHAT, MORE, CLOSE, ATTACH, SEND, STOP, CAMERA, PHOTO, FILE, COPY, MODEL }
 
     ImageButton icon(Symbol symbol, String description, int color, int fill, Runnable action) {
         ImageButton button = new ImageButton(context);
@@ -188,6 +188,7 @@ class Ui {
         button.setBackground(ripple(fill, 24));
         button.setPadding(0, 0, 0, 0);
         button.setContentDescription(description);
+        if (!description.isEmpty()) button.setTooltipText(description);
         button.setStateListAnimator(null);
         button.setMinimumWidth(dp(48));
         button.setMinimumHeight(dp(48));
@@ -218,8 +219,24 @@ class Ui {
                     canvas.drawLine(14.5f, 6, 8.5f, 12, ink);
                     canvas.drawLine(8.5f, 12, 14.5f, 18, ink);
                 }
+                case MENU -> {
+                    canvas.drawLine(4, 8, 20, 8, ink);
+                    canvas.drawLine(4, 15, 15, 15, ink);
+                }
+                case NEW_CHAT -> {
+                    ink.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(3.5f, 4.5f, 20.5f, 18, 4, 4, ink);
+                    canvas.drawLine(8, 18, 6, 21, ink);
+                    ink.setStyle(Paint.Style.FILL);
+                    canvas.drawLine(12, 8, 12, 14.5f, ink);
+                    canvas.drawLine(8.5f, 11.25f, 15.5f, 11.25f, ink);
+                }
                 case MORE -> {
                     for (int x = 6; x <= 18; x += 6) canvas.drawCircle(x, 12, 1.45f, ink);
+                }
+                case CLOSE -> {
+                    canvas.drawLine(7, 7, 17, 17, ink);
+                    canvas.drawLine(7, 17, 17, 7, ink);
                 }
                 case ATTACH -> {
                     canvas.drawLine(6, 12, 18, 12, ink);
@@ -289,7 +306,7 @@ class Ui {
     }
 
     private RippleDrawable ripple(int color, int radius, int border) {
-        int pressed = color == ACCENT ? 0x25FFFFFF : 0x263C4EB1;
+        int pressed = color == ACCENT ? 0x25FFFFFF : 0x24096A60;
         return new RippleDrawable(ColorStateList.valueOf(pressed),
             shape(color, radius, border), shape(Color.WHITE, radius, 0));
     }

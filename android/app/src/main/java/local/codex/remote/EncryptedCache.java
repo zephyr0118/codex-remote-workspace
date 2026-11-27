@@ -110,7 +110,7 @@ final class EncryptedCache {
         IO.execute(() -> {
             File[] records = directory.listFiles();
             if (records != null) for (File record : records) {
-                if (record.isFile() && record.getName().matches("(?:chat|sidebar)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
+                if (record.isFile() && record.getName().matches("(?:chat|sidebar|drafts)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
                     record.delete();
                 }
             }
@@ -119,8 +119,9 @@ final class EncryptedCache {
     }
 
     private AtomicFile entry(String record) {
-        if (record == null || !record.matches("sidebar-v1|chat-[a-fA-F0-9-]{36}")) return null;
-        String safeName = (record.startsWith("chat-") ? "chat-" : "sidebar-")
+        if (record == null || !record.matches("sidebar-v1|drafts-v1|chat-[a-fA-F0-9-]{36}")) return null;
+        String prefix = record.substring(0, record.indexOf('-') + 1);
+        String safeName = prefix
             + hex(digest().digest(record.getBytes(StandardCharsets.UTF_8)));
         return new AtomicFile(new File(directory, safeName + ".bin"));
     }

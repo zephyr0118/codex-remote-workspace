@@ -1,4 +1,6 @@
-import { lstat, mkdir, open, realpath, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rmdir, stat, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { uuid } from "./protocol.mjs";
 import { listNativePages, pinnedSectionId } from "./sidebar.mjs";
@@ -23,6 +25,18 @@ export const documentAttachments = Object.freeze({
   maxCombinedBytes: 400 * 1024,
   extensions: Object.freeze(["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "log", "zip"]),
 });
+export const attachmentUploadLimits = Object.freeze({
+  uploadMaxBytes: 32 * 1024 * 1024,
+  uploadMaxTotalBytes: 64 * 1024 * 1024,
+  uploadChunkBytes: 256 * 1024,
+});
+export const attachmentUploadMethods = [
+  "remote/attachment/start", "remote/attachment/chunk", "remote/attachment/cancel",
+];
+const uploadIdleMs = 10 * 60 * 1000;
+const uploadSlots = 12;
+const uploadFolderPrefix = "codex-remote-attachment-staging-v1-";
+let uploadStagingHome;
 
 function select(raw, allowed, required = []) {
   const result = {};
@@ -34,23 +48,28 @@ function select(raw, allowed, required = []) {
   return result;
 }
 
-function parseDocument(item) {
-  if (!bounded(255)(item.name)) throw invalid("附件名称");
-  const basename = win32.basename(item.name).normalize("NFC");
-  const extension = win32.extname(basename).slice(1).toLowerCase();
+function documentName(value) {
+  if (!bounded(255)(value)) throw invalid("附件名称");
+  const originalName = win32.basename(value).normalize("NFC");
+  const extension = win32.extname(originalName).slice(1).toLowerCase();
   if (!documentAttachments.extensions.includes(extension)) throw new Error("手机暂不支持此附件类型");
-  const stem = basename.slice(0, -extension.length - 1).replace(/[^\p{L}\p{N}_-]+/gu, "_");
+  const stem = originalName.slice(0, -extension.length - 1).replace(/[^\p{L}\p{N}_-]+/gu, "_");
   const name = `${Array.from(stem).slice(0, 72).join("") || "attachment"}.${extension}`;
-  if (typeof item.base64 !== "string" || item.base64.length > Math.ceil(documentAttachments.maxBytes / 3) * 4 || /[^A-Za-z0-9+/=]/u.test(item.base64)) throw invalid("附件数据");
-  const bytes = Buffer.from(item.base64, "base64");
-  if (!bytes.length || bytes.length > documentAttachments.maxBytes || bytes.toString("base64") !== item.base64) throw invalid("附件数据");
-  return { type: "file", name, bytes };
+  return { name, originalName };
 }
 
-function input(items, allowDocument = false) {
+function decodeDocumentBytes(encoded, maximum) {
+  if (typeof encoded !== "string" || encoded.length > Math.ceil(maximum / 3) * 4) throw invalid("附件数据");
+  const bytes = Buffer.from(encoded, "base64");
+  if (!bytes.length || bytes.length > maximum || bytes.toString("base64") !== encoded) throw invalid("附件数据");
+  return bytes;
+}
+
+function input(items, allowDocument = false, allowUpload = false) {
   if (!Array.isArray(items) || !items.length || items.length > 8) throw invalid("input");
   let count = 0;
   let bytes = 0;
+  let imageBytes = 0;
   const result = [];
   for (const item of items) {
     if (!object(item)) throw invalid("input");
@@ -65,10 +84,17 @@ function input(items, allowDocument = false) {
       if (!data.length || data.toString("base64") !== image[1]) throw invalid("图片附件");
       result.push({ type: "image", url: item.url });
       bytes += data.length;
+      imageBytes += data.length;
     } else if (item.type === "file" && allowDocument) {
-      const document = parseDocument(item);
-      result.push(document);
-      bytes += document.bytes.length;
+      const names = documentName(item.name);
+      if (item.uploadId !== undefined) {
+        if (!allowUpload || !id(item.uploadId) || item.base64 !== undefined) throw invalid("附件上传编号");
+        result.push({ type: "file", ...names, uploadId: item.uploadId });
+      } else {
+        const data = decodeDocumentBytes(item.base64, documentAttachments.maxBytes);
+        result.push({ type: "file", ...names, bytes: data });
+        bytes += data.length;
+      }
     } else {
       throw invalid("input");
     }
@@ -76,11 +102,222 @@ function input(items, allowDocument = false) {
     if (count > documentAttachments.maxCount) throw new Error(`每条消息最多可添加 ${documentAttachments.maxCount} 个附件`);
     if (bytes > documentAttachments.maxCombinedBytes) throw new Error(`单条消息的附件合计最大 ${documentAttachments.maxCombinedBytes / 1024} KiB`);
   }
-  return result;
+  return { items: result, imageBytes };
 }
 
 function sameEntry(left, right) {
   return left && right && left.ino !== 0n && left.dev === right.dev && left.ino === right.ino;
+}
+
+async function workspaceDetails(cwd) {
+  if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("此会话没有可放置附件的本地工作区");
+  const path = await realpath(cwd).catch(() => null);
+  const info = path && await lstat(path, { bigint: true }).catch(() => null);
+  if (!info?.isDirectory() || info.isSymbolicLink()) throw new Error("无法访问此会话的本地工作区");
+  return { path, info };
+}
+
+async function writeBytes(file, data, position) {
+  for (let offset = 0; offset < data.length;) {
+    const { bytesWritten } = await file.write(data, offset, data.length - offset, position + offset);
+    if (!bytesWritten) throw new Error("无法写入附件数据");
+    offset += bytesWritten;
+  }
+}
+
+async function readBytes(file, data, length, position) {
+  for (let offset = 0; offset < length;) {
+    const { bytesRead } = await file.read(data, offset, length - offset, position + offset);
+    if (!bytesRead) throw new Error("上传文件的数据不完整");
+    offset += bytesRead;
+  }
+}
+
+async function stageRoot() {
+  const home = await realpath(tmpdir());
+  const entries = await readdir(home, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(uploadFolderPrefix)) continue;
+    const owner = /^([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/u.exec(entry.name.slice(uploadFolderPrefix.length));
+    if (!owner) continue;
+    try { process.kill(Number(owner[1]), 0); continue; }
+    catch (error) { if (error.code !== "ESRCH") continue; }
+    const folder = join(home, entry.name);
+    try {
+      const properties = await lstat(folder, { bigint: true });
+      if (!properties.isDirectory() || Number(properties.mtimeMs) > Date.now() - uploadIdleMs) continue;
+      const path = join(folder, "payload");
+      const file = await lstat(path, { bigint: true }).catch(() => null);
+      if (file?.isFile() && sameEntry(properties, await lstat(folder, { bigint: true }))) await unlink(path);
+      await rmdir(folder);
+    } catch {}
+  }
+  return home;
+}
+
+export function createAttachmentUploads() {
+  const stages = new Map();
+  let reserved = 0;
+  let timer;
+  let lastTransferProgress = 0;
+  let closed = false;
+
+  async function discard(stage) {
+    stage.discarded = true;
+    if (stage.operation) return;
+    stage.operation = "cleanup";
+    try {
+      await stage.file?.close().catch(() => {});
+      const folder = stage.folder && await lstat(stage.folder, { bigint: true }).catch(() => null);
+      if (!sameEntry(stage.folderInfo, folder)) return;
+      const current = await lstat(stage.path, { bigint: true }).catch(() => null);
+      if (current?.isFile() && sameEntry(stage.fileInfo, current)) await unlink(stage.path).catch(() => {});
+      await rmdir(stage.folder).catch(() => {});
+    } finally {
+      stages.delete(stage.uploadId);
+      reserved -= stage.size;
+      if (!stages.size) { clearInterval(timer); timer = undefined; }
+    }
+  }
+
+  function finish(stage) {
+    stage.operation = undefined;
+    stage.touched = Date.now();
+    if (stage.discarded) return discard(stage);
+  }
+
+  function active(stage) {
+    if (stage.discarded || closed) throw new Error("附件上传已结束，请重新选择文件");
+  }
+
+  function get(uploadId) {
+    if (!id(uploadId)) throw invalid("附件上传编号");
+    const stage = stages.get(uploadId);
+    if (!stage || stage.discarded) throw new Error("附件上传已结束，请重新选择文件");
+    return stage;
+  }
+
+  async function start(raw, rpc) {
+    const { threadId, bytes: size } = select(raw, {
+      threadId: id,
+      bytes: (value) => Number.isInteger(value) && value > 0 && value <= attachmentUploadLimits.uploadMaxBytes,
+    }, ["threadId", "bytes"]);
+    const { originalName } = documentName(raw.name);
+    if (closed || stages.size >= uploadSlots || reserved + size > attachmentUploadLimits.uploadMaxTotalBytes) {
+      throw new Error("待发送的附件过多，请先发送或移除已选附件");
+    }
+    const uploadId = randomUUID();
+    const stage = { uploadId, threadId, originalName, size, received: 0, operation: "start" };
+    stages.set(uploadId, stage);
+    reserved += size;
+    timer ??= setInterval(() => {
+      for (const upload of stages.values()) {
+        if (!upload.operation && Date.now() - Math.max(upload.touched, lastTransferProgress) >= uploadIdleMs) void discard(upload);
+      }
+    }, 60_000).unref();
+    try {
+      const route = await rpc("thread/read", { threadId, includeTurns: false });
+      stage.root = await workspaceDetails(route?.thread?.cwd);
+      active(stage);
+      uploadStagingHome ??= stageRoot().catch((error) => { uploadStagingHome = undefined; throw error; });
+      const home = await uploadStagingHome;
+      active(stage);
+      stage.folder = await mkdtemp(join(home, `${uploadFolderPrefix}${process.pid}-`));
+      stage.folderInfo = await lstat(stage.folder, { bigint: true });
+      stage.path = join(stage.folder, "payload");
+      stage.file = await open(stage.path, "wx+", 0o600);
+      stage.fileInfo = await stage.file.stat({ bigint: true });
+      active(stage);
+      lastTransferProgress = Date.now();
+      return { uploadId };
+    } catch (error) {
+      stage.discarded = true;
+      throw error;
+    } finally { await finish(stage); }
+  }
+
+  async function chunk(raw) {
+    const stage = get(raw.uploadId);
+    const offset = raw.offset;
+    const data = decodeDocumentBytes(raw.data, attachmentUploadLimits.uploadChunkBytes);
+    if (!Number.isInteger(offset) || offset < 0 || offset > stage.received || offset + data.length > stage.size) {
+      throw new Error("附件分块的位置无效");
+    }
+    if (stage.operation) throw new Error("上一分块仍在处理，请稍后重试");
+    stage.operation = "chunk";
+    try {
+      if (offset < stage.received) {
+        if (offset + data.length > stage.received) throw new Error("附件分块不能与已有数据部分重叠");
+        const previous = Buffer.alloc(data.length);
+        await readBytes(stage.file, previous, previous.length, offset);
+        if (!previous.equals(data)) throw new Error("重试的附件分块与原数据不同");
+      } else {
+        await writeBytes(stage.file, data, offset);
+        stage.received += data.length;
+      }
+      active(stage);
+      lastTransferProgress = Date.now();
+      return { received: stage.received };
+    } finally { await finish(stage); }
+  }
+
+  async function cancel(raw) {
+    if (!id(raw.uploadId)) throw invalid("附件上传编号");
+    const stage = stages.get(raw.uploadId);
+    if (stage?.operation === "send" && !stage.discarded) throw new Error("正在发送此附件");
+    if (stage) await discard(stage);
+    return { cancelled: true };
+  }
+
+  function lease(documents, threadId, workspace, imageBytes) {
+    const claimed = new Map();
+    const ids = new Set();
+    let total = imageBytes;
+    for (const document of documents) {
+      if (!document.uploadId) {
+        total += document.bytes.length;
+        continue;
+      }
+      const stage = get(document.uploadId);
+      if (stage.operation || stage.received !== stage.size) throw new Error("附件尚未上传完成");
+      if (stage.threadId !== threadId || stage.originalName !== document.originalName ||
+          relative(stage.root.path, workspace.path) || !sameEntry(stage.root.info, workspace.info) ||
+          ids.has(stage.uploadId)) throw new Error("上传附件与此会话、目录或文件名不匹配");
+      ids.add(stage.uploadId);
+      claimed.set(document, stage);
+      total += stage.size;
+    }
+    if (total > attachmentUploadLimits.uploadMaxTotalBytes) throw new Error("文档附件合计超过 64 MiB");
+    for (const stage of claimed.values()) stage.operation = "send";
+    return {
+      async copy(document, destination) {
+        const stage = claimed.get(document);
+        if (!stage) { await destination.writeFile(document.bytes); return; }
+        const current = await stage.file.stat({ bigint: true });
+        if (!sameEntry(stage.fileInfo, current) || current.size !== BigInt(stage.size)) throw new Error("上传文件的数据不完整");
+        const data = Buffer.alloc(Math.min(stage.size, attachmentUploadLimits.uploadChunkBytes));
+        for (let offset = 0; offset < stage.size; offset += data.length) {
+          active(stage);
+          const length = Math.min(data.length, stage.size - offset);
+          await readBytes(stage.file, data, length, offset);
+          await writeBytes(destination, data.subarray(0, length), offset);
+        }
+      },
+      assertActive() { for (const stage of claimed.values()) active(stage); },
+      async release(consumed) {
+        await Promise.all([...claimed.values()].map((stage) => {
+          stage.discarded ||= consumed;
+          return finish(stage);
+        }));
+      },
+    };
+  }
+
+  function reset() { for (const stage of stages.values()) void discard(stage); }
+  function dropUnsent() {
+    for (const stage of stages.values()) if (stage.operation !== "send") void discard(stage);
+  }
+  return { start, chunk, cancel, lease, reset, dropUnsent, close() { closed = true; reset(); } };
 }
 
 async function cleanupPrepared(folder, folderInfo, created) {
@@ -91,24 +328,32 @@ async function cleanupPrepared(folder, folderInfo, created) {
   }));
 }
 
-async function prepareDocuments(items, cwd, commandId) {
+async function withDocuments({ items, imageBytes }, cwd, threadId, commandId, uploads, send) {
   const documents = items.filter((item) => item.type === "file");
-  if (!documents.length) return items;
+  if (!documents.length) return send(items);
   if (typeof commandId !== "string" || !uuid.test(commandId)) throw invalid("附件操作编号");
-  if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("此会话没有可放置附件的本地工作区");
-  const root = await realpath(cwd).catch(() => { throw new Error("无法访问此会话的本地工作区"); });
-  const destination = join(root, attachmentFolder);
-  try { await mkdir(destination, { mode: 0o700 }); }
-  catch (error) { if (error.code !== "EEXIST") throw error; }
-  const properties = await lstat(destination, { bigint: true });
-  const folder = await realpath(destination);
-  if (!properties.isDirectory() || properties.isSymbolicLink() || relative(root, folder).toLowerCase() !== attachmentFolder) {
-    throw new Error("附件目录必须直接位于原工作区，目录链接暂不支持");
-  }
+  const workspace = await workspaceDetails(cwd);
+  const lease = uploads?.lease(documents, threadId, workspace, imageBytes);
+  let consumed = false;
+  let folder;
+  let properties;
   const created = [];
   const prepared = new Map();
   try {
+    const destination = join(workspace.path, attachmentFolder);
+    try { await mkdir(destination, { mode: 0o700 }); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+    properties = await lstat(destination, { bigint: true });
+    folder = await realpath(destination);
+    if (!properties.isDirectory() || properties.isSymbolicLink() || relative(workspace.path, folder).toLowerCase() !== attachmentFolder) {
+      throw new Error("附件目录必须直接位于原工作区，目录链接暂不支持");
+    }
     for (const [index, document] of documents.entries()) {
+      lease?.assertActive();
+      if (!sameEntry(workspace.info, await lstat(workspace.path, { bigint: true }).catch(() => null)) ||
+          !sameEntry(properties, await lstat(folder, { bigint: true }).catch(() => null))) {
+        throw new Error("会话的附件目录已发生变化");
+      }
       const part = documents.length === 1 ? "" : `${index + 1}-`;
       const name = `${commandId}-${part}${document.name}`;
       const path = join(folder, name);
@@ -119,16 +364,29 @@ async function prepareDocuments(items, cwd, commandId) {
       try {
         created.push({ path, info: await file.stat({ bigint: true }) });
         const actual = await realpath(path);
-        if (relative(folder, actual).toLowerCase() !== name.toLowerCase()) throw new Error("附件文件超出此会话的本地工作区");
-        await file.writeFile(document.bytes);
+        if (relative(folder, actual).toLowerCase() !== name.toLowerCase() ||
+            !sameEntry(properties, await lstat(folder, { bigint: true }).catch(() => null))) {
+          throw new Error("附件文件超出此会话的本地工作区");
+        }
+        if (lease) await lease.copy(document, file);
+        else await file.writeFile(document.bytes);
       } finally { await file.close(); }
       prepared.set(document, { type: "text", text: `手机发送的附件（本地路径）：${JSON.stringify(path)}`, text_elements: [] });
     }
+    if (!sameEntry(properties, await lstat(folder, { bigint: true }).catch(() => null)) ||
+        !sameEntry(workspace.info, await lstat(workspace.path, { bigint: true }).catch(() => null))) {
+      throw new Error("会话的附件目录已发生变化");
+    }
+    for (const { path, info } of created) {
+      if (!sameEntry(info, await lstat(path, { bigint: true }).catch(() => null))) throw new Error("本次操作的附件已变更");
+    }
+    lease?.assertActive();
+    consumed = true;
+    return await send(items.map((item) => prepared.get(item) ?? item));
   } catch (error) {
-    await cleanupPrepared(folder, properties, created);
+    if (!consumed && created.length) await cleanupPrepared(folder, properties, created);
     throw error;
-  }
-  return items.map((item) => prepared.get(item) ?? item);
+  } finally { await lease?.release(consumed); }
 }
 
 const thread = { threadId: id };
@@ -174,8 +432,25 @@ const standard = new Map(Object.entries({
   "turn/interrupt": [turn, ["threadId", "turnId"]],
 }));
 
-const special = ["project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/image/read", "remote/thread/pin"];
-export const methods = [...standard.keys(), ...special, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
+const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/image/read", "remote/thread/pin"];
+export const methods = [...standard.keys(), ...special, ...attachmentUploadMethods, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
+
+export function projectName(raw) {
+  if (!name(raw.name) || !raw.name.trim() || /\p{Cc}/u.test(raw.name)) throw invalid("项目名称");
+  return raw.name.trim();
+}
+
+export async function createSelectedProject(rpc, name, selectedPath, commandId, signal) {
+  if (typeof selectedPath !== "string" || !isAbsolute(selectedPath)) throw new Error("电脑未返回可用的项目目录");
+  const path = await realpath(selectedPath).catch(() => null);
+  const directory = path && await stat(path).catch(() => null);
+  if (!directory?.isDirectory()) throw new Error("电脑上找不到所选项目目录");
+  signal.throwIfAborted();
+  const result = await rpc("project/create", { name, roots: [{ path }], idempotencyKey: commandId }, "remote/project/create");
+  const project = result?.project;
+  if (!itemId(project?.id)) throw new Error("Codex 已接收操作，请刷新项目目录查看结果");
+  return { id: project.id, name: typeof project.name === "string" && project.name.trim() ? project.name.slice(0, 300) : name };
+}
 
 async function workspaceImage(raw, rpc) {
   const params = select(raw, { ...turn, itemId }, ["threadId", "turnId", "itemId"]);
@@ -210,7 +485,7 @@ async function workspaceImage(raw, rpc) {
   } finally { await file.close(); }
 }
 
-export async function execute(method, raw, commandId, rpc) {
+export async function execute(method, raw, commandId, rpc, uploads) {
   const mapped = method === "thread/section/list" ? "threadSection/list" : method;
   if (standard.has(mapped)) {
     const [allowed, required] = standard.get(mapped);
@@ -222,18 +497,7 @@ export async function execute(method, raw, commandId, rpc) {
     return rpc(mapped, params, method);
   }
 
-  if (method === "project/create") {
-    const params = select(raw, { name }, ["name"]);
-    if (!Array.isArray(raw.roots) || !raw.roots.length || raw.roots.length > 12) throw invalid("roots");
-    const roots = await Promise.all(raw.roots.map(async (entry) => {
-      if (!object(entry) || !bounded(1024)(entry.path) || !isAbsolute(entry.path)) throw invalid("roots");
-      const path = await realpath(entry.path).catch(() => null);
-      const directory = path && await stat(path).catch(() => null);
-      if (!directory?.isDirectory()) throw new Error("电脑上找不到这个项目目录");
-      return { path };
-    }));
-    return rpc(method, { ...params, roots, idempotencyKey: commandId });
-  }
+  if (method === "project/create") throw new Error("请使用手机端的新建项目功能，在电脑上选择目录");
 
   if (method === "remote/thread/pin") {
     const params = select(raw, { ...thread, pinned: bool, beforeThreadId: nullable(id) }, ["threadId", "pinned"]);
@@ -258,18 +522,19 @@ export async function execute(method, raw, commandId, rpc) {
   }
   if (method === "turn/start") {
     const params = select(raw, { ...thread, model: name, effort }, ["threadId"]);
-    const items = input(raw.input, true);
+    const parsed = input(raw.input, true, Boolean(uploads));
     params.clientUserMessageId = commandId;
     const result = await rpc("thread/read", { threadId: params.threadId, includeTurns: false });
     if (result?.thread?.status?.type === "active") throw new Error("当前轮仍在运行，请选择改方向或排队");
     if (result?.thread?.status?.type === "notLoaded") await rpc("thread/resume", { threadId: params.threadId, excludeTurns: true });
-    params.input = await prepareDocuments(items, result?.thread?.cwd, commandId);
-    return rpc(method, params);
+    return withDocuments(parsed, result?.thread?.cwd, params.threadId, commandId, uploads,
+      (input) => rpc(method, { ...params, input }));
   }
   if (method === "turn/steer") {
     const params = select(raw, { ...thread, expectedTurnId: id }, ["threadId", "expectedTurnId"]);
-    let items = input(raw.input, true);
-    if (items.some((item) => item.type === "file")) {
+    const parsed = input(raw.input, true, Boolean(uploads));
+    const send = (input) => rpc(method, { ...params, input, clientUserMessageId: commandId });
+    if (parsed.items.some((item) => item.type === "file")) {
       const [result, history] = await Promise.all([
         rpc("thread/read", { threadId: params.threadId, includeTurns: false }),
         rpc("thread/turns/list", { threadId: params.threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" }),
@@ -277,17 +542,17 @@ export async function execute(method, raw, commandId, rpc) {
       if (result?.thread?.status?.type !== "active" || !history?.data?.some((entry) => entry.id === params.expectedTurnId && entry.status === "inProgress")) {
         throw new Error("当前轮已结束或切换，附件尚未发送");
       }
-      items = await prepareDocuments(items, result.thread.cwd, commandId);
+      return withDocuments(parsed, result.thread.cwd, params.threadId, commandId, uploads, send);
     }
-    return rpc(method, { ...params, input: items, clientUserMessageId: commandId });
+    return send(parsed.items);
   }
   if (method === "thread/queue/add" || method === "remote/queue") {
     const params = select(raw, thread, ["threadId"]);
     const body = method === "remote/queue" ? [{ type: "text", text: raw.text }] : raw.input;
-    return rpc("thread/queue/add", { ...params, input: input(body), clientUserMessageId: commandId }, method);
+    return rpc("thread/queue/add", { ...params, input: input(body).items, clientUserMessageId: commandId }, method);
   }
   if (method === "thread/queue/update") {
-    return rpc(method, { ...select(raw, queueItem, ["threadId", "queuedSubmissionId"]), input: input(raw.input) });
+    return rpc(method, { ...select(raw, queueItem, ["threadId", "queuedSubmissionId"]), input: input(raw.input).items });
   }
   if (method === "remote/image/read") return workspaceImage(raw, rpc);
   if (method === "review/start") {

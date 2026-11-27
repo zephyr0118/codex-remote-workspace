@@ -1,0 +1,190 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createServer as reservePort } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+if (Number(process.versions.node.split(".")[0]) < 22) {
+  throw new Error(`USB 预览需要 Node.js 22 或以上，当前运行的是 ${process.version}。`);
+}
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const adb = process.env.CODEX_PREVIEW_ADB || "adb.exe";
+const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
+const emulatorLan = process.argv.includes("--emulator-lan");
+if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
+  throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
+}
+const directory = await mkdtemp(join(tmpdir(), "codex-remote-usb-"));
+const sandboxProject = join(directory, "PreviewProject");
+const extraProject = join(directory, "SecondProject");
+const home = join(directory, "codex-home");
+const desktopPairing = join(home, "desktop-pairing.json");
+const phonePairing = join(directory, "phone-pairing.json");
+for (const folder of [sandboxProject, extraProject, home]) await mkdir(folder);
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+  });
+}
+
+function respond(req, res) {
+  req.resume();
+  if (!req.url.endsWith("/responses")) { res.writeHead(404).end(); return; }
+  const id = "resp_" + randomUUID();
+  const item = { id: "msg_" + randomUUID(), type: "message", role: "assistant", status: "in_progress", content: [] };
+  const response = { id, object: "response", status: "in_progress", model: "preview", output: [] };
+  const format = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+  const send = (type, fields) => res.write(format(type, fields));
+  const content = { type: "output_text", text: "", annotations: [] };
+  const chunks = [
+    "USB 预览已连通。\n\n",
+    "这条消息经过本机 Codex App Server 和加密中转，正在流式显示。\n\n",
+    "你可以返回导航，切换项目并继续会话。",
+  ];
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  send("response.created", { response });
+  send("response.output_item.added", { output_index: 0, item });
+  send("response.content_part.added", { output_index: 0, content_index: 0, item_id: item.id, part: content });
+  const timers = chunks.map((delta, index) => setTimeout(() =>
+    send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: item.id, delta }),
+    250 * (index + 1)));
+  timers.push(setTimeout(() => {
+    const text = chunks.join("");
+    const part = { ...content, text };
+    const completed = { ...item, status: "completed", content: [part] };
+    send("response.output_text.done", { output_index: 0, content_index: 0, item_id: item.id, text });
+    send("response.content_part.done", { output_index: 0, content_index: 0, item_id: item.id, part });
+    send("response.output_item.done", { output_index: 0, item: completed });
+    res.end(format("response.completed", {
+      response: { ...response, status: "completed", output: [completed],
+        usage: { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0,
+          output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 0 } },
+    }));
+  }, 1100));
+  res.on("close", () => timers.forEach(clearTimeout));
+}
+
+let relay;
+let bridge;
+let qr;
+let model;
+let reversed;
+let input;
+let nativeLines;
+let port;
+let stop;
+const stopped = new Promise((resolve) => { stop = resolve; });
+process.on("SIGINT", stop);
+process.on("SIGTERM", stop);
+
+try {
+  const listener = reservePort();
+  port = await listen(listener);
+  await new Promise((resolve) => listener.close(resolve));
+  const address = `127.0.0.1:${port}`;
+  const desktopToken = randomBytes(32).toString("base64url");
+  const phoneToken = randomBytes(32).toString("base64url");
+  const key = randomBytes(32).toString("base64");
+  const mode = emulatorLan ? { lanMode: true } : {};
+  const phoneAddress = emulatorLan ? `10.0.2.2:${port}` : address;
+  await writeFile(desktopPairing, JSON.stringify({ relayUrl: `ws://${address}`, token: desktopToken, key, ...mode }));
+  await writeFile(phonePairing, JSON.stringify({ url: `ws://${phoneAddress}`, token: phoneToken, key, ...mode }));
+
+  model = createServer(respond);
+  const modelPort = await listen(model);
+  await writeFile(join(home, "config.toml"), `model_provider = "local_preview"
+model = "preview"
+[model_providers.local_preview]
+name = "USB preview fixture"
+base_url = "http://127.0.0.1:${modelPort}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+`);
+  const relayExe = join(directory, "relay.exe");
+  console.log("正在构建本机中转并启动独立预览…");
+  execFileSync("go.exe", ["build", "-o", relayExe, "./cmd/relay"], { cwd: join(root, "relay"), stdio: "inherit" });
+  relay = spawn(relayExe, [], { windowsHide: true, stdio: ["ignore", "ignore", "inherit"],
+    env: { ...process.env, RELAY_LISTEN: address, RELAY_DESKTOP_TOKEN: desktopToken, RELAY_PHONE_TOKEN: phoneToken,
+      RELAY_REQUIRE_CHALLENGE: emulatorLan ? "true" : "false" } });
+  let healthy = false;
+  for (let i = 0; i < 50 && !healthy; i++) {
+    try { healthy = (await fetch(`http://${address}/healthz`, { signal: AbortSignal.timeout(500) })).ok; } catch {}
+    if (!healthy) await delay(100);
+  }
+  if (!healthy) throw new Error("本机中转没有启动");
+
+  const env = { ...process.env, CODEX_HOME: home, CODEX_REMOTE_DESKTOP_CONFIG: desktopPairing,
+    CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop",
+    CODEX_REMOTE_PROJECT_FOLDER_HINT: extraProject };
+  delete env.OPENAI_API_KEY;
+  if (process.argv.includes("--trace")) env.CODEX_REMOTE_PREVIEW_TRACE = "1";
+  bridge = spawn(process.execPath, [join(root, "desktop", "bridge.mjs"), "app-server"], {
+    env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
+  });
+  nativeLines = createInterface({ input: bridge.stdout });
+  let ordinal = 0;
+  const pending = new Map();
+  nativeLines.on("line", (line) => {
+    try {
+      const frame = JSON.parse(line);
+      pending.get(frame.id)?.(frame);
+    } catch {}
+  });
+  const native = (method, params) => new Promise((resolve, reject) => {
+    const id = ++ordinal;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`等待 Codex 请求超时：${method}`)); }, 12_000);
+    pending.set(id, (frame) => {
+      pending.delete(id);
+      clearTimeout(timer);
+      if (frame.error) reject(new Error(frame.error.message));
+      else resolve(frame.result);
+    });
+    bridge.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+  });
+  await native("initialize", { clientInfo: { name: "codex_work_desktop", version: "1" }, capabilities: { experimentalApi: true } });
+  const { project } = await native("project/create", {
+    name: "USB 示例项目", roots: [{ path: sandboxProject }], idempotencyKey: randomUUID(),
+  });
+  const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject });
+  await native("turn/start", { threadId: thread.id, input: [{ type: "text", text: "检查 USB 预览连接" }] });
+  if (!emulatorLan) {
+    execFileSync(adb, ["reverse", "--no-rebind", `tcp:${port}`, `tcp:${port}`], { stdio: "inherit" });
+    reversed = true;
+  }
+
+  if (!process.argv.includes("--no-qr")) {
+    qr = spawn(python, [join(root, "scripts", "Show-PairingQr.pyw"), "--preview-file", phonePairing],
+      { windowsHide: true, stdio: "inherit" });
+    qr.on("error", () => console.error("无法启动配对码窗口，请检查 Python 或使用预览配对文件。"));
+  }
+  console.log(`${emulatorLan ? "模拟器局域网" : "USB"}预览已就绪 · ${phoneAddress}`);
+  console.log(`测试配对文件  ${phonePairing}`);
+  console.log(`新建项目测试目录  ${extraProject}`);
+  console.log("打开 Android 远程工作台，扫描配对码或导入测试配对文件。结束时输入 q 或按 Ctrl+C。");
+  input = createInterface({ input: process.stdin });
+  input.on("line", (line) => { if (line.trim().toLowerCase() === "q") stop(); });
+  bridge.once("exit", stop);
+  await stopped;
+} finally {
+  input?.close();
+  nativeLines?.close();
+  if (reversed) {
+    try { execFileSync(adb, ["reverse", "--remove", `tcp:${port}`], { stdio: "ignore" }); } catch {}
+  }
+  qr?.kill();
+  bridge?.stdin.end();
+  relay?.kill();
+  model?.closeAllConnections();
+  model?.close();
+  await Promise.allSettled([unlink(desktopPairing), unlink(phonePairing)]);
+}

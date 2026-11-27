@@ -12,7 +12,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConfigFil
 
 安装后把当前 Codex 完整退出，再从原来的 Windows 快捷方式打开。Windows 端配置留在 `%LOCALAPPDATA%\CodexRemoteBridge`。如有旧的启动扩展，安装会记录其设置，便于恢复。需要同时运行且已验证旧扩展能正常工作时，可用 `-ChainPrevious` 链接原扩展。
 
-联网配对需要可用的 `wss://` 中转地址。电脑配对文件含 `relayUrl`、`token` 和 `key`，用于该电脑连接，保持在自己的设备上。
+公网配对使用 `wss://` 中转地址。局域网部署可使用 [私网中转配置](../docs/user-guide.md#1-确认服务地址)。电脑配对文件含 `relayUrl`、`token` 和 `key`，局域网配对还带有 `lanMode: true`。配对文件保存在自己的设备上。
 
 ## 使用与更新
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { documentAttachments, execute, methods, object } from "./operations.mjs";
+import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
-import { getSidebar, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
+import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
 
 const eventsAllowed = new Set([
   "project/changed", "thread/started", "thread/status/changed", "thread/closed", "thread/name/updated",
@@ -28,6 +28,8 @@ const sidebarEvents = new Set([
   "project/changed", "thread/started", "thread/archived", "thread/unarchived", "thread/deleted",
   "thread/name/updated", "thread/section/changed", "thread/project/updated", "thread/status/changed", "thread/reverted", "turn/started", "turn/completed",
 ]);
+const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
+const projectCreate = "remote/project/create";
 
 const nativePrefix = "codex-remote-bridge:";
 const replyBudget = 600_000;
@@ -35,6 +37,7 @@ const activityBudget = 2_000_000;
 const eventLimit = 3000;
 const sidebarTtl = 30_000;
 const sidebarHistoryLimit = 4;
+const offlineUploadGrace = 45_000;
 const rpcId = (id) => `${typeof id}:${id}`;
 const short = (text, limit) => typeof text === "string" ? text.slice(0, limit) : "";
 const definedId = (id) => typeof id === "string" || typeof id === "number";
@@ -48,7 +51,7 @@ function removeUnpublishedDetails(value) {
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, removeUnpublishedDetails(entry)]));
 }
 
-export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile }) {
+export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile, selectProjectFolder }) {
   const epoch = randomUUID();
   const unavailable = new Set();
   const waiting = new Map();
@@ -56,6 +59,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const settled = new Map();
   const rpcCalls = new Map();
   const usedMutationIds = new Set();
+  const uploads = createAttachmentUploads();
   const replay = [];
   let replayBytes = 0;
   let seq = 0;
@@ -64,14 +68,27 @@ export function createController({ send, deliver, experimental = false, sidebarH
   let sidebarRevision = 0;
   let sidebarCache;
   let sidebarLoad;
+  let sidebarCatalog;
+  let accountRevision = 0;
+  let projectSelection;
+  let offlineUploadTimer;
   const sidebarHistory = new Map();
   const stopPreferenceWatch = sidebarHome ? watchSidebarPreferences(sidebarHome, (ownerChanged) => {
-    if (ownerChanged) sidebarHistory.clear();
-    invalidateSidebar();
+    if (ownerChanged) resetAccountViews();
+    else invalidateSidebar();
   }, rendererSidebarFile) : () => {};
 
-  function invalidateSidebar() {
+  function resetAccountViews() {
+    accountRevision += 1;
+    projectSelection?.abort();
+    uploads.reset();
+    sidebarHistory.clear();
+    invalidateSidebar(true);
+  }
+
+  function invalidateSidebar(catalogChanged = false) {
     if (closed) return;
+    if (catalogChanged) sidebarCatalog = undefined;
     sidebarRevision += 1;
     sidebarCache = undefined;
     if (sidebarTimer) return;
@@ -82,12 +99,20 @@ export function createController({ send, deliver, experimental = false, sidebarH
     sidebarTimer.unref();
   }
 
+  function loadSidebarCatalog() {
+    if (sidebarCatalog && Date.now() < sidebarCatalog.expires) return sidebarCatalog.promise;
+    const catalog = { expires: Infinity };
+    catalog.promise = readNativeSidebarCatalog(rpc).finally(() => { catalog.expires = Date.now() + sidebarTtl; });
+    sidebarCatalog = catalog;
+    return catalog.promise;
+  }
+
   function loadSidebar() {
     if (!sidebarHome) throw new Error("电脑未提供 Codex 本地目录位置");
     if (sidebarCache && Date.now() - sidebarCache.time < sidebarTtl) return sidebarCache.data;
     if (sidebarLoad && sidebarLoad.revision === sidebarRevision) return sidebarLoad.promise;
     const revision = sidebarRevision;
-    const promise = getSidebar(sidebarHome, rpc, readMetadata, rendererSidebarFile).then((data) => {
+    const promise = getSidebar(sidebarHome, rpc, readMetadata, rendererSidebarFile, loadSidebarCatalog).then((data) => {
       if (revision === sidebarRevision) {
         sidebarCache = { time: Date.now(), data };
         sidebarHistory.delete(data.revision);
@@ -104,7 +129,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   async function sidebar(params) {
     const revision = typeof params.revision === "string" && /^[\w-]{1,80}$/u.test(params.revision) ? params.revision : undefined;
+    const owner = accountRevision;
     const data = await loadSidebar();
+    if (owner !== accountRevision) throw new Error("电脑端已切换账号，请刷新目录");
     return sidebarResponse(data, revision, sidebarHistory.get(revision));
   }
 
@@ -174,8 +201,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return true;
     }
     if (["account/updated", "account/login/completed"].includes(frame.method)) {
-      sidebarHistory.clear();
-      invalidateSidebar();
+      resetAccountViews();
     }
     if (approvals.has(frame.method) && definedId(frame.id) && typeof frame.params?.threadId === "string") {
       const key = rpcId(frame.id);
@@ -194,7 +220,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         }
       }
       event(frame.method, frame.params);
-      if (sidebarEvents.has(frame.method)) invalidateSidebar();
+      if (sidebarEvents.has(frame.method)) invalidateSidebar(frame.method === "project/changed" || frame.method === "thread/section/changed");
     }
     return false;
   }
@@ -247,10 +273,44 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return { epoch, latest: seq, nextAfter: messages.at(-1)?.seq ?? (complete ? after : seq), complete, events: messages };
   }
 
+  function supportsProjectPicker() {
+    return experimental && typeof selectProjectFolder === "function" && !unavailable.has(projectCreate);
+  }
+
+  function requestProjectSelection(params, id) {
+    if (!supportsProjectPicker()) throw new Error("当前桌面连接暂不支持选择项目目录");
+    const name = projectName(params);
+    if (projectSelection) throw new Error("电脑正在等待选择项目目录，请操作已有窗口");
+    const selection = new AbortController();
+    projectSelection = selection;
+    setImmediate(async () => {
+      let result;
+      try {
+        selection.signal.throwIfAborted();
+        const path = await selectProjectFolder(name, selection.signal);
+        selection.signal.throwIfAborted();
+        if (path) {
+          const project = await createSelectedProject(rpc, name, path, id, selection.signal);
+          selection.signal.throwIfAborted();
+          invalidateSidebar(true);
+          result = { ok: true, project };
+        } else result = { ok: false, cancelled: true };
+      } catch (error) {
+        result = selection.signal.aborted
+          ? { ok: false, cancelled: true }
+          : { ok: false, error: short(error?.message, 300) || "电脑端未能创建项目" };
+      } finally { projectSelection = undefined; }
+      if (!closed) event("remote/project/create/result", { requestId: id, ...result });
+    });
+    return { pending: true, requestId: id };
+  }
+
   async function handle(method, params, id) {
     if (method === "remote/status") return {
-      protocol: 1, epoch, connected: true, methods: methods.filter((name) => !unavailable.has(name)), experimental,
-      features: { documentAttachments, sidebar: { incremental: true, threadMetadata: true } },
+      protocol: 1, epoch, connected: true,
+      methods: methods.filter((name) => name !== "project/create" && !unavailable.has(name) && (name !== projectCreate || supportsProjectPicker())),
+      experimental,
+      features: { documentAttachments: { ...documentAttachments, ...attachmentUploadLimits }, sidebar: { incremental: true, threadMetadata: true } },
     };
     if (method === "remote/sync") return synchronize(params);
     if (method === "remote/sidebar/get") return sidebar(params);
@@ -258,13 +318,20 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return { data: [...pending.values()].map(({ nativeId, ...item }) => item) };
     }
     if (method === "remote/pending/respond") return answer(params);
-    return execute(method, params, id, rpc);
+    if (method === projectCreate) return requestProjectSelection(params, id);
+    if (method === "remote/attachment/start") return uploads.start(params, rpc);
+    if (method === "remote/attachment/chunk") return uploads.chunk(params);
+    if (method === "remote/attachment/cancel") return uploads.cancel(params);
+    const result = await execute(method, params, id, rpc, uploads);
+    if (catalogMutations.has(method)) invalidateSidebar(true);
+    return result;
   }
 
   function receive(command) {
     if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !methods.includes(command.method)) return;
     const { id, method } = command;
     const mutate = !readOnly.has(method);
+    const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
     if (mutate && command.epoch !== epoch) {
       deliver({ type: "result", id, ok: false, error: "电脑已重新连接。请刷新原会话并核对之前的操作" });
       return;
@@ -272,15 +339,15 @@ export function createController({ send, deliver, experimental = false, sidebarH
     const previous = settled.get(id);
     if (previous) { deliver(previous); return; }
     if (waitingCommands.has(id)) return;
-    if (waitingCommands.size >= 24 || (mutate && usedMutationIds.size >= 64_000)) {
+    if (waitingCommands.size >= 24 || (remember && usedMutationIds.size >= 64_000)) {
       deliver({ type: "result", id, ok: false, error: "电脑端忙，请稍后刷新" });
       return;
     }
-    if (mutate && usedMutationIds.has(id)) {
+    if (remember && usedMutationIds.has(id)) {
       deliver({ type: "result", id, ok: false, error: "电脑已收到这项操作，请在原会话中查看结果" });
       return;
     }
-    if (mutate) usedMutationIds.add(id);
+    if (remember) usedMutationIds.add(id);
     waitingCommands.add(id);
     const params = command.params ?? {};
     Promise.resolve().then(async () => {
@@ -291,7 +358,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return response;
     }).catch((error) => ({ type: "result", id, ok: false, error: short(error?.message, 640) || "操作失败" })).then((response) => {
       waitingCommands.delete(id);
-      if (mutate) {
+      if (remember) {
         settled.set(id, response);
         if (settled.size > 128) settled.delete(settled.keys().next().value);
       }
@@ -302,8 +369,23 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const waitingCommands = new Set();
   return {
     receive, desktopInput, desktopOutput,
+    peerChanged(online) {
+      if (closed) return;
+      if (online) {
+        clearTimeout(offlineUploadTimer);
+        offlineUploadTimer = undefined;
+      } else if (!offlineUploadTimer) {
+        offlineUploadTimer = setTimeout(() => {
+          offlineUploadTimer = undefined;
+          uploads.dropUnsent();
+        }, offlineUploadGrace).unref();
+      }
+    },
     close() {
       closed = true;
+      projectSelection?.abort();
+      uploads.close();
+      clearTimeout(offlineUploadTimer);
       clearTimeout(sidebarTimer);
       stopPreferenceWatch();
       sidebarHistory.clear();

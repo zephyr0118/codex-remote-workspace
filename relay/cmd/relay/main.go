@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,10 +15,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,12 +37,13 @@ const (
 	writeTimeout    = 8 * time.Second
 	maxHandshake    = 2048
 	maxWireBytes    = 8 << 20
-	maxQueueBytes   = 10 << 20
-	maxQueueEntries = 96
+	maxQueueBytes   = 16 << 20
+	maxQueueEntries = 512
 )
 
 var (
-	readyMessage   = []byte(`{"type":"ready"}`)
+	readyMessage   = []byte(`{"type":"ready","heartbeat":true}`)
+	pongMessage    = []byte(`{"type":"pong"}`)
 	onlineMessage  = []byte(`{"type":"peer","online":true}`)
 	offlineMessage = []byte(`{"type":"peer","online":false}`)
 	peerOffline    = []byte(`{"type":"error","code":"peer_offline"}`)
@@ -46,50 +57,84 @@ const (
 	phone
 )
 
+func (r role) String() string {
+	if r == desktop {
+		return "desktop"
+	}
+	return "phone"
+}
+
 type relay struct {
-	mu         sync.Mutex
-	peer       [2]*socket
-	tokens     [2][sha256.Size]byte
-	handshakes chan struct{}
-	upgrader   websocket.Upgrader
+	mu               sync.Mutex
+	peer             [2]*socket
+	sockets          map[*socket]struct{}
+	closing          bool
+	tokens           [2][sha256.Size]byte
+	handshakes       chan struct{}
+	upgrader         websocket.Upgrader
+	queueEntries     int
+	requireChallenge bool
+	logger           *slog.Logger
 }
 
 func newRelay(desktopToken, phoneToken [sha256.Size]byte) *relay {
 	return &relay{
-		tokens:     [2][sha256.Size]byte{desktopToken, phoneToken},
-		handshakes: make(chan struct{}, 8),
+		tokens:       [2][sha256.Size]byte{desktopToken, phoneToken},
+		sockets:      make(map[*socket]struct{}),
+		handshakes:   make(chan struct{}, 8),
+		queueEntries: maxQueueEntries,
+		logger:       slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		upgrader: websocket.Upgrader{
 			HandshakeTimeout: authTimeout,
 			CheckOrigin: func(r *http.Request) bool {
-				return r.Header.Get("Origin") == ""
+				// This relay serves native clients. Reject even an empty or repeated
+				// Origin header so pages cannot connect to a local installation.
+				return len(r.Header.Values("Origin")) == 0
 			},
 		},
 	}
 }
 
 type socket struct {
-	role     role
-	conn     *websocket.Conn
-	done     chan struct{}
-	once     sync.Once
-	out      chan []byte
-	presence chan bool
-	outMu    sync.Mutex
-	outBytes int
+	role          role
+	conn          *websocket.Conn
+	done          chan struct{}
+	once          sync.Once
+	out           chan []byte
+	presence      chan bool
+	appPong       chan struct{}
+	outMu         sync.Mutex
+	outBytes      int
+	peakBytes     int
+	peakEntries   int
+	forwarded     atomic.Uint64
+	authenticated atomic.Bool
+	logger        *slog.Logger
 }
 
-func newSocket(role role, conn *websocket.Conn) *socket {
+func (h *relay) newSocket(role role, conn *websocket.Conn) *socket {
 	return &socket{
-		role: role, conn: conn, done: make(chan struct{}),
-		out: make(chan []byte, maxQueueEntries), presence: make(chan bool, 1),
+		role: role, conn: conn, done: make(chan struct{}), logger: h.logger,
+		out: make(chan []byte, h.queueEntries), presence: make(chan bool, 1), appPong: make(chan struct{}, 1),
 	}
 }
 
 func (s *socket) close(code int, reason string) {
 	s.once.Do(func() {
 		close(s.done)
-		_ = s.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(250*time.Millisecond))
-		_ = s.conn.Close()
+		if s.conn != nil {
+			if code != websocket.CloseAbnormalClosure && code != websocket.CloseTLSHandshake {
+				_ = s.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(250*time.Millisecond))
+			}
+			_ = s.conn.Close()
+		}
+		if s.authenticated.Load() {
+			s.outMu.Lock()
+			entries, countBytes := s.peakEntries, s.peakBytes
+			s.outMu.Unlock()
+			s.logger.Info("connection closed", "role", s.role.String(), "code", code, "reason", reason,
+				"forwarded_frames", s.forwarded.Load(), "queue_peak_entries", entries, "queue_peak_bytes", countBytes)
+		}
 	})
 }
 
@@ -107,6 +152,8 @@ func (s *socket) enqueue(data []byte) bool {
 	select {
 	case s.out <- data:
 		s.outBytes += len(data)
+		s.peakBytes = max(s.peakBytes, s.outBytes)
+		s.peakEntries = max(s.peakEntries, len(s.out))
 		return true
 	default:
 		return false
@@ -154,6 +201,10 @@ func (s *socket) writeLoop() {
 			if s.write(presenceFrame(online)) != nil {
 				return
 			}
+		case <-s.appPong:
+			if s.write(pongMessage) != nil {
+				return
+			}
 		case <-tick.C:
 			if s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)) != nil {
 				return
@@ -162,8 +213,44 @@ func (s *socket) writeLoop() {
 	}
 }
 
-func (h *relay) join(s *socket) bool {
+func (h *relay) register(s *socket) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing {
+		return false
+	}
+	h.sockets[s] = struct{}{}
+	return true
+}
+
+func (h *relay) unregister(s *socket) {
+	h.mu.Lock()
+	delete(h.sockets, s)
+	h.mu.Unlock()
+}
+
+func (h *relay) shutdown() {
+	h.mu.Lock()
+	h.closing = true
+	sockets := make([]*socket, 0, len(h.sockets))
+	for s := range h.sockets {
+		sockets = append(sockets, s)
+	}
+	h.peer = [2]*socket{}
+	h.mu.Unlock()
+	var pending sync.WaitGroup
+	for _, s := range sockets {
+		pending.Go(func() { s.close(websocket.CloseGoingAway, "relay stopping") })
+	}
+	pending.Wait()
+}
+
+func (h *relay) join(s *socket) (online, joined bool) {
+	h.mu.Lock()
+	if h.closing {
+		h.mu.Unlock()
+		return false, false
+	}
 	previous := h.peer[s.role]
 	other := h.peer[1-s.role]
 	h.peer[s.role] = s
@@ -174,7 +261,7 @@ func (h *relay) join(s *socket) bool {
 	if previous != nil {
 		previous.close(websocket.CloseGoingAway, "connection replaced")
 	}
-	return other != nil
+	return other != nil, true
 }
 
 func (h *relay) leave(s *socket) {
@@ -197,6 +284,7 @@ func (h *relay) forward(source *socket, data []byte) {
 	}
 	dest := h.peer[1-source.role]
 	if dest != nil && dest.enqueue(data) {
+		source.forwarded.Add(1)
 		h.mu.Unlock()
 		return
 	}
@@ -211,6 +299,8 @@ func (h *relay) forward(source *socket, data []byte) {
 		source.close(websocket.CloseTryAgainLater, "sending queue full")
 	}
 	// A dropped delta would leave stale UI. A slow peer reconnects and requests fresh state.
+	h.logger.Warn("receiving queue full", "role", dest.role.String(), "entry_limit", h.queueEntries,
+		"byte_limit", maxQueueBytes)
 	h.leave(dest)
 	dest.close(websocket.CloseTryAgainLater, "receiving queue full")
 }
@@ -233,17 +323,18 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	if err != nil {
 		return
 	}
-	s := newSocket(which, conn)
-	defer s.close(websocket.CloseGoingAway, "connection closed")
-	conn.SetReadLimit(maxHandshake)
-	_ = conn.SetReadDeadline(time.Now().Add(authTimeout))
-	frame, data, err := conn.ReadMessage()
-	if err != nil {
+	s := h.newSocket(which, conn)
+	if !h.register(s) {
+		s.close(websocket.CloseGoingAway, "relay stopping")
 		return
 	}
-	token, valid := decodeField(data, "token")
-	provided := sha256.Sum256([]byte(token))
-	if frame != websocket.TextMessage || !valid || subtle.ConstantTimeCompare(provided[:], h.tokens[which][:]) != 1 {
+	defer h.unregister(s)
+	defer s.close(websocket.CloseGoingAway, "connection closed")
+	conn.SetReadLimit(maxHandshake)
+	deadline := time.Now().Add(authTimeout)
+	_ = conn.SetReadDeadline(deadline)
+	_ = conn.SetWriteDeadline(deadline)
+	if !h.authenticate(s) {
 		s.close(websocket.ClosePolicyViolation, "authentication failed")
 		return
 	}
@@ -255,16 +346,43 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	if s.write(readyMessage) != nil {
 		return
 	}
-	initialPresence := h.join(s)
+	initialPresence, joined := h.join(s)
+	if !joined {
+		s.close(websocket.CloseGoingAway, "relay stopping")
+		return
+	}
 	defer h.leave(s)
+	s.authenticated.Store(true)
+	h.logger.Info("connection opened", "role", which.String())
 	if s.write(presenceFrame(initialPresence)) != nil {
 		return
 	}
 	go s.writeLoop()
 	for {
-		frame, data, err = conn.ReadMessage()
+		frame, data, err := conn.ReadMessage()
 		if err != nil {
+			var closed *websocket.CloseError
+			var timeout net.Error
+			switch {
+			case errors.Is(err, websocket.ErrReadLimit):
+				s.close(websocket.CloseMessageTooBig, "wire envelope too large")
+			case errors.As(err, &closed):
+				s.close(closed.Code, "peer closed")
+			case errors.As(err, &timeout) && timeout.Timeout():
+				s.close(websocket.CloseGoingAway, "read timeout")
+			default:
+				s.close(websocket.CloseGoingAway, "read failed")
+			}
 			return
+		}
+		if frame == websocket.TextMessage && len(data) <= 32 {
+			if kind, ok := decodeField(data, "type"); ok && kind == "ping" {
+				select {
+				case s.appPong <- struct{}{}:
+				default:
+				}
+				continue
+			}
 		}
 		if frame != websocket.TextMessage || !validEnvelope(data) {
 			s.close(websocket.ClosePolicyViolation, "invalid sealed envelope")
@@ -272,6 +390,48 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 		}
 		h.forward(s, data)
 	}
+}
+
+func (h *relay) authenticate(s *socket) bool {
+	frame, data, err := s.conn.ReadMessage()
+	if err != nil || frame != websocket.TextMessage {
+		return false
+	}
+	secret := h.tokens[s.role]
+	if kind, ok := decodeField(data, "type"); ok && kind == "hello" {
+		var random [32]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return false
+		}
+		nonce := base64.RawURLEncoding.EncodeToString(random[:])
+		if s.conn.WriteJSON(map[string]string{"type": "challenge", "nonce": nonce}) != nil {
+			return false
+		}
+		frame, data, err = s.conn.ReadMessage()
+		if err != nil || frame != websocket.TextMessage {
+			return false
+		}
+		var response struct {
+			Type  string `json:"type"`
+			Proof string `json:"proof"`
+		}
+		if json.Unmarshal(data, &response) != nil || response.Type != "authenticate" || len(response.Proof) != sha256.Size*2 {
+			return false
+		}
+		proof, err := hex.DecodeString(response.Proof)
+		if err != nil {
+			return false
+		}
+		mac := hmac.New(sha256.New, secret[:])
+		_, _ = io.WriteString(mac, "codex-remote-lan-v1:"+s.role.String()+":"+nonce)
+		return hmac.Equal(proof, mac.Sum(nil))
+	}
+	if h.requireChallenge {
+		return false
+	}
+	token, valid := decodeField(data, "token")
+	provided := sha256.Sum256([]byte(token))
+	return valid && subtle.ConstantTimeCompare(provided[:], secret[:]) == 1
 }
 
 func decodeField(data []byte, key string) (string, bool) {
@@ -294,21 +454,33 @@ func decodeField(data []byte, key string) (string, bool) {
 }
 
 func validEnvelope(raw []byte) bool {
+	// Both clients emit this compact form. Scan it in place so large attachments
+	// do not require a second copy of their Base64 payload.
+	if body, ok := bytes.CutPrefix(raw, []byte(`{"sealed":"`)); ok {
+		if value, ok := bytes.CutSuffix(body, []byte(`"}`)); ok {
+			if validBase64(value) {
+				return true
+			}
+			if !bytes.ContainsRune(value, '\\') {
+				return false
+			}
+		}
+	}
 	value, ok := decodeField(raw, "sealed")
 	return ok && validBase64(value)
 }
 
-func validBase64(value string) bool {
+func validBase64[T ~[]byte | ~string](value T) bool {
 	// A sealed message always contains a 12-byte nonce and a 16-byte authentication tag.
 	if len(value) < 40 || len(value)%4 != 0 {
 		return false
 	}
-	body := strings.TrimRight(value, "=")
-	if len(value)-len(body) > 2 {
-		return false
+	end := len(value)
+	for end > len(value)-2 && value[end-1] == '=' {
+		end--
 	}
-	for i := range len(body) {
-		c := body[i]
+	for i := range end {
+		c := value[i]
 		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
 			return false
 		}
@@ -437,6 +609,44 @@ func secretDigest(name, digestEnv string, required bool) (*[sha256.Size]byte, er
 	return &digest, nil
 }
 
+func (h *relay) configure() error {
+	if value := os.Getenv("RELAY_MAX_QUEUE_ENTRIES"); value != "" {
+		entries, err := strconv.Atoi(value)
+		if err != nil || entries < 1 || entries > 4096 {
+			return errors.New("RELAY_MAX_QUEUE_ENTRIES must be an integer from 1 to 4096")
+		}
+		h.queueEntries = entries
+	}
+	if value := os.Getenv("RELAY_REQUIRE_CHALLENGE"); value != "" {
+		required, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("RELAY_REQUIRE_CHALLENGE must be a boolean")
+		}
+		h.requireChallenge = required
+	}
+	return nil
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener, h *relay) error {
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+		h.shutdown()
+		shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+			return err
+		}
+	}
+	return nil
+}
+
 func main() {
 	healthcheck := flag.String("healthcheck", "", "probe the supplied HTTP health endpoint and exit")
 	flag.Parse()
@@ -471,13 +681,25 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
+	hub := newRelay(*desktopToken, *phoneToken)
+	if err := hub.configure(); err != nil {
+		log.Fatal(err)
+	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           router(newRelay(*desktopToken, *phoneToken), os.Getenv("RELAY_ARTIFACT_DIR"), downloadToken),
+		Handler:           router(hub, os.Getenv("RELAY_ARTIFACT_DIR"), downloadToken),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       25 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	log.Printf("relay listening on %s", addr)
-	log.Fatal(server.ListenAndServe())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	hub.logger.Info("relay listening", "address", addr, "queue_entries", hub.queueEntries, "queue_bytes", maxQueueBytes)
+	if err := serve(ctx, server, listener, hub); err != nil {
+		log.Fatal(err)
+	}
 }

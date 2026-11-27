@@ -186,13 +186,13 @@ final class NativeDialogs {
             ui.inset(row, 12, 11, 12, 11);
             row.setMinimumHeight(ui.dp(52));
             String title = Json.string(thread, "name");
-            if (title.isBlank()) title = Json.string(thread, "preview");
-            if (title.isBlank()) title = "未命名会话";
+            if (title.codePoints().allMatch(Character::isWhitespace)) title = Json.string(thread, "preview");
+            if (title.codePoints().allMatch(Character::isWhitespace)) title = "未命名会话";
             TextView name = ui.bold(title, 15, Ui.TEXT);
             name.setMaxLines(2);
             name.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(name, ui.whole());
-            if (!snippet.isBlank()) {
+            if (snippet.codePoints().anyMatch(point -> !Character.isWhitespace(point))) {
                 TextView quote = ui.text(snippet, 13, Ui.MUTED);
                 quote.setMaxLines(2);
                 quote.setEllipsize(TextUtils.TruncateAt.END);

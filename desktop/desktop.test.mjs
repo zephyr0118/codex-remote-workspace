@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { pipeFrames, wireDesktop } from "./bridge.mjs";
 import { createController } from "./controller.mjs";
-import { documentAttachments, execute } from "./operations.mjs";
+import { attachmentUploadLimits, documentAttachments, execute } from "./operations.mjs";
 import { connectRelay, decodeKey, seal, serviceUrl, unseal } from "./protocol.mjs";
 import { getSidebar, pinnedSectionId, projectSidebar, sidebarResponse } from "./sidebar.mjs";
 
@@ -117,19 +117,21 @@ test("replies to an authenticated request before the phone presence update", (t)
   }
 });
 
-function fixture() {
+function fixture({ selectProjectFolder, deliverEvent, threadRoute } = {}) {
   const calls = [];
   const deliveries = [];
   const replies = new Map();
   const controller = createController({
     experimental: true,
+    selectProjectFolder,
     send(frame, guard) {
       if (guard) assert.equal(guard(), true);
       calls.push(frame);
       if (frame.method) {
         const result = ({
-          "thread/read": { thread: { status: { type: "notLoaded" } } },
+          "thread/read": { thread: threadRoute?.(frame.params.threadId) ?? { status: { type: "notLoaded" } } },
           "project/read": { project: { roots: [{ path: "C:\\fixture" }] } },
+          "project/create": { project: { id: "mobile-created-project", name: "新项目" } },
         })[frame.method] ?? { received: true };
         queueMicrotask(() => controller.desktopOutput({ id: frame.id, result }));
       }
@@ -137,6 +139,7 @@ function fixture() {
     deliver(frame) {
       deliveries.push(frame);
       if (frame.type === "result") replies.get(frame.id)?.(frame);
+      else deliverEvent?.(frame);
     },
   });
   function request(method, params = {}, epoch, id = randomUUID()) {
@@ -161,11 +164,121 @@ test("pairing key interoperates over Base64/AES-GCM and tampering is rejected", 
   assert.throws(() => unseal(key, altered.toString("base64")));
 });
 
-test("relay URLs require TLS outside localhost and reject credentials", () => {
+test("relay URLs allow LAN or loopback WS and require TLS for public hosts", () => {
   assert.equal(serviceUrl("wss://relay.example").href, "wss://relay.example/v1/desktop");
-  assert.equal(serviceUrl("ws://127.0.0.1:3131").href, "ws://127.0.0.1:3131/v1/desktop");
-  assert.throws(() => serviceUrl("ws://relay.example"));
+  for (const host of ["127.0.0.1", "localhost", "[::1]", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.10", "100.64.0.1", "100.127.255.254", "desk.lab.local"]) {
+    assert.equal(serviceUrl(`ws://${host}:18765`).href, `ws://${host}:18765/v1/desktop`);
+  }
+  for (const host of ["relay.example", "localhost.example", "desk.local.example", "-private.local", "desk.local.", "172.15.255.254", "172.32.0.1", "100.63.255.254", "100.128.0.1", "169.254.1.1", "8.8.8.8", "192.168.01.10", "192.168.1", "0xc0a8010a", "192.168.1.%31", "[::ffff:c0a8:10a]"]) {
+    assert.throws(() => serviceUrl(`ws://${host}:18765`));
+  }
+  assert.throws(() => serviceUrl("ws://@192.168.1.10"));
+  assert.throws(() => serviceUrl("ws://192.168.1.10/other"));
   assert.throws(() => serviceUrl("wss://fake:credential@relay.example"));
+});
+
+function relaySocketFixture(t) {
+  const connections = [];
+  class TestSocket extends EventTarget {
+    static OPEN = 1;
+    readyState = TestSocket.OPEN;
+    bufferedAmount = 0;
+    sent = [];
+    closeCode = 0;
+    constructor(endpoint) { super(); this.endpoint = endpoint; connections.push(this); }
+    send(value) { this.sent.push(JSON.parse(value)); }
+    close(code) { this.closeCode = code; this.readyState = 3; this.dispatchEvent(new Event("close")); }
+    receive(frame) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })); }
+  }
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = TestSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  return connections;
+}
+
+test("private relay authentication uses a role-bound proof and sends no static token", (t) => {
+  const connections = relaySocketFixture(t);
+  const token = "synthetic-role-token-for-testing";
+  const key = randomBytes(32).toString("base64");
+  for (const config of [{ relayUrl: "ws://192.168.1.10:18765" }, { relayUrl: "ws://127.0.0.1:18765", lanMode: true }]) {
+    const link = connectRelay({ ...config, token, key }, () => {});
+    try {
+      const socket = connections.at(-1);
+      socket.dispatchEvent(new Event("open"));
+      assert.deepEqual(socket.sent, [{ type: "hello" }]);
+      socket.receive({ type: "ready" });
+      assert.equal(link.deliver({ type: "result" }), false);
+      socket.receive({ type: "challenge", nonce: "invalid nonce" });
+      assert.equal(socket.sent.length, 1);
+      const nonce = randomBytes(32).toString("base64url");
+      socket.receive({ type: "challenge", nonce });
+      socket.receive({ type: "challenge", nonce });
+      const proof = createHmac("sha256", createHash("sha256").update(token).digest()).update(`codex-remote-lan-v1:desktop:${nonce}`).digest("hex");
+      assert.deepEqual(socket.sent, [{ type: "hello" }, { type: "authenticate", proof }]);
+      socket.receive({ type: "ready", heartbeat: true });
+      assert.equal(link.deliver({ type: "result" }), true);
+    } finally { link.close(); }
+  }
+});
+
+test("heartbeat watchdog abandons a silent relay and leaves legacy WSS idle connections healthy", (t) => {
+  const connections = relaySocketFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const token = "synthetic-role-token-for-testing";
+  const key = randomBytes(32).toString("base64");
+  const peerStates = [];
+  const link = connectRelay({ relayUrl: "wss://relay.example", token, key }, () => {}, (online) => peerStates.push(online));
+  try {
+    const socket = connections.at(-1);
+    socket.dispatchEvent(new Event("open"));
+    assert.deepEqual(socket.sent, [{ token }]);
+    socket.receive({ type: "ready", heartbeat: true });
+    socket.receive({ type: "peer", online: true });
+    const tick = (steps) => { for (let step = 0; step < steps; step++) t.mock.timers.tick(2_000); };
+    tick(8);
+    assert.deepEqual(socket.sent[1], { type: "ping" });
+    socket.receive({ type: "pong" });
+    tick(22);
+    assert.equal(socket.closeCode, 0);
+    tick(1);
+    assert.equal(socket.closeCode, 4000);
+    assert.deepEqual(peerStates, [true, false]);
+    t.mock.timers.tick(450);
+    const replacement = connections.at(-1);
+    assert.notEqual(replacement, socket);
+    replacement.dispatchEvent(new Event("open"));
+    replacement.receive({ type: "ready" });
+    tick(30);
+    assert.equal(replacement.closeCode, 0);
+    assert.deepEqual(replacement.sent, [{ token }]);
+  } finally { link.close(); }
+});
+
+test("desktop resume probes immediately and schedules a new socket if the old one stays silent", (t) => {
+  const connections = relaySocketFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const link = connectRelay({
+    relayUrl: "wss://relay.example",
+    token: "synthetic-role-token-for-testing",
+    key: randomBytes(32).toString("base64"),
+  }, () => {});
+  try {
+    const socket = connections[0];
+    socket.receive({ type: "ready", heartbeat: true });
+    now = 10_000;
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(socket.sent, [{ type: "ping" }]);
+    now += 2_000;
+    t.mock.timers.tick(2_000);
+    assert.equal(socket.closeCode, 0);
+    now += 2_000;
+    t.mock.timers.tick(2_000);
+    assert.equal(socket.closeCode, 4000);
+    t.mock.timers.tick(450);
+    assert.equal(connections.length, 2);
+  } finally { link.close(); }
 });
 
 test("JSONL preserves desktop data and consumes only bridge messages", async () => {
@@ -200,6 +313,30 @@ test("a mobile message resumes the same original chat and strips policy override
   bridge.controller.close();
 });
 
+test("async question and reply preserve the desktop identifiers in the original chat", async (t) => {
+  const threadId = randomUUID();
+  const turnId = randomUUID();
+  const itemId = "call_fixture";
+  const title = "用哪个项目？";
+  const questions = [{ title, options: ["当前项目", "另一个项目"] }];
+  const bridge = fixture({ threadRoute: () => ({ status: { type: "idle" } }) });
+  t.after(() => bridge.controller.close());
+  const { epoch } = (await bridge.request("remote/status")).result;
+  const item = { type: "agentMessage", id: itemId, delivery: "async", questions };
+  bridge.controller.desktopOutput({ method: "item/completed", params: { threadId, turnId, item } });
+  assert.deepEqual(bridge.deliveries.at(-1).params, { threadId, turnId, item });
+
+  const answers = [{ questionItemId: JSON.stringify(["request_user_input_async", itemId, 0]), question: title, answer: "用临时项目\n多行补充" }];
+  const reply = `<send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>`;
+  for (const [method, context] of [["turn/start", {}], ["turn/steer", { expectedTurnId: turnId }]]) {
+    const id = randomUUID();
+    assert.equal((await bridge.request(method, { threadId, ...context, input: [{ type: "text", text: reply }] }, epoch, id)).ok, true);
+    const call = bridge.calls.at(-1);
+    assert.equal(call.method, method);
+    assert.deepEqual(call.params, { threadId, ...context, clientUserMessageId: id, input: [{ type: "text", text: reply, text_elements: [] }] });
+  }
+});
+
 test("new chats stay in the selected project and queue uses its official operation", async () => {
   const bridge = fixture();
   const { epoch } = (await bridge.request("remote/status")).result;
@@ -210,6 +347,63 @@ test("new chats stay in the selected project and queue uses its official operati
   assert.equal((await bridge.request("remote/queue", { threadId: randomUUID(), text: "next" }, epoch)).ok, true);
   assert.equal(bridge.calls.at(-1).method, "thread/queue/add");
   bridge.controller.close();
+});
+
+test("adding a project waits for the desktop user's folder and replays a single result", { timeout: 5000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-remote-test-project-"));
+  const names = [];
+  let picked;
+  let notify;
+  const finished = new Promise((resolve) => { notify = resolve; });
+  const bridge = fixture({
+    selectProjectFolder: (name) => {
+      names.push(name);
+      return new Promise((resolve) => { picked = resolve; });
+    },
+    deliverEvent: (event) => {
+      if (event.method === "remote/project/create/result") notify(event);
+    },
+  });
+  t.after(async () => {
+    bridge.controller.close();
+    await rm(folder, { recursive: true });
+  });
+  const status = (await bridge.request("remote/status")).result;
+  assert(status.methods.includes("remote/project/create"));
+  assert(!status.methods.includes("project/create"));
+  const id = randomUUID();
+  const params = { name: " 新项目 ", roots: [{ path: tmpdir() }], cwd: tmpdir() };
+  assert.equal((await bridge.request("project/create", params, status.epoch)).ok, false);
+  assert.deepEqual((await bridge.request("remote/project/create", params, status.epoch, id)).result, { pending: true, requestId: id });
+  assert.equal((await bridge.request("remote/project/create", { name: "Other" }, status.epoch)).ok, false);
+  await new Promise(setImmediate);
+  assert.deepEqual(bridge.calls, []);
+  assert.deepEqual(names, ["新项目"]);
+  picked(folder);
+  const event = await finished;
+  const native = bridge.calls.find((call) => call.method === "project/create");
+  assert.deepEqual(native.params, { name: "新项目", roots: [{ path: await realpath(folder) }], idempotencyKey: id });
+  assert.deepEqual(event.params, { requestId: id, ok: true, project: { id: "mobile-created-project", name: "新项目" } });
+  assert((await bridge.request("remote/sync", { epoch: status.epoch })).result.events.some((entry) => entry.seq === event.seq));
+  assert.equal((await bridge.request("remote/project/create", params, status.epoch, id)).ok, true);
+  assert.equal(bridge.calls.length, 1);
+});
+
+test("cancelling the desktop folder picker creates no native project", { timeout: 5000 }, async (t) => {
+  let notify;
+  const finished = new Promise((resolve) => { notify = resolve; });
+  const bridge = fixture({
+    selectProjectFolder: async () => null,
+    deliverEvent: (event) => {
+      if (event.method === "remote/project/create/result") notify(event);
+    },
+  });
+  t.after(() => bridge.controller.close());
+  const { epoch } = (await bridge.request("remote/status")).result;
+  const id = randomUUID();
+  assert.equal((await bridge.request("remote/project/create", { name: "Project" }, epoch, id)).ok, true);
+  assert.deepEqual((await finished).params, { requestId: id, ok: false, cancelled: true });
+  assert.deepEqual(bridge.calls, []);
 });
 
 test("approval is one-shot and follows Codex decisions and turn scope", async () => {
@@ -361,7 +555,7 @@ test("attachment limits are advertised and validated before forwarding or reserv
   const bridge = fixture();
   try {
     const status = (await bridge.request("remote/status")).result;
-    assert.deepEqual(status.features.documentAttachments, documentAttachments);
+    assert.deepEqual(status.features.documentAttachments, { ...documentAttachments, ...attachmentUploadLimits });
     const { maxCount, maxCombinedBytes } = documentAttachments;
     const threadId = randomUUID();
     const image = (bytes) => ({ type: "image", url: `data:image/png;base64,${Buffer.alloc(bytes).toString("base64")}` });
@@ -381,6 +575,75 @@ test("attachment limits are advertised and validated before forwarding or reserv
     assert.equal(queuedImages.ok, true);
     assert.equal(bridge.calls.at(-1).method, "thread/queue/add");
   } finally { bridge.controller.close(); }
+});
+
+test("chunked documents are scoped, resumed safely, consumed once and saved byte-for-byte", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-remote-test-chunked-"));
+  const threadId = randomUUID();
+  const bridge = fixture({ threadRoute: () => ({ status: { type: "idle" }, cwd: folder }) });
+  t.after(async () => {
+    bridge.controller.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+  const { epoch } = (await bridge.request("remote/status")).result;
+  const request = (method, params, id) => bridge.request(method, params, epoch, id);
+  const bytes = randomBytes(780_123);
+  const name = "月度 报表.TXT";
+  const start = await request("remote/attachment/start", { threadId, name, bytes: bytes.length });
+  assert(start.ok, start.error);
+  const { uploadId } = start.result;
+  const chunk = (offset, bytes) => request("remote/attachment/chunk", { uploadId, offset, data: bytes.toString("base64") });
+  const reference = { type: "file", name, uploadId };
+  const send = (target, input, id) => request("turn/start", { threadId: target, input }, id);
+  assert.equal((await send(threadId, [reference])).ok, false);
+  assert.equal((await chunk(1, bytes.subarray(1, 2))).ok, false);
+  const { uploadChunkBytes } = attachmentUploadLimits;
+  for (let offset = 0; offset < bytes.length; offset += uploadChunkBytes) {
+    const part = bytes.subarray(offset, offset + uploadChunkBytes);
+    assert.deepEqual((await chunk(offset, part)).result, { received: offset + part.length });
+    if (offset === 0) {
+      assert.deepEqual((await chunk(offset, part)).result, { received: part.length });
+      assert.equal((await chunk(offset, Buffer.from("different"))).ok, false);
+    }
+  }
+  assert.equal((await send(randomUUID(), [reference])).ok, false);
+  assert.equal((await send(threadId, [{ ...reference, name: "其他.txt" }])).ok, false);
+  assert.equal((await send(threadId, [reference, reference])).ok, false);
+  assert.equal(bridge.calls.filter((call) => call.method === "turn/start").length, 0);
+  const commandId = randomUUID();
+  const result = await send(threadId, [reference], commandId);
+  assert(result.ok, result.error);
+  assert.deepEqual((await send(threadId, [reference], commandId)), result);
+  assert.equal((await send(threadId, [reference])).ok, false);
+  const path = join(folder, ".codex-remote-attachments", `${commandId}-月度_报表.txt`);
+  assert.deepEqual(await readFile(path), bytes);
+  const sends = bridge.calls.filter((call) => call.method === "turn/start");
+  assert.equal(sends.length, 1);
+  assert(sends[0].params.input[0].text.includes(JSON.stringify(await realpath(path))));
+  assert.deepEqual((await request("remote/attachment/cancel", { uploadId })).result, { cancelled: true });
+});
+
+test("chunked upload reservations are bounded and cancelling or switching account releases them", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-remote-test-attachment-reservation-"));
+  const bridge = fixture({ threadRoute: () => ({ status: { type: "idle" }, cwd: folder }) });
+  t.after(async () => {
+    bridge.controller.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+  const { epoch } = (await bridge.request("remote/status")).result;
+  const threadId = randomUUID();
+  const begin = (bytes) => bridge.request("remote/attachment/start", { threadId, bytes, name: "sample.zip" }, epoch);
+  const { uploadMaxBytes } = attachmentUploadLimits;
+  assert.equal((await begin(uploadMaxBytes + 1)).ok, false);
+  const first = (await begin(uploadMaxBytes)).result.uploadId;
+  const second = (await begin(uploadMaxBytes)).result.uploadId;
+  assert.equal((await begin(1)).ok, false);
+  assert.equal((await bridge.request("remote/attachment/cancel", { uploadId: first }, epoch)).ok, true);
+  assert.equal((await begin(1)).ok, true);
+  bridge.controller.desktopOutput({ method: "account/updated", params: {} });
+  assert.equal((await bridge.request("remote/attachment/chunk", {
+    uploadId: second, offset: 0, data: "QQ==",
+  }, epoch)).ok, false);
 });
 
 test("document writes stop on a stale turn or an attachment directory link", async () => {
@@ -583,12 +846,12 @@ test("sidebar structural delta updates a leaf while retaining unchanged cached s
   assert.equal(sidebarResponse(current, "unknown"), current);
 });
 
-test("sidebar cache answers same revision without querying native catalog and invalidates on thread change", async () => {
+test("sidebar refreshes threads while reusing the project catalog until it changes", async () => {
   const folder = await mkdtemp(join(tmpdir(), "codex-remote-test-sidebar-cache-"));
   let queries = 0;
   const threadId = randomUUID();
   const threads = Array.from({ length: 50 }, () => ({ id: randomUUID(), name: "Local sibling" }));
-  threads.push({ id: threadId, name: "Initial title" });
+  threads.push({ id: threadId, name: "Initial title", updatedAt: 1_735_689_600 });
   const callbacks = new Map();
   const events = [];
   const controller = createController({
@@ -611,14 +874,18 @@ test("sidebar cache answers same revision without querying native catalog and in
   try {
     const initial = await sidebar();
     assert.equal(queries, 3);
+    assert.equal(initial.roots[0].children.find((node) => node.threadId === threadId)?.updatedAt, 1_735_689_600_000);
     assert((await sidebar(initial.revision)).unchanged);
     assert.equal(queries, 3);
     threads.at(-1).name = "New title";
     controller.desktopOutput({ method: "thread/name/updated", params: { threadId, threadName: "New title" } });
     const delta = await sidebar(initial.revision);
-    assert.equal(queries, 6);
+    assert.equal(queries, 4);
     assert.equal(delta.baseRevision, initial.revision);
     assert(delta.patches.some((patch) => patch.nodes.some((node) => node.threadId === threadId && node.label === "New title")));
+    controller.desktopOutput({ method: "project/changed", params: {} });
+    await sidebar(delta.revision);
+    assert.equal(queries, 7);
     controller.desktopOutput({ method: "thread/reverted", params: { thread: { id: threadId } } });
     assert(events.some((event) => event.method === "thread/reverted" && event.params.thread.id === threadId));
   } finally {

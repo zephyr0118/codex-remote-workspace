@@ -1,0 +1,70 @@
+# 远程工作台 Android 改造
+
+## 真机复盘
+
+在连接本机的 Android 手机上分别查看了 ChatGPT 的 Codex 区域和远程工作台 1.1.2。ChatGPT 把连接目标、搜索和开始对话放在顶部或输入区。会话顶部同时显示标题和连接环境，命令详情可以展开，回复正文占用主要空间。旧版远程工作台把连接、项目目录、会话状态筛选和新建入口集中在一张列表中。桌面目录规模增大时，要展开多个层级才能找到会话。断线时列表仍可显示缓存，连接操作却很难发现。
+
+## 改造计划
+
+| 优先级 | 用户流程 | 实现与验收 |
+| --- | --- | --- |
+| 1 | 打开应用、找到项目和原会话 | 把最近会话、项目及连接入口放进明确的导航。保留桌面原有的项目身份和会话归属。检查搜索、空状态和断线缓存。 |
+| 2 | 从手机添加项目和开启会话 | 手机提交显示名称，Windows 上选择或新建项目文件夹。成功后回到项目并开启会话。覆盖取消、断线和旧桥接版本。 |
+| 3 | 阅读和继续原会话 | 压缩会话顶部和状态信息，突出回复及输入。保留附件、停止、审批和历史分页。检查流式回复、滚动、键盘及返回操作。 |
+| 4 | 降低目录同步和大消息开销 | 复用桌面目录数据，减少重复查询。把发送加密移出主线程，中转就地校验常见密文帧。为草稿使用按配对隔离的加密存储。 |
+| 5 | 在这台 Windows 电脑上复现 | 固定 Android 构建入口，用独立预览 APK 和 USB 回环测试本机 Codex App Server。分别记录组件测试和真机操作结果。 |
+
+根据真机使用反馈，首页去掉独立的「运行中」「待处理」「归档」标签。运行与审批提示放到对应会话，已归档会话由导航单独进入。新版 Windows 桥接启用分块上传后，单份文档上限从 380 KiB 提升到 32 MiB，每条消息的文档合计上限为 64 MiB。
+
+## Windows 真机预览
+
+在项目根目录的 PowerShell 中运行以下命令。准备 Windows 上的 Microsoft Store 版 Codex、Go、Node.js 22 或以上、ADB、JDK 17 或以上，以及 Android SDK 平台 37.0。运行 `node --version` 确认 PowerShell 选择了新版本，本机真机验收使用已安装的 Node.js 25.7.0。首次构建由 Gradle Wrapper 下载固定版本并校验 SHA-256。若要用窗口显示配对码，Python 需带 Tk，并安装 `opencv-python-headless` 和 `Pillow`。
+
+```powershell
+.\android\gradlew.bat -p android --console=plain :app:assembleDebug
+adb devices
+adb install -r -t .\android\app\build\outputs\apk\debug\app-debug.apk
+node .\scripts\usb-preview.mjs
+```
+
+本机如果 `node --version` 仍显示 v20，可在运行最后一行时直接使用已安装的 Node.js 25.7.0。
+
+```powershell
+$node25 = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\OpenJS.NodeJS_Microsoft.Winget.Source_8wekyb3d8bbwe\node-v25.7.0-win-x64\node.exe'
+& $node25 .\scripts\usb-preview.mjs
+```
+
+1. 手机打开「Codex 远程工作台」并扫描电脑显示的配对码。也可使用「连接电脑 → 从文件导入」选择终端打印的测试配对文件。
+2. 顶部显示电脑在线后，打开「USB 示例项目」的样例会话，发送一条测试消息。隔离环境使用固定的本地流式回复。
+3. 从首页的导航点「新增项目」。回到 Windows，在目录选择器中选中终端打印的 `SecondProject` 路径并确认。项目同步到手机后，打开项目并点「新建会话」。从现有会话发起的新增项目流程会保留原会话位置，可从导航进入新项目。
+4. 输入几句话，返回列表，再进入原会话，检查草稿。结束预览时，在终端输入 `q` 或按 Ctrl+C。
+
+USB 预览使用包名为 `local.codex.remote.debug` 的 Android 应用，转发指向本机回环的临时中转。App Server 使用临时的 Codex 工作目录和本地测试模型。导入预览会切换当前 Android 安装实例的配对。已经在手机上使用正式连接时，可以在模拟器单独导入预览配对。生产发布及正式配对步骤见 [使用手册](user-guide.md)。
+
+### Android Emulator 局域网预览
+
+先启动 Android Emulator，使用 `adb devices` 找到它的序列号。`--emulator-lan` 使用模拟器的 Windows 网关 `10.0.2.2` 连接临时中转，适用于 Debug APK 和已签名的 Release APK。
+
+```powershell
+$env:ANDROID_SERIAL = 'emulator-5554'
+node .\scripts\usb-preview.mjs --emulator-lan --no-qr
+```
+
+在另一个 PowerShell 窗口用 `adb -s emulator-5554 push <终端打印的测试配对文件> /sdcard/Download/pairing-phone.json` 把测试配对文件放到模拟器。用应用的「从文件导入」选择文件，接着按上面步骤读原会话、发送消息和上传附件。验证网络切换时先关掉模拟器的可用网络，再恢复网络并回到应用。
+
+## 本机验收
+
+- 一加手机成功通过配对文件连接 USB 预览，打开原会话，发送消息并接收分段回复。
+- 在手机发起新增项目，Windows 确认目录，项目出现在手机导航。打开新项目并新建会话后，手机可发送首条消息并收到回复。
+- 通过安卓系统文件选择器选取 5 MiB 的测试文档，再由手机发送。同一会话所在的 Windows 工作区收到 5,242,880 字节，SHA-256 与源文件一致。
+- 真机通过独立入口查看归档，并完成对测试会话的归档和恢复。
+- 输入草稿后结束 Android 进程，重新打开同一会话，可读回原草稿。
+- 本机中转对约 700 KB 的标准密文消息做校验，单次 CPU 时间由约 4.7 ms 降到约 0.3 ms，校验本身的额外内存分配降为 0。该测试的测量范围是中转的单帧校验。
+
+## Phase 1 连接与中转验收
+
+- Android Emulator 使用 Pixel 8、Android API 36 和已签名的非调试 Release 包。通过 `ws://10.0.2.2` 中转连接隔离的本机 Codex App Server，ADB 无反向端口映射。手动导入和模拟器相机识别的配对流程均连通。日常模拟器回归通过手动输入或从文件导入配对资料。
+- 从 Android 发送测试消息并收到分段回复。上传的 1,412,829 字节压缩包送达隔离 Windows 工作区，SHA-256 与原文件一致。
+- 模拟器进入飞行模式并停用网络后显示「正在重连」。恢复网络操作开始后 1.58 秒，界面恢复显示「电脑在线」。
+- Go 验证真实 WebSocket 慢读端接收 300 帧，并验证生产关闭路径能在 1 秒内向双方发出关闭帧。桌面 33 项测试通过，包含模拟 Windows 从休眠恢复。真实 Windows 启动器到本机 App Server 的集成测试通过了原有认证和局域网挑战认证两个路径。
+- Android Debug 构建、Release 构建和 5 项局域网单元测试通过。

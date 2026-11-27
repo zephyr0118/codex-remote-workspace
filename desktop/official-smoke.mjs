@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as reserve } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { decodeKey, seal, serviceUrl, unseal } from "./protocol.mjs";
 
+const challenge = process.argv.includes("--lan");
+
 async function pairFixture(directory, relayFile) {
   if (directory) {
+    if (challenge) throw new Error("--lan requires a local relay executable and no external pairing directory");
     try {
       const desktop = JSON.parse(readFileSync(join(directory, "pairing-desktop.json"), "utf8"));
       const phone = JSON.parse(readFileSync(join(directory, "pairing-phone.json"), "utf8"));
@@ -32,10 +35,12 @@ async function pairFixture(directory, relayFile) {
   await new Promise((done) => lock.close(done));
   const addr = `127.0.0.1:${port}`;
   const key = randomBytes(32);
-  const desktop = { relayUrl: `ws://${addr}`, token: randomBytes(32).toString("base64url"), key: key.toString("base64") };
+  const desktop = { relayUrl: `ws://${addr}`, token: randomBytes(32).toString("base64url"), key: key.toString("base64"),
+    ...(challenge ? { lanMode: true } : {}) };
   const phone = { url: desktop.relayUrl, token: randomBytes(32).toString("base64url") };
   const relay = spawn(resolve(relayFile), [], {
-    env: { ...process.env, RELAY_LISTEN: addr, RELAY_DESKTOP_TOKEN: desktop.token, RELAY_PHONE_TOKEN: phone.token },
+    env: { ...process.env, RELAY_LISTEN: addr, RELAY_DESKTOP_TOKEN: desktop.token, RELAY_PHONE_TOKEN: phone.token,
+      RELAY_REQUIRE_CHALLENGE: challenge ? "true" : "false" },
     windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
   });
   relay.stderr.resume();
@@ -70,7 +75,8 @@ model.on("connection", (socket) => { sockets.add(socket); socket.on("close", () 
 await new Promise((done) => model.listen(0, "127.0.0.1", done));
 
 const config = join(folder, "desktop-pairing.json");
-writeFileSync(config, JSON.stringify({ relayUrl: desktop.relayUrl, token: desktop.token, key: desktop.key }));
+writeFileSync(config, JSON.stringify({ relayUrl: desktop.relayUrl, token: desktop.token, key: desktop.key,
+  ...(challenge ? { lanMode: true } : {}) }));
 writeFileSync(join(folder, "config.toml"), `model_provider = "local_fixture"\nmodel = "fixture"\n[model_providers.local_fixture]\nname = "Local test server"\nbase_url = "http://127.0.0.1:${model.address().port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nrequest_max_retries = 0\nstream_max_retries = 0\n`);
 
 let child;
@@ -118,9 +124,14 @@ async function connectPhone() {
   let ready = false;
   let online = false;
   phone = new WebSocket(phoneEndpoint);
-  phone.addEventListener("open", () => phone.send(JSON.stringify({ token: mobileProfile.token })));
+  phone.addEventListener("open", () => phone.send(JSON.stringify(challenge ? { type: "hello" } : { token: mobileProfile.token })));
   phone.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
+    if (challenge && message.type === "challenge") {
+      const verifier = createHash("sha256").update(mobileProfile.token).digest();
+      const proof = createHmac("sha256", verifier).update(`codex-remote-lan-v1:phone:${message.nonce}`).digest("hex");
+      phone.send(JSON.stringify({ type: "authenticate", proof }));
+    }
     if (message.type === "ready") ready = true;
     if (message.type === "peer") online = message.online;
     if (message.sealed) {
@@ -140,7 +151,8 @@ try {
     if (!healthy) await delay(75);
   }
   assert(healthy, "configured test relay should report healthy");
-  const env = { ...process.env, CODEX_HOME: folder, CODEX_REMOTE_DESKTOP_CONFIG: config, CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop" };
+  const env = { ...process.env, PATH: dirname(process.execPath) + delimiter + process.env.PATH,
+    CODEX_HOME: folder, CODEX_REMOTE_DESKTOP_CONFIG: config, CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop" };
   delete env.OPENAI_API_KEY;
   const bundle = dirname(fileURLToPath(import.meta.url));
   child = spawn(join(bundle, "codex-remote-launcher.exe"), ["app-server"], { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
@@ -161,20 +173,32 @@ try {
   assert.equal(status.protocol, 1);
   assert(status.methods.includes("turn/steer"));
   assert.equal(status.features.documentAttachments.maxBytes, 389_120);
+  const { uploadMaxBytes, uploadChunkBytes } = status.features.documentAttachments;
+  assert.equal(uploadMaxBytes, 32 * 1024 * 1024);
   assert(status.methods.includes("remote/sidebar/get"));
-  const project = (await mobile("project/create", { name: "隔离测试项目", roots: [{ path: folder }] })).project;
+  assert(status.methods.includes("remote/project/create"));
+  const project = (await native("project/create", { name: "隔离测试项目", roots: [{ path: folder }], idempotencyKey: randomUUID() })).project;
   assert((await mobile("project/list")).data.some((item) => item.id === project.id));
   const thread = (await mobile("thread/start", { projectId: project.id })).thread;
   assert.equal(thread.projectId, project.id);
   assert.equal((await mobile("thread/read", { threadId: thread.id })).thread.id, thread.id);
   const documentInput = { type: "file", name: "项目 文件.txt", base64: Buffer.from("isolated file").toString("base64") };
-  const input = [{ type: "text", text: "Local fixture only" }, documentInput];
+  const largeDocument = randomBytes(780_123);
+  const largeName = "项目样例.zip";
+  const { uploadId } = await mobile("remote/attachment/start", { threadId: thread.id, name: largeName, bytes: largeDocument.length });
+  for (let offset = 0; offset < largeDocument.length; offset += uploadChunkBytes) {
+    const part = largeDocument.subarray(offset, offset + uploadChunkBytes);
+    const receipt = await mobile("remote/attachment/chunk", { uploadId, offset, data: part.toString("base64") });
+    assert.equal(receipt.received, offset + part.length);
+  }
+  const input = [{ type: "text", text: "Local fixture only" }, documentInput, { type: "file", name: largeName, uploadId }];
   const startId = randomUUID();
   const opened = (await mobile("turn/start", { threadId: thread.id, input }, startId)).turn;
   assert.equal((await mobile("turn/start", { threadId: thread.id, input }, startId)).turn.id, opened.id);
   const uploads = join(folder, ".codex-remote-attachments");
-  assert.deepEqual(readdirSync(uploads), [`${startId}-项目_文件.txt`]);
-  assert.equal(readFileSync(join(uploads, `${startId}-项目_文件.txt`), "utf8"), "isolated file");
+  assert.deepEqual(readdirSync(uploads), [`${startId}-1-项目_文件.txt`, `${startId}-2-${largeName}`]);
+  assert.equal(readFileSync(join(uploads, `${startId}-1-项目_文件.txt`), "utf8"), "isolated file");
+  assert.deepEqual(readFileSync(join(uploads, `${startId}-2-${largeName}`)), largeDocument);
   await until(() => events.find((entry) => entry.method === "turn/started" && entry.params.threadId === thread.id), "original turn started");
   const delta = await until(() => events.find((entry) => entry.method === "item/agentMessage/delta" && entry.params.threadId === thread.id), "real streaming delta");
   assert.equal(delta.params.delta, "实时测试");
@@ -197,7 +221,14 @@ try {
   const queuedId = queued.queuedSubmission?.id;
   if (queuedId) await mobile("thread/queue/delete", { threadId: thread.id, queuedSubmissionId: queuedId });
   const steerId = randomUUID();
-  await mobile("turn/steer", { threadId: thread.id, expectedTurnId: opened.id, input: [{ type: "text", text: "local steering" }, { ...documentInput, name: "转向.md" }] }, steerId);
+  const steerName = "转向.md";
+  const steerBytes = Buffer.from("isolated file");
+  const steeredUpload = (await mobile("remote/attachment/start", { threadId: thread.id, name: steerName, bytes: steerBytes.length })).uploadId;
+  await mobile("remote/attachment/chunk", { uploadId: steeredUpload, offset: 0, data: steerBytes.toString("base64") });
+  await mobile("turn/steer", { threadId: thread.id, expectedTurnId: opened.id, input: [
+    { type: "text", text: "local steering" },
+    { type: "file", name: steerName, uploadId: steeredUpload },
+  ] }, steerId);
   assert.equal(readFileSync(join(uploads, `${steerId}-转向.md`), "utf8"), "isolated file");
   await mobile("turn/interrupt", { threadId: thread.id, turnId: opened.id });
   await until(() => events.find((entry) => entry.method === "turn/completed" && entry.params.turn.id === opened.id), "original turn completed");
@@ -247,8 +278,10 @@ try {
   await until(() => events.find((entry) => entry.seq > beforeRevert && entry.method === "thread/reverted" && entry.params.threadId === thread.id), "native reverted notification");
   const afterRevert = await mobile("thread/items/list", { threadId: thread.id, limit: 12 });
   assert(afterRevert.data.every((item) => item.turnId !== opened.id));
-  assert.deepEqual(readdirSync(uploads).sort(), [`${startId}-项目_文件.txt`, `${steerId}-转向.md`].sort());
-  console.log("Verified encrypted phone -> WebSocket relay -> Windows launcher -> official desktop App Server: sidebar revision, native project create/rename, pin/unpin, full-thread history and item anchors, live delta, exact offline replay, native search and history revert, idempotent send, scoped documents, queue, same-turn stop.");
+  assert.deepEqual(readdirSync(uploads).sort(), [
+    `${startId}-1-项目_文件.txt`, `${startId}-2-${largeName}`, `${steerId}-${steerName}`,
+  ].sort());
+  console.log("Verified encrypted phone -> WebSocket relay -> Windows launcher -> official desktop App Server: sidebar revision, native project create/rename, pin/unpin, full-thread history and item anchors, live delta, exact offline replay, native search and history revert, idempotent send, inline and chunked documents, queue, same-turn steering and stop.");
 } catch (error) {
   console.error(error.message);
   if (stderr) console.error(stderr.replaceAll(folder, "<isolated fixture>"));

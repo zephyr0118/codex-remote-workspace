@@ -32,6 +32,9 @@ final class Timeline {
         long startedAtMs;
         int summarizedPart = -1;
         final StringBuilder text = new StringBuilder();
+        List<ConversationQuestions.Question> questions = Collections.emptyList();
+        List<ConversationQuestions.Reply> questionReplies = Collections.emptyList();
+        private String answerText = "";
 
         Item(String id, String turn, String type, String title) {
             this.id = id;
@@ -44,6 +47,14 @@ final class Timeline {
             text.setLength(0);
             clipped = false;
             append(value);
+            if (type.equals("userMessage")) {
+                questionReplies = ConversationQuestions.decode(value);
+                if (!questionReplies.isEmpty()) {
+                    ArrayList<String> answers = new ArrayList<>();
+                    for (ConversationQuestions.Reply reply : questionReplies) answers.add(reply.answer());
+                    answerText = String.join("\n\n", answers);
+                } else answerText = "";
+            }
         }
 
         void append(String value) {
@@ -55,6 +66,10 @@ final class Timeline {
         boolean chat() {
             return type.equals("userMessage") || type.equals("agentMessage");
         }
+
+        CharSequence displayText() {
+            return questionReplies.isEmpty() ? text : answerText;
+        }
     }
 
     private final LinkedHashMap<String, Item> items = new LinkedHashMap<>();
@@ -65,27 +80,30 @@ final class Timeline {
     String diff = "";
     String latestStatus = "";
     long totalTokens;
+    long latestRequestTokens;
     long contextWindow;
 
     record Merge(String oldest, boolean overlap, int count, boolean changed) {}
 
     private record SavedItem(String id, String turn, String type, String title, String text, String detail,
                              String status, boolean deferred, boolean seen, boolean deltaOnly, boolean settled,
-                             boolean clipped, long startedAt) {
+                             boolean clipped, long startedAt, List<ConversationQuestions.Question> questions) {
         JSONObject json() {
             return Json.of("id", id, "turn", turn, "type", type, "title", title, "text", text, "detail", detail,
                 "status", status, "deferred", deferred, "seen", seen, "deltaOnly", deltaOnly,
-                "settled", settled, "clipped", clipped, "startedAt", startedAt);
+                "settled", settled, "clipped", clipped, "startedAt", startedAt,
+                "questions", questions.isEmpty() ? null : ConversationQuestions.toJson(questions));
         }
     }
 
     record Snapshot(List<SavedItem> items, String activeTurn, String latestTurn, String latestStatus, String diff,
-                    long totalTokens, long contextWindow, boolean trimmed) {
+                    long totalTokens, long latestRequestTokens, long contextWindow, boolean trimmed) {
         JSONObject json() {
             JSONArray rows = new JSONArray();
             for (SavedItem item : items) rows.put(item.json());
             return Json.of("rows", rows, "activeTurn", activeTurn, "latestTurn", latestTurn,
-                "latestStatus", latestStatus, "diff", diff, "totalTokens", totalTokens, "contextWindow", contextWindow,
+                "latestStatus", latestStatus, "diff", diff, "totalTokens", totalTokens,
+                "latestRequestTokens", latestRequestTokens, "contextWindow", contextWindow,
                 "trimmed", trimmed);
         }
 
@@ -103,14 +121,20 @@ final class Timeline {
         for (int i = all.size() - 1; i >= 0 && saved.size() < CACHE_ROWS && budget > 256; i--) {
             Item item = all.get(i);
             int keep = Math.min(item.text.length(), Math.min(CACHE_ITEM_CHARS, budget));
+            int questionChars = 0;
+            for (ConversationQuestions.Question question : item.questions) {
+                questionChars += question.title().length() + 64;
+                for (String option : question.options()) questionChars += option.length() + 8;
+            }
+            List<ConversationQuestions.Question> questions = questionChars <= budget - keep ? item.questions : Collections.emptyList();
             saved.add(new SavedItem(item.id, item.turn, item.type, item.title, item.text.substring(0, keep),
                 truncate(item.detail, 768), item.status, item.outputDeferred, item.nativeSeen, item.deltaOnly,
-                item.settled, item.clipped || keep < item.text.length(), item.startedAtMs));
-            budget -= keep + Math.min(item.detail.length(), 768) + 180;
+                item.settled, item.clipped || keep < item.text.length(), item.startedAtMs, questions));
+            budget -= keep + Math.min(item.detail.length(), 768) + 180 + (questions.isEmpty() ? 0 : questionChars);
         }
         Collections.reverse(saved);
         return new Snapshot(saved, activeTurn, latestTurn, latestStatus, truncate(diff, 16_000),
-            totalTokens, contextWindow, saved.size() < all.size());
+            totalTokens, latestRequestTokens, contextWindow, saved.size() < all.size());
     }
 
     void restore(JSONObject cache) {
@@ -121,6 +145,7 @@ final class Timeline {
             if (id.isEmpty() || type.isEmpty() || saved.size() >= CACHE_ROWS) continue;
             Item item = new Item(id, Json.string(row, "turn"), type, Json.first(Json.string(row, "title"), label(type)));
             item.put(Json.string(row, "text"));
+            item.questions = ConversationQuestions.read(row.optJSONArray("questions"));
             item.detail = Json.string(row, "detail");
             item.status = Json.string(row, "status");
             item.outputDeferred = row.optBoolean("deferred");
@@ -140,6 +165,7 @@ final class Timeline {
             latestStatus = Json.string(cache, "latestStatus");
             diff = Json.first(diff, Json.string(cache, "diff"));
             if (totalTokens == 0) totalTokens = cache.optLong("totalTokens");
+            if (latestRequestTokens == 0) latestRequestTokens = cache.optLong("latestRequestTokens");
             if (contextWindow == 0) contextWindow = cache.optLong("contextWindow");
         }
     }
@@ -147,7 +173,7 @@ final class Timeline {
     void clear() {
         items.clear();
         activeTurn = latestTurn = latestStatus = diff = "";
-        totalTokens = contextWindow = 0;
+        totalTokens = latestRequestTokens = contextWindow = 0;
         turnChanged = ++revision;
     }
 
@@ -267,6 +293,7 @@ final class Timeline {
             && right.turn.equals(left.turn) && right.detail.equals(left.detail) && right.status.equals(left.status)
             && right.settled == left.settled && right.nativeSeen == left.nativeSeen && right.startedAtMs == left.startedAtMs
             && right.outputDeferred == left.outputDeferred && right.clipped == left.clipped
+            && right.questions.equals(left.questions)
             && right.text.toString().contentEquals(left.text));
     }
 
@@ -318,6 +345,7 @@ final class Timeline {
         for (Item item : items.values()) {
             boolean include = page.equals("conversation") ? item.chat() || item.type.equals("commandExecution")
                 : page.equals("chat") == item.chat();
+            if (item.type.equals("reasoning") && item.text.length() == 0 && !item.outputDeferred) continue;
             if (include) visible.add(item);
         }
         return visible;
@@ -330,7 +358,7 @@ final class Timeline {
         for (Item item : items.values()) {
             if (item.title.toLowerCase(java.util.Locale.ROOT).contains(term)
                 || item.detail.toLowerCase(java.util.Locale.ROOT).contains(term)
-                || item.text.toString().toLowerCase(java.util.Locale.ROOT).contains(term)) results.add(item);
+                || item.displayText().toString().toLowerCase(java.util.Locale.ROOT).contains(term)) results.add(item);
             if (results.size() >= 100) break;
         }
         return results;
@@ -360,7 +388,7 @@ final class Timeline {
                 latestTurn = turnId;
                 latestStatus = "inProgress";
                 diff = "";
-                totalTokens = contextWindow = 0;
+                totalTokens = latestRequestTokens = contextWindow = 0;
             } else if (latestTurn.isEmpty() || latestTurn.equals(turnId)) {
                 if (activeTurn.equals(turnId)) activeTurn = "";
                 latestStatus = Json.first(Json.string(turn, "status"), "completed");
@@ -377,6 +405,8 @@ final class Timeline {
             JSONObject total = usage == null ? null : usage.optJSONObject("total");
             if (total != null && (latestTurn.isEmpty() || latestTurn.equals(turnId))) {
                 totalTokens = total.optLong("totalTokens");
+                JSONObject last = usage.optJSONObject("last");
+                latestRequestTokens = last == null ? 0 : last.optLong("totalTokens");
                 contextWindow = usage.optLong("modelContextWindow");
             }
             return null;
@@ -469,7 +499,13 @@ final class Timeline {
         item.status = Json.string(raw, "status");
         switch (type) {
             case "userMessage" -> item.put(inputs(raw.optJSONArray("content")));
-            case "agentMessage", "plan" -> item.put(Json.string(raw, "text"));
+            case "agentMessage" -> {
+                item.put(Json.string(raw, "text"));
+                if (Json.string(raw, "delivery").equals("async") && ConversationQuestions.isAsyncItem(id)) {
+                    item.questions = ConversationQuestions.read(raw.optJSONArray("questions"));
+                }
+            }
+            case "plan" -> item.put(Json.string(raw, "text"));
             case "reasoning" -> item.put(strings(raw.optJSONArray("summary")));
             case "commandExecution" -> {
                 item.detail = truncate(Json.string(raw, "command"), 4_096);
