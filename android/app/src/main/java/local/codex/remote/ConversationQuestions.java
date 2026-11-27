@@ -9,14 +9,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
 
-final class ConversationQuestions {
+public final class ConversationQuestions {
     private static final String TOOL = "request_user_input_async";
     private static final String OPEN = "<send_user_message_question_reply>\n";
     private static final String CLOSE = "\n</send_user_message_question_reply>";
     private static final Pattern CALL_ID = Pattern.compile("call_[A-Za-z0-9_-]+");
 
-    record Question(int index, String title, List<String> options) {}
-    record Reply(String itemId, int index, String question, String answer) {}
+    public record Question(int index, String title, List<String> options) {}
+    public record Reply(String itemId, int index, String question, String answer) {}
 
     private ConversationQuestions() {}
 
@@ -51,7 +51,7 @@ final class ConversationQuestions {
 
     // Desktop uses normal user text to carry the answers. The index is the original
     // position within the async question item, including questions answered separately.
-    static String encode(List<Reply> replies) {
+    public static String encode(List<Reply> replies) {
         JSONArray rows = new JSONArray();
         for (Reply reply : replies) {
             String id = new JSONArray().put(TOOL).put(reply.itemId).put(reply.index).toString();

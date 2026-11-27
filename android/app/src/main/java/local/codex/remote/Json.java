@@ -7,10 +7,10 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 
-final class Json {
+public final class Json {
     private Json() {}
 
-    static JSONObject of(Object... fields) {
+    public static JSONObject of(Object... fields) {
         JSONObject result = new JSONObject();
         try {
             for (int i = 0; i < fields.length; i += 2) {
@@ -22,7 +22,7 @@ final class Json {
         return result;
     }
 
-    static List<JSONObject> rows(JSONArray data) {
+    public static List<JSONObject> rows(JSONArray data) {
         List<JSONObject> rows = new ArrayList<>();
         if (data != null) {
             for (int i = 0; i < data.length(); i++) {
@@ -33,15 +33,15 @@ final class Json {
         return rows;
     }
 
-    static String string(JSONObject object, String key) {
+    public static String string(JSONObject object, String key) {
         return object == null || object.isNull(key) ? "" : object.optString(key, "");
     }
 
-    static String first(String value, String fallback) {
+    public static String first(String value, String fallback) {
         return value == null || value.trim().isEmpty() ? fallback : value;
     }
 
-    static String mapStatus(String status) {
+    public static String mapStatus(String status) {
         return switch (status) {
             case "active", "inProgress", "in_progress", "running" -> "进行中";
             case "completed" -> "已完成";

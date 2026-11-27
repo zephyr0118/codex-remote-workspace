@@ -9,7 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-final class Timeline {
+public final class Timeline {
     private static final int MAX_TEXT = 131_072;
     private static final int MAX_STREAM_OVERLAP = 2_048;
     private static final int CACHE_ROWS = 200;
@@ -35,6 +35,7 @@ final class Timeline {
         List<ConversationQuestions.Question> questions = Collections.emptyList();
         List<ConversationQuestions.Reply> questionReplies = Collections.emptyList();
         private String answerText = "";
+        private RenderRow rendered;
 
         Item(String id, String turn, String type, String title) {
             this.id = id;
@@ -70,6 +71,15 @@ final class Timeline {
         CharSequence displayText() {
             return questionReplies.isEmpty() ? text : answerText;
         }
+
+        RenderRow render() {
+            if (rendered == null || rendered.revision() != changed || rendered.fromHistory() != nativeSeen) {
+                rendered = new RenderRow(id, turn, type, title, displayText().toString(), detail, status, settled,
+                    outputDeferred, clipped, nativeSeen, startedAtMs, changed, questions, questionReplies,
+                    ConversationQuestions.isQuestionFallback(text, questions));
+            }
+            return rendered;
+        }
     }
 
     private final LinkedHashMap<String, Item> items = new LinkedHashMap<>();
@@ -83,7 +93,46 @@ final class Timeline {
     long latestRequestTokens;
     long contextWindow;
 
-    record Merge(String oldest, boolean overlap, int count, boolean changed) {}
+    public record Merge(String oldest, boolean overlap, int count, boolean changed) {}
+
+    public record RenderRow(String id, String turnId, String type, String title, String text, String detail, String status,
+                            boolean settled, boolean outputDeferred, boolean clipped, boolean fromHistory, long startedAtMs,
+                            long revision, List<ConversationQuestions.Question> questions,
+                            List<ConversationQuestions.Reply> questionReplies, boolean questionFallback) {}
+
+    public record View(List<RenderRow> rows, String activeTurn, String latestTurn, String latestStatus, String diff,
+                       long totalTokens, long latestRequestTokens, long contextWindow) {}
+
+    /** Freezes the mutable reducer for UI observers without copying unchanged output. */
+    public View view() {
+        List<RenderRow> rows = new ArrayList<>();
+        for (Item item : items.values()) {
+            if (item.type.equals("reasoning") && item.text.length() == 0 && !item.outputDeferred) continue;
+            rows.add(item.render());
+        }
+        return new View(Collections.unmodifiableList(rows), activeTurn, latestTurn, latestStatus, diff, totalTokens,
+            latestRequestTokens, contextWindow);
+    }
+
+    public boolean accept(String method, JSONObject params) {
+        return apply(method, params) != null;
+    }
+
+    public RenderRow renderedItem(String id) {
+        Item item = items.get(id);
+        return item == null ? null : item.render();
+    }
+
+    public boolean hasQuestionReply(String id, int index, String title) {
+        for (Item item : items.values()) {
+            for (ConversationQuestions.Reply reply : item.questionReplies) {
+                if (reply.itemId().equals(id) && reply.index() == index && reply.question().equals(title)) return true;
+            }
+        }
+        return false;
+    }
+
+    public JSONObject cacheSnapshot() { return snapshot().json(); }
 
     private record SavedItem(String id, String turn, String type, String title, String text, String detail,
                              String status, boolean deferred, boolean seen, boolean deltaOnly, boolean settled,
@@ -137,7 +186,7 @@ final class Timeline {
             totalTokens, latestRequestTokens, contextWindow, saved.size() < all.size());
     }
 
-    void restore(JSONObject cache) {
+    public void restore(JSONObject cache) {
         LinkedHashMap<String, Item> saved = new LinkedHashMap<>();
         for (JSONObject row : Json.rows(cache.optJSONArray("rows"))) {
             String id = Json.string(row, "id");
@@ -170,19 +219,19 @@ final class Timeline {
         }
     }
 
-    void clear() {
+    public void clear() {
         items.clear();
         activeTurn = latestTurn = latestStatus = diff = "";
         totalTokens = latestRequestTokens = contextWindow = 0;
         turnChanged = ++revision;
     }
 
-    boolean hasTurn(String id) {
+    public boolean hasTurn(String id) {
         for (Item item : items.values()) if (item.turn.equals(id)) return true;
         return false;
     }
 
-    boolean isBeforeTurn(String first, String last) {
+    public boolean isBeforeTurn(String first, String last) {
         boolean sawFirst = false;
         for (Item item : items.values()) {
             if (item.turn.equals(first)) sawFirst = true;
@@ -191,7 +240,7 @@ final class Timeline {
         return false;
     }
 
-    List<String> unfinishedItems(String turn, int maximum) {
+    public List<String> unfinishedItems(String turn, int maximum) {
         List<String> unfinished = new ArrayList<>();
         for (Item item : items.values()) {
             if (item.nativeSeen && !item.settled && !item.chat() && item.turn.equals(turn)) unfinished.add(item.id);
@@ -200,7 +249,7 @@ final class Timeline {
         return unfinished;
     }
 
-    void keepThroughTurn(String id) {
+    public void keepThroughTurn(String id) {
         boolean reached = false;
         var iter = items.values().iterator();
         while (iter.hasNext()) {
@@ -211,9 +260,9 @@ final class Timeline {
         diff = "";
     }
 
-    long revision() { return revision; }
+    public long revision() { return revision; }
 
-    void syncLatestTurn(JSONObject turn, long requested) {
+    public void syncLatestTurn(JSONObject turn, long requested) {
         String id = Json.string(turn, "id");
         if (id.isEmpty() || turnChanged > requested) return;
         latestTurn = id;
@@ -221,7 +270,7 @@ final class Timeline {
         activeTurn = latestStatus.equals("inProgress") ? id : "";
     }
 
-    Merge mergeEntries(List<JSONObject> descendingEntries, String before, long requested) {
+    public Merge mergeEntries(List<JSONObject> descendingEntries, String before, long requested) {
         List<JSONObject> chronological = new ArrayList<>(descendingEntries);
         Collections.reverse(chronological);
         LinkedHashMap<String, Item> fetched = new LinkedHashMap<>();
@@ -261,7 +310,7 @@ final class Timeline {
         return new Merge(fetched.keySet().iterator().next(), overlap, fetched.size(), changed);
     }
 
-    boolean mergeUpdates(List<JSONObject> entries, long requested) {
+    public boolean mergeUpdates(List<JSONObject> entries, long requested) {
         boolean changed = false;
         for (JSONObject entry : entries) {
             Item incoming = fromEntry(entry);
@@ -297,7 +346,7 @@ final class Timeline {
             && right.text.toString().contentEquals(left.text));
     }
 
-    boolean hasNativeItems() {
+    public boolean hasNativeItems() {
         for (Item item : items.values()) if (item.nativeSeen) return true;
         return false;
     }
@@ -364,13 +413,14 @@ final class Timeline {
         return results;
     }
 
-    String latestTurn() { return latestTurn; }
+    public String latestTurn() { return latestTurn; }
+    public String activeTurn() { return activeTurn; }
 
     Item at(String id) {
         return items.get(id);
     }
 
-    void sent(String userId, String text) {
+    public void sent(String userId, String text) {
         if (items.containsKey(userId)) return;
         Item item = new Item(userId, activeTurn, "userMessage", "你");
         item.put(text);

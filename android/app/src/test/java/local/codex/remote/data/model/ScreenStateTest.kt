@@ -1,0 +1,128 @@
+package local.codex.remote.data.model
+
+import kotlinx.coroutines.test.runTest
+import local.codex.remote.ConversationQuestions
+import local.codex.remote.DesktopSidebar
+import local.codex.remote.Json
+import local.codex.remote.Timeline
+import local.codex.remote.data.remote.ConnectionState
+import local.codex.remote.data.remote.RemoteException
+import local.codex.remote.data.remote.SynchronizationState
+import local.codex.remote.ui.home.normalize
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ScreenStateTest {
+    @Test fun `running and project filters use the same normalized thread identity`() {
+        val shell = DesktopSidebar.parse(Json.of("version", 1, "revision", "r9", "roots", JSONArray()
+            .put(Json.of("kind", "folder", "key", "pinned", "label", "置顶", "expanded", true, "children", JSONArray()
+                .put(leaf("a", "项目重构", "one", "inProgress", 42))))
+            .put(Json.of("kind", "folder", "key", "project:one", "label", "Remote", "expanded", true, "children", JSONArray()
+                .put(leaf("a", "项目重构", "one", "inProgress", 42))
+                .put(leaf("b", "归档验证", "one", "idle", 9))))))
+        val pending = PendingRequestUiState.from(Json.of("requestId", "ask-1", "method", "item/tool/requestUserInput", "params",
+            Json.of("threadId", "a", "questions", JSONArray().put(Json.of("id", "q", "header", "确认", "isOther", true,
+                "options", JSONArray().put(Json.of("label", "继续", "description", "开始下一步")))))))!!
+        val native = Json.of("id", "a", "cwd", "D:/projects/codex-remote-workspace", "name", "旧标题")
+        val catalog = normalize(shell, listOf(native), listOf(Json.of("id", "gone", "name", "先前会话")), emptyList(), listOf(pending))
+        assertEquals(2, catalog.projects.single().threadCount)
+        assertEquals(listOf("a", "b"), catalog.active.map { it.id })
+        assertEquals(1, catalog.active.first().pendingCount)
+        assertTrue(catalog.active.first().pinned)
+        assertTrue(pending.questions.single().allowsCustomAnswer)
+        assertEquals("开始下一步", pending.questions.single().options.single().description)
+        val state = HomeUiState(ConnectionState(), SynchronizationState(), threads = catalog.active, archivedThreads = catalog.archived)
+        assertEquals(listOf("a"), state.copy(filter = HomeFilter.RUNNING).visibleThreads.map { it.id })
+        assertEquals(listOf("a"), state.copy(query = "codex-REMOTE").visibleThreads.map { it.id })
+        assertEquals(listOf("gone"), state.copy(filter = HomeFilter.ARCHIVED).visibleThreads.map { it.id })
+    }
+
+    @Test fun `timeline freezes live rows and retains the exact async question bindings`() {
+        val timeline = Timeline()
+        timeline.accept("item/agentMessage/delta", Json.of("itemId", "live", "turnId", "one", "delta", "正在**"))
+        val before = timeline.view()
+        timeline.accept("item/agentMessage/delta", Json.of("itemId", "live", "turnId", "one", "delta", "分析**"))
+        val after = timeline.view()
+        assertEquals("正在**", before.rows().single().text())
+        assertEquals("正在**分析**", after.rows().single().text())
+
+        val original = Json.of("id", "call_test", "type", "agentMessage", "text", "继续吗？\n- 好", "delivery", "async",
+            "questions", JSONArray().put(Json.of("index", 3, "title", "继续吗？", "options", JSONArray().put("好"))))
+        timeline.accept("item/completed", Json.of("turnId", "one", "item", original))
+        timeline.sent("answer-1", ConversationQuestions.encode(listOf(ConversationQuestions.Reply("call_test", 3, "继续吗？", "稍后"))))
+        val prompt = timeline.renderedItem("call_test")!!
+        val answered = timeline.renderedItem("answer-1")!!
+        assertTrue(prompt.questionFallback())
+        assertEquals(listOf("好"), prompt.questions().single().options())
+        assertEquals(3, prompt.questions().single().index())
+        assertEquals("稍后", answered.text())
+        assertEquals("call_test", answered.questionReplies().single().itemId())
+    }
+
+    @Test fun `native pagination retains overlapping live items and requests the exact older cursor`() = runTest {
+        val timeline = Timeline()
+        timeline.mergeEntries(listOf(entry("existing")), "", timeline.revision())
+        val cursors = mutableListOf<String>()
+        val history = SessionHistory("chat", timeline, { it == "thread/items/list" }) { method, args ->
+            assertEquals("thread/items/list", method)
+            assertEquals("desc", args.getString("sortDirection"))
+            val cursor = Json.string(args, "cursor")
+            cursors += cursor
+            when (cursor) {
+                "" -> page("catch-up", entry("newest"))
+                "catch-up" -> page("earlier", entry("existing"))
+                "earlier" -> page("", entry("first"))
+                else -> error("Unexpected cursor $cursor")
+            }
+        }
+        history.refresh()
+        assertFalse(history.hasGap)
+        assertTrue(history.canLoadEarlier)
+        history.loadEarlier()
+        assertEquals(listOf("", "catch-up", "earlier"), cursors)
+        assertEquals(listOf("first", "existing", "newest"), timeline.view().rows().map { it.id() })
+        assertFalse(history.canLoadEarlier)
+    }
+
+    @Test fun `oversized item pages shrink before requesting deferred output`() = runTest {
+        val timeline = Timeline()
+        val attempts = mutableListOf<Int>()
+        val history = SessionHistory("chat", timeline, { it == "thread/items/list" }) { _, args ->
+            attempts += args.getInt("limit")
+            val deferred = args.optJSONObject("deferOutput") ?: throw RemoteException("response too large")
+            assertTrue(deferred.getBoolean("commandExecution"))
+            assertTrue(deferred.getBoolean("mcpToolCall"))
+            page("", entry("resumed"))
+        }
+        history.refresh()
+        assertEquals(listOf(40, 10, 2, 1, 1), attempts)
+        assertEquals("resumed", timeline.view().rows().single().id())
+    }
+
+    @Test fun `transfer progress is safe for empty exact and clamped byte counts`() {
+        assertEquals(0f, UploadProgress(2, 0).fraction, 0f)
+        assertEquals(0f, UploadProgress(-3, 100).fraction, 0f)
+        assertEquals(0.25f, UploadProgress(1024, 4096).fraction, 0f)
+        assertEquals(1f, UploadProgress(Long.MAX_VALUE, 4096).fraction, 0f)
+    }
+
+    @Test fun `legacy catalog timestamps normalize the native second and millisecond formats`() {
+        val live = listOf(Json.of("id", "second", "recencyAt", 1795796050),
+            Json.of("id", "milli", "updatedAt", 1795796050123L))
+        val rows = normalize(null, live, emptyList(), emptyList(), emptyList()).active
+        assertEquals(listOf(1795796050000L, 1795796050123L), rows.map { it.updatedAt })
+    }
+
+    private fun leaf(id: String, label: String, project: String, status: String, updated: Long): JSONObject =
+        Json.of("kind", "thread", "threadId", id, "label", label, "projectId", project, "status", Json.of("type", status), "updatedAt", updated)
+
+    private fun entry(id: String): JSONObject = Json.of("turnId", "turn", "completedAtMs", 1, "item",
+        Json.of("id", id, "type", "agentMessage", "text", id))
+
+    private fun page(cursor: String, vararg entries: JSONObject): JSONObject =
+        Json.of("nextCursor", cursor, "data", JSONArray(entries.toList()))
+}

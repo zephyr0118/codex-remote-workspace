@@ -32,17 +32,17 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
-final class RemoteLink {
-    enum State {
+public final class RemoteLink {
+    public enum State {
         UNPAIRED, CONNECTING, PEER_OFFLINE, ONLINE, RETRYING, REJECTED
     }
 
-    interface Listener {
+    public interface Listener {
         void onState(State state, String detail);
         void onEvent(JSONObject event);
     }
 
-    interface Result {
+    public interface Result {
         void done(JSONObject result, String error);
     }
 
@@ -79,15 +79,15 @@ final class RemoteLink {
     private int failures;
     private String epoch;
 
-    RemoteLink(Listener listener) {
+    public RemoteLink(Listener listener) {
         this.listener = listener;
     }
 
-    State state() {
+    public State state() {
         return state;
     }
 
-    void connect(ConnectionConfig config) {
+    public void connect(ConnectionConfig config) {
         detach("连接已切换，待确认操作请到原会话核对。");
         this.config = config;
         this.failures = 0;
@@ -96,7 +96,7 @@ final class RemoteLink {
         else open();
     }
 
-    void forceReconnect() {
+    public void forceReconnect() {
         if (config != null) {
             detach("连接已重置，待确认操作请到原会话核对。");
             failures = 0;
@@ -276,7 +276,7 @@ final class RemoteLink {
         epoch = value;
     }
 
-    void call(String method, JSONObject params, Result complete) {
+    public void call(String method, JSONObject params, Result complete) {
         if (socket == null || state != State.ONLINE || !ready || config == null) {
             complete.done(null, "连接尚未就绪。");
             return;

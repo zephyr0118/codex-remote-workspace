@@ -77,3 +77,14 @@ node .\scripts\usb-preview.mjs --emulator-lan --no-qr
 - 在模拟器打开 Windows 工作区中 1,172,893 字节的 PNG。桥接记录一次元数据请求和三次读取分片，Android 正确绘出图片。随后通过「上传文件」发送 Kotlin 源码，送达原会话工作区的 SHA-256 与原文件一致。
 - `Check-Status.ps1` 在隔离环境识别出配对、健康中转、运行中的桥接和本机 Codex。日志记录项目和图片相关 RPC 的方法名、耗时及结果。已对照本次测试的项目名、文件名和消息内容验证脱敏。
 - Windows 启动器构建与 45 项桌面测试通过。Android 7 项单元测试、Debug 与 Release 构建通过。
+
+## Phase 3 Android 状态层与设计系统
+
+- `data/remote` 持有应用级 `RemoteRepository` 和协程 RPC 适配器。连接、同步游标、目录、审批和已接受的事件通过 `StateFlow`、`SharedFlow` 提供给页面。Android Activity 重建时从同一仓库恢复连接状态。
+- `data/local` 保存主题偏好，默认 `SYSTEM`，另有 `DARK` 和 `LIGHT`。`data/model` 定义首页、对话和分页状态，并复用 `DesktopSidebar` 和 `Timeline` 的解析及归并。
+- `ui/home`、`ui/chat`、`ui/search` 的 ViewModel 持有页面状态。全局搜索分别使用桌面的普通及归档筛选，汇总后按更新时间显示。
+- `ui/theme` 定义文档指定的两套颜色、字体层级、间距与圆角。代码字体随应用打包 JetBrains Mono 和 OFL 许可证。
+
+Android Gradle Plugin 9.2.1 使用内置 Kotlin 2.2.10，并配套 Kotlin Compose 编译插件 2.2.10。Compose BOM 固定为 2026.06.00，Activity Compose 为 1.10.0，Lifecycle Compose 为 2.9.4，Navigation Compose 为 2.8.4，Coroutines 为 1.9.0。
+
+Debug、Release 和 21 项 Android 单元测试均通过，原有 `TimelineSmoke`、`DesktopSidebarSmoke` 通过。模拟器调整系统主题触发 Activity 重建时，安卓进程与中转连接继续运行。在重建后的页面继续发送测试消息，原 Codex 会话记录了消息并返回流式回复。

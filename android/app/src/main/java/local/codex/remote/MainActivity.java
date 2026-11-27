@@ -2,7 +2,6 @@ package local.codex.remote;
 
 import static local.codex.remote.Ui.*;
 
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -36,6 +35,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.EdgeToEdge;
+
 import com.google.zxing.client.android.Intents;
 
 import org.json.JSONArray;
@@ -52,7 +54,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-public final class MainActivity extends Activity implements RemoteLink.Listener {
+import local.codex.remote.data.remote.RemoteRepository;
+
+public final class MainActivity extends ComponentActivity implements RemoteLink.Listener {
     static final int PICK_IMAGE = 3;
     static final int PICK_FILE = 4;
     private static final int SCAN_PAIRING = 5;
@@ -71,6 +75,9 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     Ui ui;
     final Handler main = new Handler(Looper.getMainLooper());
     RemoteLink link;
+    private RemoteRepository repository;
+    private DesktopSidebar publishedSidebar;
+    private JSONObject publishedSidebarJson;
     private ConnectivityManager connectivity;
     private Network defaultNetwork;
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
@@ -174,6 +181,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
 
     @Override public void onCreate(Bundle restored) {
         super.onCreate(restored);
+        EdgeToEdge.enable(this);
         ui = new Ui(this);
         camera = new CameraCapture(this);
         uiPreferences = getSharedPreferences("view-state", MODE_PRIVATE);
@@ -183,7 +191,6 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 folderExpansion.put(saved.substring(1), saved.charAt(0) == '+');
             }
         }
-        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         window = new FrameLayout(this);
         window.setBackgroundColor(BG);
         root = ui.vertical();
@@ -201,8 +208,9 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             return insets;
         });
         setContentView(window);
-        link = new RemoteLink(this);
-        config = ConnectionConfig.load(this);
+        repository = RemoteRepository.get(this);
+        link = repository.getLink();
+        config = repository.loadSavedPairing();
         if (restored != null && config != null) {
             int destination = restored.getInt("home-view");
             if (destination >= 0 && destination < HomeView.values().length) homeView = HomeView.values()[destination];
@@ -218,7 +226,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         }
         showHome();
         loadSidebarCache();
-        link.connect(config);
+        repository.connect(config);
+        repository.attachLegacyObserver(this);
         connectivity = getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
             defaultNetwork = connectivity.getActiveNetwork();
@@ -228,11 +237,12 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
 
     @Override protected void onDestroy() {
         destroyed = true;
+        connectGeneration++;
         if (connectivity != null) connectivity.unregisterNetworkCallback(networkCallback);
         drafts.flush();
         saveSidebarCache();
         if (chat != null) chat.close();
-        link.close();
+        repository.detachLegacyObserver(this);
         main.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
@@ -325,6 +335,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (state != RemoteLink.State.ONLINE) {
             connectGeneration++;
             ready = false;
+            repository.publishSynchronization(epoch, lastSequence, false);
             syncing = false;
             duringSync.clear();
             loadingThreads = false;
@@ -354,6 +365,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         int connection = ++connectGeneration;
         syncing = true;
         ready = false;
+        repository.publishSynchronization(epoch, lastSequence, false);
         sidebarVerified = false;
         loadingSidebar = false;
         sidebarRefreshAgain = false;
@@ -389,6 +401,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         }
         epoch = current;
         link.setEpoch(epoch);
+        repository.publishSynchronization(epoch, lastSequence, false);
+        repository.publishCapabilities(result);
         methods.clear();
         JSONArray available = result.optJSONArray("methods");
         if (available != null) for (int i = 0; i < available.length(); i++) methods.add(available.optString(i));
@@ -448,6 +462,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             batch.sort(Comparator.comparingLong(event -> event.optLong("seq", Long.MAX_VALUE)));
             for (JSONObject event : batch) handleEvent(event);
             ready = true;
+            repository.publishSynchronization(epoch, lastSequence, true);
             homeError = "";
             healthText = "电脑在线";
             updateHealth();
@@ -484,6 +499,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         long seq = frame.optLong("seq");
         if (seq > 0 && seq <= lastSequence) return;
         if (seq > 0) lastSequence = seq;
+        repository.publishEvent(frame);
         String method = Json.string(frame, "method");
         if (method.equals(DesktopSidebar.CHANGED)) {
             requestSidebarRefresh();
@@ -617,10 +633,18 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
     }
 
     void queueHome() {
-        if (((chat != null || homeAdapter == null) && navigation == null) || renderQueued) return;
+        if (destroyed || renderQueued) return;
         renderQueued = true;
         main.postDelayed(() -> {
             renderQueued = false;
+            if (publishedSidebar != desktopSidebar) {
+                publishedSidebar = desktopSidebar;
+                publishedSidebarJson = desktopSidebar == null ? null : desktopSidebar.snapshot();
+            }
+            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(),
+                sidebarVerified, loadingSidebar || loadingThreads || loadingArchive, Json.first(sidebarError, homeError));
+            repository.publishPending(prompts.values());
+            if ((chat != null || homeAdapter == null) && navigation == null) return;
             renderHome();
             updateNavigation();
         }, 90);
@@ -1050,7 +1074,8 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             loadSidebarCache();
         }
         config = newConfig;
-        link.connect(config);
+        repository.connect(config);
+        if (link.state() == RemoteLink.State.REJECTED || link.state() == RemoteLink.State.RETRYING) link.forceReconnect();
     }
 
     private void clearPairing() {
@@ -1063,7 +1088,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 encryptedCache = null;
                 setDraftCache(null);
                 clearCachedState();
-                link.connect(null);
+                repository.connect(null);
             }).show();
     }
 

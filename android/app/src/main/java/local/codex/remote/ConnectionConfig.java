@@ -10,12 +10,13 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
-final class ConnectionConfig {
+public final class ConnectionConfig {
     private static final String QR_PREFIX = "codex-remote-pairing:";
     private static final String KEY_ALIAS = "remote-pairing-v1";
     private static final String PREF = "paired-desktop";
@@ -27,7 +28,7 @@ final class ConnectionConfig {
     final String token;
     final byte[] key;
 
-    ConnectionConfig(String address, String token, String key) {
+    public ConnectionConfig(String address, String token, String key) {
         this(address, token, key, false);
     }
 
@@ -42,8 +43,17 @@ final class ConnectionConfig {
         if (this.key.length != 32) throw new IllegalArgumentException("配对密钥必须是 32 字节。");
     }
 
-    boolean isLanEndpoint() {
+    public String endpoint() {
+        return endpoint;
+    }
+
+    public boolean isLanEndpoint() {
         return target.mode() == RelayEndpoint.Mode.LAN;
+    }
+
+    public boolean samePairing(ConnectionConfig other) {
+        return other != null && endpoint.equals(other.endpoint) && target.mode() == other.target.mode()
+            && token.equals(other.token) && MessageDigest.isEqual(key, other.key);
     }
 
     private static byte[] decodeKey(String key) {
@@ -55,7 +65,7 @@ final class ConnectionConfig {
         }
     }
 
-    static ConnectionConfig fromPairingText(CharSequence code) {
+    public static ConnectionConfig fromPairingText(CharSequence code) {
         try {
             JSONObject data = new JSONObject(code.toString().trim());
             return new ConnectionConfig(Json.first(Json.string(data, "url"), Json.string(data, "endpoint")),
@@ -66,7 +76,7 @@ final class ConnectionConfig {
         }
     }
 
-    static ConnectionConfig fromPairingQr(String code) {
+    public static ConnectionConfig fromPairingQr(String code) {
         if (code == null || code.length() > 2048 || !code.startsWith(QR_PREFIX)) {
             throw new IllegalArgumentException("请扫描远程工作台显示的配对码。");
         }
@@ -104,7 +114,7 @@ final class ConnectionConfig {
         }
     }
 
-    static ConnectionConfig load(Context context) {
+    public static ConnectionConfig load(Context context) {
         String stored = preferences(context).getString(PREF_VALUE, null);
         if (stored == null) return null;
         try {

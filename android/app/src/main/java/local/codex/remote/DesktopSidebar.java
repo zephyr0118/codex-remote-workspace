@@ -14,22 +14,22 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
-final class DesktopSidebar {
-    static final String GET = "remote/sidebar/get";
-    static final String CHANGED = "remote/sidebar/changed";
+public final class DesktopSidebar {
+    public static final String GET = "remote/sidebar/get";
+    public static final String CHANGED = "remote/sidebar/changed";
     private static final int MAX_DEPTH = 32;
     private static final int MAX_NODES = 20_000;
 
-    interface Node {
+    public interface Node {
         String label();
         String locationPart();
     }
 
-    record Folder(String key, String label, boolean expanded, List<Node> children) implements Node {
+    public record Folder(String key, String label, boolean expanded, List<Node> children) implements Node {
         @Override public String locationPart() { return "folder:" + key; }
     }
 
-    record Thread(String threadId, String label, String projectId, String status, long updatedAt) implements Node {
+    public record Thread(String threadId, String label, String projectId, String status, long updatedAt) implements Node {
         @Override public String locationPart() { return "thread:" + threadId; }
     }
 
@@ -58,15 +58,16 @@ final class DesktopSidebar {
         recent = Collections.unmodifiableList(ordered);
     }
 
-    String revision() { return revision; }
-    String warning() { return warning; }
+    public String revision() { return revision; }
+    public String warning() { return warning; }
     Set<String> threadIds() { return threads.keySet(); }
     Thread thread(String id) { return threads.get(id); }
-    String projectLabel(String id) { return projectLabels.getOrDefault(id, ""); }
-    Map<String, String> projects() { return projectLabels; }
-    List<Thread> recent() { return recent; }
+    public String projectLabel(String id) { return projectLabels.getOrDefault(id, ""); }
+    public Map<String, String> projects() { return projectLabels; }
+    public List<Thread> recent() { return recent; }
+    public List<Node> roots() { return roots; }
 
-    boolean isPinned(String id) {
+    public boolean isPinned(String id) {
         for (Node root : roots) {
             if (root instanceof Folder folder && "pinned".equals(folder.key())) {
                 return folder.children().stream().anyMatch(child ->
@@ -76,11 +77,11 @@ final class DesktopSidebar {
         return false;
     }
 
-    static DesktopSidebar parse(JSONObject response) {
+    public static DesktopSidebar parse(JSONObject response) {
         return apply(null, response);
     }
 
-    static DesktopSidebar apply(DesktopSidebar base, JSONObject response) {
+    public static DesktopSidebar apply(DesktopSidebar base, JSONObject response) {
         if (response == null || response.optInt("version") != 1) throw invalid();
         String revision = required(response, "revision");
         JSONArray roots = response.optJSONArray("roots");
@@ -110,7 +111,7 @@ final class DesktopSidebar {
         return new DesktopSidebar(revision, source, warning, updated);
     }
 
-    JSONObject snapshot() {
+    public JSONObject snapshot() {
         return Json.of("version", 1, "revision", revision, "source", source, "warning", warning, "roots", encode(roots));
     }
 
