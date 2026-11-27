@@ -13,6 +13,12 @@ import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
 import local.codex.remote.data.model.parseDiff
+import local.codex.remote.data.model.changedWords
+import local.codex.remote.data.model.DiffStatus
+import local.codex.remote.ui.components.CalloutKind
+import local.codex.remote.ui.components.CodeSyntax
+import local.codex.remote.ui.components.CodeToken
+import local.codex.remote.ui.components.inlineFilePath
 import local.codex.remote.ui.components.MarkdownBlock
 import local.codex.remote.ui.components.MarkdownInline
 import local.codex.remote.ui.components.StreamingMarkdownDocument
@@ -91,7 +97,7 @@ class ChatPresentationTest {
     @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
         val timeline = Timeline()
         val parser = StreamingMarkdownDocument()
-        val beginning = "第一段\n\n```kotlin\nval value = 1"
+        val beginning = "第一段" + "测试文本".repeat(9_050) + "\n\n```kotlin\nval value = 1"
         val remainder = "\n```\n\n最后一段"
         fun delta(text: String) = timeline.accept("item/agentMessage/delta",
             Json.of("turnId", "turn", "itemId", "reply", "delta", text))
@@ -114,6 +120,54 @@ class ChatPresentationTest {
         assertSame((started.first() as ConversationListItem.Block).value, (finished.first() as ConversationListItem.Block).value)
         assertTrue(finished.filterIsInstance<ConversationListItem.Block>().none { it.partial })
         assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
+    }
+
+    @Test fun `ordinary replies keep all parsed paragraphs in one selectable item`() {
+        val timeline = Timeline()
+        val text = "第一段\n\n第二段"
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item", Json.of("type", "agentMessage", "id", "reply", "text", text)))
+        val blocks = StreamingMarkdownDocument().update(text)
+        val items = conversationListItems(conversationEntries(timeline.view().rows()), "", mapOf("reply" to PreparedReply(text, blocks)))
+        assertEquals(listOf("message/reply", "message/reply/footer"), items.map { it.key })
+        assertEquals(blocks, (items.first() as ConversationListItem.ReplyContent).value)
+    }
+
+    @Test fun `code syntax reuses stable lines and recognizes language specific tokens`() {
+        val parser = CodeSyntax()
+        val first = parser.update("fun format(input: String) {\n  val value = 1", "kotlin")
+        val second = parser.update("fun format(input: String) {\n  val value = 15\n}", "kotlin")
+        assertSame(first[0], second[0])
+        assertTrue(second[0].spans.any { it.token == CodeToken.TYPE })
+        assertTrue(second[1].spans.any { it.token == CodeToken.NUMBER })
+        assertEquals(CodeToken.KEY, parser.update("""{"name": "sample"}""", "json").single().spans.first().token)
+        assertEquals(CodeToken.TAG, parser.update("<entry id='two'>", "xml").single().spans.first().token)
+        assertEquals(CodeToken.ANNOTATION, parser.update("@dataclass", "python").single().spans.first().token)
+    }
+
+    @Test fun `callouts and safe file references preserve style and line number`() {
+        val text = "> [!WARNING]\n> Check `desktop/controller.mjs:142`."
+        assertEquals(MarkdownBlock.Callout(CalloutKind.WARNING, "Check `desktop/controller.mjs:142`."),
+            StreamingMarkdownDocument().update(text).single())
+        assertEquals(MarkdownInline.FilePath("desktop/controller.mjs:142", "desktop/controller.mjs", 142),
+            inlineMarkdown("`desktop/controller.mjs:142`").single())
+        assertEquals(null, inlineFilePath("../private/config.json"))
+        assertEquals(null, inlineFilePath("https://test.invalid/a.json"))
+    }
+
+    @Test fun `patch rows number both sides and emphasize the changed word`() {
+        val input = listOf("diff --git a/app.kt b/app.kt", "--- a/app.kt", "+++ b/app.kt",
+            "@@ -6,2 +8,2 @@", " before", "-val mode = legacy", "+val mode = modern").joinToString("\n")
+        val file = parseDiff(input, emptyList()).files.single()
+        assertEquals(DiffStatus.MODIFIED, file.status)
+        val context = file.displayRows[4]
+        assertEquals(6L, context.oldLine)
+        assertEquals(8L, context.newLine)
+        assertEquals(7L, file.displayRows[5].oldLine)
+        assertEquals(9L, file.displayRows[6].newLine)
+        assertEquals("legacy", file.displayRows[5].text.substring(checkNotNull(file.displayRows[5].changedWords)))
+        assertEquals("modern", file.displayRows[6].text.substring(checkNotNull(file.displayRows[6].changedWords)))
+        assertEquals(null to null, changedWords("same code", "same code"))
+        assertEquals(DiffStatus.RENAMED, parseDiff("diff --git a/old.kt b/new.kt\nrename from old.kt\nrename to new.kt", emptyList()).files.single().status)
     }
 
     @Test fun `historical markdown requests are projected without parsing the older transcript`() {

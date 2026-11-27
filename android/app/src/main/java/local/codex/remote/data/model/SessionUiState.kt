@@ -135,7 +135,10 @@ data class QueueUiState(
     val error: String = "",
 )
 
-data class OutputUiState(val itemId: String, val title: String, val text: String = "", val loading: Boolean = false, val error: String = "")
+data class OutputUiState(
+    val itemId: String, val title: String, val text: String = "", val loading: Boolean = false, val error: String = "",
+    val markdown: Boolean = false,
+)
 data class MediaPreviewUiState(
     val title: String,
     val bitmap: Bitmap? = null,
@@ -159,6 +162,8 @@ data class ComposerUiState(
     val canQueue: Boolean = false,
 )
 
+data class ResponseTiming(val turnId: String, val elapsedSeconds: Long)
+
 data class SessionUiState(
     val threadId: String,
     val title: String,
@@ -171,6 +176,9 @@ data class SessionUiState(
     val activeTurn: String = "",
     val latestTurn: String = "",
     val latestStatus: String = "",
+    val responseStartedAt: Long? = null,
+    val completedResponse: ResponseTiming? = null,
+    val completedThinking: ResponseTiming? = null,
     val latestRequestTokens: Long = 0,
     val contextWindow: Long = 0,
     val pending: List<PendingRequestUiState> = emptyList(),

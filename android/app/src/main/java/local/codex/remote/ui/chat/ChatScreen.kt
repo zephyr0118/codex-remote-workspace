@@ -35,6 +35,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +60,8 @@ import local.codex.remote.SessionThreadActions
 import local.codex.remote.data.model.SessionTab
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.home.StatusDot
+import local.codex.remote.ui.components.LocalMarkdownFileLink
+import local.codex.remote.ui.components.MarkdownFileLinks
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -102,6 +105,15 @@ internal fun ChatScreen(
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<ChatOverlay?>(null) }
     var revealRow by remember { mutableStateOf<String?>(null) }
+    var revealFile by remember { mutableStateOf<String?>(null) }
+    val diffPaths = remember(state.diffDocument) { state.diffDocument.files.map { it.path }.toSet() }
+    val fileLinks = remember(diffPaths, viewModel) {
+        MarkdownFileLinks(diffPaths::contains) { file ->
+            revealFile = file.path
+            viewModel.dismissOutput()
+            viewModel.selectTab(SessionTab.DIFF)
+        }
+    }
     var focusComposer by remember { mutableStateOf(false) }
     val openThread by rememberUpdatedState(onOpenThread)
     val handleComposerFocus = remember { { focusComposer = false } }
@@ -204,13 +216,13 @@ internal fun ChatScreen(
         ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state.tab) {
-                SessionTab.CONVERSATION -> ChatMessageList(
-                    state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
-                )
+                SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
+                    ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null })
+                }
                 SessionTab.ACTIVITY -> ChatActivityList(
                     state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
                 )
-                SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize())
+                SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize(), revealFile) { revealFile = null }
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
         }
@@ -316,7 +328,9 @@ internal fun ChatScreen(
         }
         null -> Unit
     }
-    state.output?.let { ChatOutputDialog(it, viewModel::dismissOutput) }
+    state.output?.let {
+        CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) { ChatOutputDialog(it, viewModel::dismissOutput) }
+    }
     state.mediaPreview?.let { ChatMediaDialog(it, viewModel::dismissMediaPreview) }
 }
 

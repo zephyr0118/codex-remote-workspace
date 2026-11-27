@@ -1,71 +1,66 @@
 package local.codex.remote.ui.chat
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.rounded.WrapText
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.data.model.DiffFile
+import local.codex.remote.data.model.DiffStatus
 import local.codex.remote.data.model.PatchLine
+import local.codex.remote.data.model.PatchRow
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
-@Suppress("DEPRECATION")
 @Composable
-fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier) {
+fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: String? = null, onFocusConsumed: () -> Unit = {}) {
     val data = state.diffDocument
     val colors = CodexTheme.colors
-    val clipboard = LocalClipboardManager.current
-    val haptic = LocalHapticFeedback.current
+    val list = rememberLazyListState()
+    val expansion = remember(state.latestTurn) { mutableStateMapOf<Int, Boolean>() }
+    var expandAll by rememberSaveable(state.latestTurn) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(focusFile, data.files) {
+        if (focusFile == null) return@LaunchedEffect
+        val index = data.files.indexOfFirst { it.path == focusFile }
+        if (index >= 0) {
+            expansion[index] = true
+            list.scrollToItem(index)
+            onFocusConsumed()
+        }
+    }
     if (data.files.isEmpty()) {
         Box(modifier.fillMaxSize().padding(CodexSpacing.pageHorizontal), contentAlignment = Alignment.Center) {
             Text("当前轮暂无文件变更", style = CodexTypography.bodyDefault, color = colors.textSecondary)
@@ -73,59 +68,95 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier) {
         return
     }
     Column(modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start = CodexSpacing.pageHorizontal, end = CodexSpacing.small),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-            Column(Modifier.weight(1f)) {
-                Text("共修改 ${data.files.size} 个文件", style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold))
+        Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                Text("${data.files.size} 个文件", Modifier.weight(1f),
+                    style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold))
                 DiffCounts(data.added, data.removed)
+                if (data.patch.isNotEmpty()) CopyPatch(data.patch, "复制全部 Patch")
             }
-            if (data.patch.isNotEmpty()) TextButton(onClick = {
-                clipboard.setText(AnnotatedString(data.patch))
-                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-            }) {
-                Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
-                Text("复制全部 Patch", Modifier.padding(start = CodexSpacing.grid))
+            val total = data.added + data.removed
+            if (total > 0) Row(Modifier.fillMaxWidth().height(5.dp).clip(CodexShapes.pill)) {
+                if (data.added > 0) Box(Modifier.weight(data.added.toFloat()).fillMaxHeight().background(colors.diffAddText))
+                if (data.removed > 0) Box(Modifier.weight(data.removed.toFloat()).fillMaxHeight().background(colors.diffDelText))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { expansion.clear(); expandAll = true }) { Text("全部展开") }
+                TextButton(onClick = { expansion.clear(); expandAll = false }) { Text("全部收起") }
             }
         }
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
+        LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
             itemsIndexed(data.files, key = { index, file -> "${file.path}#$index" }) { index, file ->
-                DiffFileCard(file, initiallyExpanded = index == 0)
+                val expanded = expansion[index] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400)
+                DiffFileCard(file, expanded, onToggle = { expansion[index] = !expanded })
             }
         }
     }
 }
 
 @Composable
-private fun DiffFileCard(file: DiffFile, initiallyExpanded: Boolean) {
+internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onToggle: () -> Unit) {
     val colors = CodexTheme.colors
-    val haptic = LocalHapticFeedback.current
-    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    var wrap by rememberSaveable(file.path) { mutableStateOf(false) }
+    val statusColor = when (file.status) {
+        DiffStatus.ADDED -> colors.diffAddText
+        DiffStatus.DELETED -> colors.diffDelText
+        DiffStatus.MODIFIED -> colors.statusPending
+        DiffStatus.RENAMED -> colors.accentPrimary
+    }
     Surface(Modifier.fillMaxWidth(), color = colors.surfaceBase, shape = CodexShapes.card,
         border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
-        Column(Modifier.animateContentSize()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clickable(role = Role.Button) {
-                expanded = !expanded
-                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-            }.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+        Column {
+            Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = CodexSpacing.compact),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    val folder = file.path.substringBeforeLast('/', "")
-                    if (folder.isNotEmpty()) Text(folder, style = CodexTypography.captionMeta,
-                        color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(file.path.substringAfterLast('/'), style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.weight(1f).heightIn(min = 54.dp).clickable(role = Role.Button, onClick = onToggle)
+                    .padding(vertical = CodexSpacing.small), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(file.status.label, Modifier.background(statusColor.copy(alpha = .13f), CodexShapes.badge)
+                        .padding(horizontal = 7.dp, vertical = 3.dp), style = CodexTypography.captionMeta, color = statusColor)
+                    Column(Modifier.weight(1f)) {
+                        val folder = file.path.substringBeforeLast('/', "")
+                        if (folder.isNotEmpty()) Text(folder, style = CodexTypography.captionMeta,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(file.path.substringAfterLast('/'), style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    DiffCounts(file.added, file.removed)
+                    Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        if (expanded) "收起文件差异" else "展开文件差异", Modifier.size(20.dp))
                 }
-                DiffCounts(file.added, file.removed)
-                Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                    if (expanded) "收起文件差异" else "展开文件差异", Modifier.size(20.dp))
+                if (file.patch.isNotEmpty()) CopyPatch(file.patch, "复制文件补丁")
+            }
+            if (!expanded && file.displayRows.size > 400) {
+                Text("${file.displayRows.size} 行补丁已折叠", Modifier.padding(start = CodexSpacing.compact, bottom = CodexSpacing.small),
+                    style = CodexTypography.captionMeta, color = colors.textSecondary)
             }
             if (expanded) {
                 if (file.patch.isBlank()) Text("原会话未提供此文件的补丁", Modifier.padding(CodexSpacing.compact),
                     color = colors.textSecondary, style = CodexTypography.bodyDefault)
-                else PatchBlock(file)
+                else {
+                    Row(Modifier.fillMaxWidth().background(colors.codeHeaderBg).padding(start = CodexSpacing.small),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("旧行 / 新行", Modifier.weight(1f), style = CodexTypography.captionMeta, color = colors.textSecondary)
+                        IconButton(onClick = { wrap = !wrap }, modifier = Modifier.semantics {
+                            stateDescription = if (wrap) "换行已开启" else "换行已关闭"
+                        }) { Icon(Icons.Rounded.WrapText, "补丁自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
+                    }
+                    PatchBlock(file, wrap)
+                }
             }
         }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun CopyPatch(patch: String, label: String) {
+    val clipboard = LocalClipboardManager.current
+    IconButton(onClick = { clipboard.setText(AnnotatedString(patch)) }) {
+        Icon(Icons.Rounded.ContentCopy, label, Modifier.size(19.dp), tint = CodexTheme.colors.textSecondary)
     }
 }
 
@@ -139,43 +170,45 @@ private fun DiffCounts(added: Int, removed: Int) {
 }
 
 @Composable
-private fun PatchBlock(file: DiffFile) {
+private fun PatchBlock(file: DiffFile, wrap: Boolean) {
     val colors = CodexTheme.colors
-    val colored = remember(file.patch, file.lines, colors) {
-        buildAnnotatedString {
-            append(file.patch)
-            var offset = 0
-            file.patch.lineSequence().forEachIndexed { index, line ->
-                val color = when (file.lines.getOrElse(index) { PatchLine.DEFAULT }) {
-                    PatchLine.ADD -> colors.diffAddText
-                    PatchLine.DELETE -> colors.diffDelText
-                    PatchLine.HUNK -> colors.accentPrimary
-                    PatchLine.DEFAULT -> Color.Unspecified
+    val style = CodexTypography.codeBlock
+    val length = remember(file) { (file.displayRows.maxOfOrNull { it.text.length } ?: 0).coerceAtMost(1400) }
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 440.dp).background(colors.codeBg)) {
+        val width = if (wrap) maxWidth else maxOf(maxWidth, (102 + length * style.fontSize.value * .70f).dp)
+        SelectionContainer {
+            Box(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())) {
+                LazyColumn(Modifier.width(width)) {
+                    items(file.displayRows) { patch -> PatchLineRow(patch, wrap) }
                 }
-                if (color != Color.Unspecified && line.isNotEmpty()) addStyle(SpanStyle(color = color), offset, offset + line.length)
-                offset += line.length + 1
             }
         }
     }
-    var layout by remember(file.patch) { mutableStateOf<TextLayoutResult?>(null) }
-    BoxWithConstraints(Modifier.fillMaxWidth().background(colors.codeBg)) {
-        val viewport = maxWidth
-        Box(Modifier.horizontalScroll(rememberScrollState())) {
-            Text(colored, softWrap = false, style = CodexTypography.codeBlock, color = colors.textPrimary,
-                modifier = Modifier.widthIn(min = viewport).drawBehind {
-                    val measured = layout ?: return@drawBehind
-                    for (index in 0 until minOf(file.lines.size, measured.lineCount)) {
-                        val fill = when (file.lines[index]) {
-                            PatchLine.ADD -> colors.diffAddBg
-                            PatchLine.DELETE -> colors.diffDelBg
-                            PatchLine.HUNK -> colors.accentSoftBg
-                            PatchLine.DEFAULT -> Color.Transparent
-                        }
-                        if (fill == Color.Transparent) continue
-                        val top = measured.getLineTop(index)
-                        drawRect(fill, topLeft = Offset(0f, top), size = Size(size.width, measured.getLineBottom(index) - top))
-                    }
-                }.padding(horizontal = CodexSpacing.small), onTextLayout = { layout = it })
+}
+
+@Composable
+private fun PatchLineRow(patch: PatchRow, wrap: Boolean) {
+    val colors = CodexTheme.colors
+    val (ink, fill) = when (patch.kind) {
+        PatchLine.ADD -> colors.diffAddText to colors.diffAddBg
+        PatchLine.DELETE -> colors.diffDelText to colors.diffDelBg
+        PatchLine.HUNK -> colors.accentPrimary to colors.accentSoftBg
+        PatchLine.DEFAULT -> colors.textPrimary to Color.Transparent
+    }
+    val styled = remember(patch, ink) {
+        buildAnnotatedString {
+            append(patch.text.ifEmpty { " " })
+            patch.changedWords?.let { addStyle(SpanStyle(background = ink.copy(alpha = .24f), fontWeight = FontWeight.Bold), it.first, it.last + 1) }
         }
+    }
+    Row(Modifier.fillMaxWidth().background(fill).padding(end = CodexSpacing.small)) {
+        DisableSelection {
+            for (number in listOf(patch.oldLine, patch.newLine)) {
+                Text(number?.toString().orEmpty(), Modifier.width(45.dp).padding(end = CodexSpacing.grid),
+                    style = CodexTypography.codeBlock, color = colors.textSecondary, textAlign = TextAlign.End,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(styled, Modifier.weight(1f).padding(start = CodexSpacing.small), style = CodexTypography.codeBlock, color = ink, softWrap = wrap)
     }
 }

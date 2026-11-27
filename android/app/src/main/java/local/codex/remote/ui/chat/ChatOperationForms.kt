@@ -71,6 +71,7 @@ import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.PendingRequestUiState
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
+import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
@@ -237,6 +238,23 @@ internal fun LoadedChatSearchSheet(rows: List<Timeline.RenderRow>, onDismiss: ()
 
 @Composable
 internal fun ChatOutputDialog(output: OutputUiState, onDismiss: () -> Unit) {
+    if (output.markdown) {
+        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            val colors = CodexTheme.colors
+            Column(Modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭完整回复") }
+                    Text("完整回复", style = CodexTypography.screenTitle)
+                }
+                if (output.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(CodexSpacing.pageHorizontal)) {
+                    ChatSheetError(output.error)
+                    MarkdownRenderer(output.text)
+                }
+            }
+        }
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(output.title.ifBlank { "完整输出" }, maxLines = 2, overflow = TextOverflow.Ellipsis) },

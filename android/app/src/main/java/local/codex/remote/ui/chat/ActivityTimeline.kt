@@ -1,6 +1,10 @@
 package local.codex.remote.ui.chat
 
+import android.os.SystemClock
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -44,7 +49,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.Json
 import local.codex.remote.Timeline
+import kotlinx.coroutines.delay
 import local.codex.remote.data.model.HistoryUiState
+import local.codex.remote.data.model.ResponseTiming
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexShapes
@@ -113,6 +120,8 @@ internal fun TimelineActivityGroup(
     activeTurn: String,
     actions: ChatMessageActions,
     focusedRow: String? = null,
+    startedAt: Long? = null,
+    thought: ResponseTiming? = null,
 ) {
     val colors = CodexTheme.colors
     val haptic = LocalHapticFeedback.current
@@ -120,10 +129,21 @@ internal fun TimelineActivityGroup(
     LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
     val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
     val failed = rows.any { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
-    val current = if (ongoing) rows.lastOrNull { !it.settled() && it.detail().isNotBlank() }?.detail().orEmpty() else ""
+    val liveCommand = if (ongoing) rows.lastOrNull { it.type() == "commandExecution" && !it.settled() } else null
+    val current = liveCommand?.detail().orEmpty()
+    val reasoningTime = thought?.takeIf { value -> rows.any { it.turnId() == value.turnId && it.type() == "reasoning" } }
+    val elapsed by produceState<Long?>(null, ongoing, startedAt) {
+        value = null
+        if (ongoing && startedAt != null) {
+            while (true) {
+                value = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0) / 1_000
+                delay(400)
+            }
+        }
+    }
     val summary = remember(rows) { activitySummary(rows) }
     Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = colors.surfaceBase,
-        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
+        border = BorderStroke(CodexSpacing.hairline, if (ongoing) colors.statusRunning.copy(alpha = .36f) else colors.borderSubtle)) {
         Column(Modifier.animateContentSize()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
                 expanded = !expanded
@@ -134,8 +154,9 @@ internal fun TimelineActivityGroup(
                 else Icon(if (failed) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle, null,
                     Modifier.size(18.dp), tint = if (failed) colors.diffDelText else colors.statusOnline)
                 Column(Modifier.weight(1f)) {
-                    Text(summary, style = CodexTypography.captionMeta, color = colors.textPrimary, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis)
+                    val timing = elapsed?.let { "${it}s" } ?: reasoningTime?.let { "已思考 ${it.elapsedSeconds}s" }
+                    Text(listOfNotNull(summary, timing).joinToString(" · "), style = CodexTypography.captionMeta,
+                        color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (current.isNotEmpty()) Text(current, style = CodexTypography.codeBlock, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -144,7 +165,7 @@ internal fun TimelineActivityGroup(
             }
             if (expanded) {
                 rows.forEach { row ->
-                    ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow)
+                    ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow || row.id() == liveCommand?.id())
                 }
                 TextButton(onClick = actions.onOpenActivity, modifier = Modifier.padding(start = CodexSpacing.grid)) {
                     Text("查看完整执行过程")
@@ -181,7 +202,8 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
             color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan") && row.text().isNotBlank()) MarkdownRenderer(row.text())
         else if (expanded && row.text().isNotBlank()) {
-            Text(row.text().take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
+            if (type == "commandExecution" && active) LiveCommandOutput(row.text())
+            else Text(row.text().take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
                 maxLines = 5, overflow = TextOverflow.Ellipsis)
         }
         if (openImage) TextButton(onClick = { actions.onOpenImage(row) }) { Text("预览桌面截图") }
@@ -189,6 +211,23 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
             TextButton(onClick = { actions.onOpenOutput(row) }) { Text(if (type == "commandExecution") "查看终端输出" else "查看完整内容") }
         }
     }
+}
+
+@Composable
+private fun LiveCommandOutput(output: String) {
+    val colors = CodexTheme.colors
+    val scroll = rememberScrollState()
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(output) {
+        if (follow) scroll.scrollTo(scroll.maxValue)
+    }
+    SelectionContainer {
+        Box(Modifier.fillMaxWidth().heightIn(max = 135.dp).background(colors.codeBg, CodexShapes.field)
+            .verticalScroll(scroll).padding(CodexSpacing.small)) {
+            Text(output.takeLast(12_000), style = CodexTypography.codeBlock, color = colors.textPrimary)
+        }
+    }
+    TextButton(onClick = { follow = !follow }) { Text(if (follow) "暂停终端滚动" else "跟随终端输出") }
 }
 
 @Composable

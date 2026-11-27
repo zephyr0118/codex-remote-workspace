@@ -64,6 +64,11 @@ internal sealed interface ConversationListItem {
         override val contentType = "markdown-loading"
     }
 
+    data class ReplyContent(val rowId: String, val value: List<MarkdownBlock>, val partial: Boolean) : ConversationListItem {
+        override val key = replyAnchor(rowId)
+        override val contentType = "markdown-reply"
+    }
+
     data class Block(val rowId: String, val index: Int, val value: MarkdownBlock, val partial: Boolean) : ConversationListItem {
         override val key = replyAnchor(rowId).let { if (index == 0) it else "$it/markdown/$index" }
         override val contentType = "markdown-block"
@@ -100,6 +105,8 @@ internal fun conversationListItems(
         } else if (prepared.blocks.isEmpty()) {
             // Keep the first key even when a stream consists only of Markdown whitespace.
             add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), prepared.source)))
+        } else if (sharedMarkdownSelection(prepared)) {
+            add(ConversationListItem.ReplyContent(row.id(), prepared.blocks, streaming || prepared.source != row.text()))
         } else {
             prepared.blocks.forEachIndexed { index, block ->
                 add(ConversationListItem.Block(row.id(), index, block,
@@ -109,3 +116,6 @@ internal fun conversationListItems(
         add(ConversationListItem.ReplyFooter(row, streaming))
     }
 }
+
+internal fun sharedMarkdownSelection(reply: PreparedReply): Boolean =
+    reply.source.length <= 6_000 || (reply.source.length <= 36_000 && reply.blocks.size <= 12)

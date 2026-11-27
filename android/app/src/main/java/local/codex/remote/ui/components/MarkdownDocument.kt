@@ -7,6 +7,7 @@ internal sealed interface MarkdownBlock {
     data class Paragraph(val text: String) : MarkdownBlock
     data class Heading(val level: Int, val text: String) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
+    data class Callout(val kind: CalloutKind, val text: String) : MarkdownBlock
     data class ListItems(val entries: List<MarkdownListItem>) : MarkdownBlock
     data class Code(val language: String, val text: String, val closed: Boolean) : MarkdownBlock
     data class Table(val header: List<String>, val alignment: List<TableAlignment>, val rows: List<List<String>>) : MarkdownBlock
@@ -14,6 +15,7 @@ internal sealed interface MarkdownBlock {
 }
 
 internal data class MarkdownListItem(val indentation: Int, val marker: String, val text: String, val checked: Boolean? = null)
+internal enum class CalloutKind { NOTE, WARNING, TIP }
 internal enum class TableAlignment { START, CENTER, END }
 
 /** Append-only streams reuse the complete blocks and reparse only the uncommitted suffix. */
@@ -42,6 +44,7 @@ private val fence = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
 private val heading = Regex("^ {0,3}(#{1,6})(?:[ \\t]+(.*)|$)")
 private val list = Regex("^([ \\t]{0,16})([-*+]|[0-9]{1,9}[.)])[ \\t]+(.*)$")
 private val task = Regex("^\\[([ xX])]\\s+(.*)$")
+private val calloutMarker = Regex("""^\[!(NOTE|WARNING|TIP)](?:[ \t]+(.*))?$""", RegexOption.IGNORE_CASE)
 private val quote = Regex("^ {0,3}>[ \\t]?(.*)$")
 private val divider = Regex(":?-{3,}:?")
 private val rule = Regex("^ {0,3}([*_-])(?:[ \\t]*\\1){2,}[ \\t]*$")
@@ -111,7 +114,12 @@ private fun parseBlocks(source: String): ParsedMarkdown {
                     quoted += part.groupValues[1]
                     i++
                 }
-                record(MarkdownBlock.Quote(quoted.joinToString("\n")))
+                val callout = calloutMarker.matchEntire(quoted.first())
+                if (callout == null) record(MarkdownBlock.Quote(quoted.joinToString("\n")))
+                else {
+                    val body = (listOf(callout.groupValues[2]).filter(String::isNotEmpty) + quoted.drop(1)).joinToString("\n")
+                    record(MarkdownBlock.Callout(CalloutKind.valueOf(callout.groupValues[1].uppercase(java.util.Locale.ROOT)), body))
+                }
             }
             list.matches(line) -> {
                 val items = mutableListOf<MarkdownListItem>()
@@ -187,8 +195,25 @@ private fun tableCells(value: String): List<String> {
 internal sealed interface MarkdownInline {
     data class Plain(val text: String) : MarkdownInline
     data class Code(val text: String) : MarkdownInline
+    data class FilePath(val text: String, val path: String, val line: Int?) : MarkdownInline
     data class Emphasis(val content: List<MarkdownInline>, val bold: Boolean, val italic: Boolean, val strike: Boolean) : MarkdownInline
     data class Link(val label: String, val url: String) : MarkdownInline
+}
+
+private val fileLine = Regex("""^(.*?):([1-9]\d{0,8})(?::[1-9]\d{0,8})?$""")
+private val fileExtension = Regex("""\.[\p{L}\p{N}]{1,12}$""")
+private val fileSegment = Regex("""[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,127}""")
+private val filenames = setOf("Makefile", "Dockerfile", "README", "LICENSE", "Gemfile", "Procfile")
+
+internal fun inlineFilePath(value: String): MarkdownInline.FilePath? {
+    if (value.length !in 1..320) return null
+    val withLine = fileLine.matchEntire(value)
+    val target = (withLine?.groupValues?.get(1) ?: value).replace('\\', '/').removePrefix("./")
+    val parts = target.split('/')
+    val filename = parts.last()
+    if (filename !in filenames && !fileExtension.containsMatchIn(filename)) return null
+    if (!parts.all(fileSegment::matches)) return null
+    return MarkdownInline.FilePath(value, target, withLine?.groupValues?.get(2)?.toIntOrNull())
 }
 
 private const val inlineMarkers = "\\`*_[<~"
@@ -227,7 +252,7 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
                 val content = source.substring(start, end)
                 val code = if (content.startsWith(' ') && content.endsWith(' ') && content.isNotBlank())
                     content.substring(1, content.lastIndex) else content
-                add(MarkdownInline.Code(code))
+                add(inlineFilePath(code) ?: MarkdownInline.Code(code))
                 i = end + width
                 continue
             }

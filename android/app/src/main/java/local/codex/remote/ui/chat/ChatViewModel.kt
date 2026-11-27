@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -46,6 +47,7 @@ import local.codex.remote.data.model.PreparedAttachment
 import local.codex.remote.data.model.QueueUiState
 import local.codex.remote.data.model.QueuedItemUiState
 import local.codex.remote.data.model.ResponseSpeed
+import local.codex.remote.data.model.ResponseTiming
 import local.codex.remote.data.model.SessionAttachments
 import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionTab
@@ -94,6 +96,8 @@ class ChatViewModel(
     private var generation = 0
     private var historyJob: Job? = null
     private var renderJob: Job? = null
+    private var firstTextTurn = ""
+    private val firstTextItems = mutableSetOf<String>()
     private var diffJob: Job? = null
     private var diffSource: DiffSource? = null
     private var queueJob: Job? = null
@@ -400,7 +404,16 @@ class ChatViewModel(
         }
         if (event is DeltaEvent) {
             if (event.threadId == threadId && timeline.acceptDelta(event.method, event.turnId, event.itemId, event.delta, event.summaryIndex)) {
-                scheduleTimeline()
+                if (event.method == "item/agentMessage/delta" && event.delta.isNotBlank() &&
+                    firstText(event.turnId, event.itemId)) {
+                    mutableState.update { state ->
+                        val started = state.responseStartedAt
+                        if (started == null || state.completedThinking?.turnId == event.turnId) state
+                        else state.copy(completedThinking = ResponseTiming(event.turnId,
+                            (SystemClock.elapsedRealtime() - started).coerceAtLeast(0) / 1_000))
+                    }
+                    flushTimeline()
+                } else scheduleTimeline()
                 cacheChanged()
             }
             return
@@ -409,8 +422,20 @@ class ChatViewModel(
         if (Json.string(params, "threadId") != threadId) return
         when (event.method) {
             "thread/status/changed" -> threadStatus = Json.string(params.optJSONObject("status"), "type")
-            "turn/started" -> threadStatus = "active"
-            "turn/completed" -> threadStatus = Json.string(params.optJSONObject("turn"), "status").ifEmpty { "completed" }
+            "turn/started" -> {
+                threadStatus = "active"
+                mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime()) }
+            }
+            "turn/completed" -> {
+                val turn = params.optJSONObject("turn")
+                threadStatus = Json.string(turn, "status").ifEmpty { "completed" }
+                val finishedAt = SystemClock.elapsedRealtime()
+                val turnId = Json.string(turn, "id")
+                mutableState.update { state ->
+                    val elapsed = state.responseStartedAt?.let { (finishedAt - it).coerceAtLeast(0) / 1_000 }
+                    state.copy(responseStartedAt = null, completedResponse = elapsed?.let { ResponseTiming(turnId, it) })
+                }
+            }
             "thread/name/updated" -> {
                 val name = Json.string(params, "name").ifEmpty { Json.string(params, "threadName") }
                 if (name.isNotEmpty()) {
@@ -427,16 +452,30 @@ class ChatViewModel(
         }
         val updated = timeline.accept(event.method, params)
         if (updated || event.method.startsWith("turn/") || event.method == "thread/tokenUsage/updated") {
-            scheduleTimeline()
+            if (event.method == "turn/completed" || event.method == "turn/started") flushTimeline() else scheduleTimeline()
             cacheChanged()
         }
         if (event.method == "turn/completed") refresh()
     }
 
+    private fun firstText(turnId: String, itemId: String): Boolean {
+        if (firstTextTurn != turnId) {
+            firstTextTurn = turnId
+            firstTextItems.clear()
+        }
+        return firstTextItems.add(itemId)
+    }
+
+    private fun flushTimeline() {
+        renderJob?.cancel()
+        renderJob = null
+        publishTimeline()
+    }
+
     private fun scheduleTimeline() {
         if (renderJob?.isActive == true) return
         renderJob = viewModelScope.launch {
-            delay(96)
+            delay(48)
             publishTimeline()
         }
     }
@@ -446,6 +485,9 @@ class ChatViewModel(
         updateDiff(view)
         mutableState.update { state ->
             state.copy(rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
+                responseStartedAt = state.responseStartedAt.takeUnless {
+                    state.activeTurn.isNotEmpty() && view.activeTurn().isEmpty() && !state.composer.sending
+                },
                 latestStatus = view.latestStatus(), diff = view.diff(), latestRequestTokens = view.latestRequestTokens(),
                 contextWindow = view.contextWindow(), history = state.history.copy(loaded = loaded ?: state.history.loaded,
                     canLoadEarlier = history.canLoadEarlier, hasGap = history.hasGap, error = error ?: state.history.error))
@@ -482,6 +524,8 @@ class ChatViewModel(
         historyJob?.cancel()
         historyJob = null
         renderJob?.cancel()
+        firstTextItems.clear()
+        firstTextTurn = ""
         refreshAgain = false
         timeline.clear()
         history.reset()
@@ -490,6 +534,7 @@ class ChatViewModel(
         cacheDirty = false
         cache?.remove(cacheRecord)
         mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null,
+            responseStartedAt = null, completedResponse = null, completedThinking = null,
             composer = it.composer.copy(sending = false, upload = null, preparing = false),
             models = it.models.copy(loading = false), queue = it.queue.copy(loading = false, actionInProgress = null), output = null) }
         queueJob?.cancel()
@@ -730,6 +775,7 @@ class ChatViewModel(
                 if (serviceTier != null) args.put("serviceTier", serviceTier)
                 setUploadProgress(null)
                 val revision = timeline.revision()
+                if (mode == SendMode.START) mutableState.update { it.copy(responseStartedAt = SystemClock.elapsedRealtime()) }
                 val response = repository.call(method, args)
                 consumed = true
                 if (requestGeneration != generation) return@launch
@@ -756,7 +802,10 @@ class ChatViewModel(
                 if (!consumed && ids.isNotEmpty()) AttachmentTransfer.release(main, wire, ids)
                 if (requestGeneration == generation) {
                     editComposer { it.copy(sending = false, upload = null) }
-                    mutableState.update { it.copy(answeringQuestion = null) }
+                    mutableState.update {
+                        it.copy(answeringQuestion = null, responseStartedAt =
+                            if (!consumed && mode == SendMode.START && timeline.activeTurn().isEmpty()) null else it.responseStartedAt)
+                    }
                 }
             }
         }
@@ -798,7 +847,7 @@ class ChatViewModel(
         val truncated = if (item.clipped()) "\n\n… 单项内容达到手机显示上限" else ""
         val canFetch = supports("thread/items/read") && item.turnId().isNotEmpty() && repository.synchronization.value.ready
         val fetch = canFetch && (item.outputDeferred() || (item.clipped() && item.fromHistory()))
-        mutableState.update { it.copy(output = OutputUiState(itemId, item.title(), item.text() + truncated, loading = fetch)) }
+        mutableState.update { it.copy(output = OutputUiState(itemId, item.title(), item.text() + truncated, loading = fetch, markdown = item.type() == "agentMessage")) }
         if (!fetch) return
         val requestGeneration = generation
         outputJob = viewModelScope.launch {
@@ -815,7 +864,7 @@ class ChatViewModel(
                 }
                 val loaded = timeline.renderedItem(itemId) ?: return@launch
                 val suffix = if (loaded.clipped()) "\n\n… 单项内容达到手机显示上限" else ""
-                mutableState.update { it.copy(output = OutputUiState(itemId, loaded.title(), loaded.text() + suffix)) }
+                mutableState.update { it.copy(output = OutputUiState(itemId, loaded.title(), loaded.text() + suffix, markdown = loaded.type() == "agentMessage")) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (requestGeneration == generation) mutableState.update { it.copy(output = it.output?.copy(loading = false, error = failure.message.orEmpty())) }

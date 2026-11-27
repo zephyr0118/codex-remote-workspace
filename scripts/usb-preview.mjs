@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, realpath, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as reservePort } from "node:net";
 import { tmpdir } from "node:os";
@@ -29,6 +29,14 @@ const home = join(directory, "codex-home");
 const desktopPairing = join(home, "desktop-pairing.json");
 const phonePairing = join(directory, "phone-pairing.json");
 for (const folder of [workspaces, sandboxProject, extraProject, home]) await mkdir(folder);
+if (chatShowcase) {
+  const git = (...args) => execFileSync("git", ["-C", sandboxProject, "-c", "core.hooksPath=NUL", ...args], { stdio: "ignore" });
+  await mkdir(join(sandboxProject, "src"));
+  await writeFile(join(sandboxProject, "src", "Demo.kt"), 'val mode = "legacy"\n');
+  git("init", "--quiet");
+  git("add", "--", "src/Demo.kt");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "--quiet", "-m", "Seed emulator fixture");
+}
 const image = process.env.CODEX_REMOTE_PREVIEW_IMAGE ? join(sandboxProject, "large-preview.png") : "";
 if (image) await copyFile(process.env.CODEX_REMOTE_PREVIEW_IMAGE, image);
 
@@ -49,6 +57,7 @@ async function respond(req, res) {
   const send = (type, fields) => res.write(format(type, fields));
   let prompt = "";
   let serviceTier;
+  let patchApplied = false;
   if (image || chatShowcase) {
     const chunks = [];
     let input;
@@ -59,6 +68,21 @@ async function respond(req, res) {
     const user = Array.isArray(input) ? input.findLastIndex((entry) => entry.role === "user") : -1;
     const userParts = user >= 0 && Array.isArray(input[user].content) ? input[user].content : [];
     prompt = userParts.map((part) => part.text ?? "").join("\n").trim();
+    if (chatShowcase && prompt === "preview-diff") {
+      patchApplied = input.slice(user + 1).some((entry) => entry.call_id?.startsWith("call_demo_patch_"));
+      if (!patchApplied) {
+        const change = "*** Begin Patch\n*** Update File: src/Demo.kt\n@@\n-val mode = \"legacy\"\n+val mode = \"modern\"\n*** End Patch";
+        const call = { id: "ctc_" + randomUUID(), type: "custom_tool_call", call_id: "call_demo_patch_" + randomUUID(),
+          name: "apply_patch", input: change, status: "completed" };
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        send("response.created", { response });
+        send("response.output_item.added", { output_index: 0, item: { ...call, input: "", status: "in_progress" } });
+        send("response.custom_tool_call_input.delta", { item_id: call.id, output_index: 0, delta: change });
+        send("response.output_item.done", { output_index: 0, item: call });
+        res.end(format("response.completed", { response: { ...response, status: "completed", output: [call] } }));
+        return;
+      }
+    }
     if (image && userParts.some((part) => part.text?.trim() === "preview-image") &&
         !input.slice(user + 1).some((entry) => entry.name === "view_image" || entry.call_id?.startsWith("call_preview_"))) {
       const args = JSON.stringify({ path: image });
@@ -76,7 +100,11 @@ async function respond(req, res) {
   const content = { type: "output_text", text: "", annotations: [] };
   const longReply = chatShowcase && prompt === "preview-markdown";
   const speedProbe = chatShowcase && prompt === "preview-speed";
-  const chunks = longReply ? markdownDemoChunks() : speedProbe ? [
+  const patchSaved = patchApplied && (await readFile(join(sandboxProject, "src", "Demo.kt"), "utf8")).includes('"modern"');
+  const chunks = longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
+    "检查 `src/Demo.kt:1` 的文件变更。\n\n",
+    "补丁验收完成。",
+  ] : ["示例补丁未写入，请检查测试环境的工作区权限。"]) : speedProbe ? [
     `验收：${serviceTier === "priority" ? "Fast" : serviceTier == null ? "标准" : "未知档位"}。`,
   ] : [
     "USB 预览已连通。\n\n",
@@ -87,7 +115,7 @@ async function respond(req, res) {
   send("response.created", { response });
   send("response.output_item.added", { output_index: 0, item });
   send("response.content_part.added", { output_index: 0, content_index: 0, item_id: item.id, part: content });
-  const interval = longReply ? 18 : 250;
+  const interval = longReply ? 24 : 250;
   const timers = chunks.map((delta, index) => setTimeout(() =>
     send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: item.id, delta }),
     interval * (index + 1)));
@@ -111,7 +139,8 @@ function markdownDemoChunks() {
   const fence = String.fromCharCode(96).repeat(3);
   const sample = [
     "# 远程工作台排版验证",
-    "> 这段内容由本地验收脚本生成，用于检查流式渲染、滚动和复制。",
+    "> [!TIP]\n> 这段内容由本地验收脚本生成，用于检查流式渲染、滚动和复制。",
+    [fence + "kotlin", ...Array.from({ length: 34 }, (_, index) => `val previewLine${index + 1} = "fixture"`), fence].join("\n"),
     "- [x] 查看实时 Markdown",
     "- [ ] 检查横向滚动",
     "## 构建输出",
@@ -172,6 +201,7 @@ try {
   const modelPort = await listen(model);
   await writeFile(join(home, "config.toml"), `model_provider = "local_preview"
 model = "${chatShowcase ? 'gpt-6.2-sol' : 'preview'}"
+${chatShowcase ? 'sandbox_mode = "workspace-write"\napproval_policy = "never"\n[windows]\nsandbox = "unelevated"' : ''}
 [model_providers.local_preview]
 name = "USB preview fixture"
 base_url = "http://127.0.0.1:${modelPort}/v1"
@@ -225,7 +255,8 @@ stream_max_retries = 0
   const { project } = await native("project/create", {
     name: "USB 示例项目", roots: [{ path: sandboxProject }], idempotencyKey: randomUUID(),
   });
-  const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject });
+  const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject,
+    ...(chatShowcase ? { sandbox: "workspace-write", approvalPolicy: "never" } : {}) });
   await native("turn/start", { threadId: thread.id, input: [{ type: "text", text: "检查 USB 预览连接" }] });
   if (!emulatorLan) {
     execFileSync(adb, ["reverse", "--no-rebind", `tcp:${port}`, `tcp:${port}`], { stdio: "inherit" });
@@ -240,7 +271,7 @@ stream_max_retries = 0
   console.log(`${emulatorLan ? "模拟器局域网" : "USB"}预览已就绪 · ${phoneAddress}`);
   console.log(`测试配对文件  ${phonePairing}`);
   console.log(`手机端可浏览 Workspaces，并选取 SecondProject 或新建子文件夹。`);
-  if (chatShowcase) console.log("在样例会话发送 preview-markdown，检查长回复中的代码块、表格和流式滚动。");
+  if (chatShowcase) console.log("在样例会话发送 preview-markdown，检查长回复中的代码块、表格和流式滚动。发送 preview-diff 检查示例 Git 补丁。");
   console.log(`桌面选择器测试目录  ${extraProject}`);
   console.log(process.argv.includes("--no-qr")
     ? "在 Android 远程工作台粘贴或导入测试配对信息。结束时输入 q 或按 Ctrl+C。"

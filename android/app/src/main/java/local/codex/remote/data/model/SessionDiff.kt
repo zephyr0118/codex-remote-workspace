@@ -4,9 +4,20 @@ import java.io.ByteArrayOutputStream
 import local.codex.remote.Timeline
 
 enum class PatchLine { DEFAULT, ADD, DELETE, HUNK }
+enum class DiffStatus(val label: String) { ADDED("A"), MODIFIED("M"), DELETED("D"), RENAMED("R") }
+
+data class PatchRow(
+    val text: String,
+    val kind: PatchLine,
+    val oldLine: Long? = null,
+    val newLine: Long? = null,
+    val changedWords: IntRange? = null,
+)
 data class DiffFile(val path: String, val patch: String, val lines: List<PatchLine>) {
     val added = lines.count { it == PatchLine.ADD }
     val removed = lines.count { it == PatchLine.DELETE }
+    val status = diffStatus(patch)
+    val displayRows = patchRows(patch, lines)
 }
 data class DiffDocument(val patch: String, val files: List<DiffFile>) {
     val added = files.sumOf { it.added }
@@ -97,6 +108,69 @@ private fun classifyPatch(source: String): List<PatchLine> {
             else -> PatchLine.DEFAULT
         }
     }.toList()
+}
+
+private fun diffStatus(patch: String): DiffStatus {
+    val headers = patch.lineSequence().takeWhile { !it.startsWith("@@") }.toList()
+    return when {
+        headers.any { it.startsWith("rename from ") || it.startsWith("rename to ") } -> DiffStatus.RENAMED
+        headers.any { it.startsWith("new file mode ") || it == "--- /dev/null" } -> DiffStatus.ADDED
+        headers.any { it.startsWith("deleted file mode ") || it == "+++ /dev/null" } -> DiffStatus.DELETED
+        else -> DiffStatus.MODIFIED
+    }
+}
+
+private val hunkLineNumbers = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@.*""")
+
+internal fun patchRows(source: String, kinds: List<PatchLine>): List<PatchRow> {
+    var oldLine: Long? = null
+    var newLine: Long? = null
+    val output = source.lineSequence().mapIndexed { index, text ->
+        val kind = kinds.getOrElse(index) { PatchLine.DEFAULT }
+        if (kind == PatchLine.HUNK) {
+            val numbers = hunkLineNumbers.matchEntire(text)
+            oldLine = numbers?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it <= Int.MAX_VALUE }
+            newLine = numbers?.groupValues?.get(2)?.toLongOrNull()?.takeIf { it <= Int.MAX_VALUE }
+        }
+        val context = kind == PatchLine.DEFAULT && text.startsWith(' ')
+        val before = oldLine.takeIf { context || kind == PatchLine.DELETE }
+        val after = newLine.takeIf { context || kind == PatchLine.ADD }
+        if (before != null) oldLine = before + 1
+        if (after != null) newLine = after + 1
+        PatchRow(text, kind, before, after)
+    }.toMutableList()
+    var i = 0
+    while (i < output.size) {
+        if (output[i].kind != PatchLine.DELETE) { i++; continue }
+        val deletion = i
+        while (i < output.size && output[i].kind == PatchLine.DELETE) i++
+        val addition = i
+        while (i < output.size && output[i].kind == PatchLine.ADD) i++
+        repeat(minOf(addition - deletion, i - addition)) { offset ->
+            val removed = output[deletion + offset]
+            val inserted = output[addition + offset]
+            val (before, after) = changedWords(removed.text.drop(1), inserted.text.drop(1))
+            output[deletion + offset] = removed.copy(changedWords = before?.let { (it.first + 1)..(it.last + 1) })
+            output[addition + offset] = inserted.copy(changedWords = after?.let { (it.first + 1)..(it.last + 1) })
+        }
+    }
+    return output
+}
+
+internal fun changedWords(before: String, after: String): Pair<IntRange?, IntRange?> {
+    if (before == after) return null to null
+    val prefix = before.commonPrefixWith(after).length
+    val suffix = before.substring(prefix).commonSuffixWith(after.substring(prefix)).length
+    fun words(text: String): IntRange? {
+        var start = prefix
+        var end = text.length - suffix
+        if (start == end) return null
+        fun word(index: Int) = text.getOrNull(index)?.let { it.isLetterOrDigit() || it == '_' } == true
+        while (word(start) && word(start - 1)) start--
+        while (word(end) && word(end - 1)) end++
+        return start until end
+    }
+    return words(before) to words(after)
 }
 
 private fun patchPath(lines: List<String>): String {

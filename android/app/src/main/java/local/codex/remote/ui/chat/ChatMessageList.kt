@@ -2,13 +2,16 @@ package local.codex.remote.ui.chat
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Restore
@@ -87,12 +91,15 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import local.codex.remote.ConversationQuestions
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.components.SelectableMarkdownBlock
+import local.codex.remote.ui.components.SelectableMarkdownReply
 import local.codex.remote.ui.components.StreamPulse
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -127,6 +134,8 @@ internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<Conversat
         else groupKey(row).takeIf(emitted::add)?.let { key -> ConversationEntry.Group(key, activities.getValue(key)) }
     }
 }
+
+private data class ReadingAnchor(val key: String, val scrollOffset: Int)
 
 private data class QuestionKey(val item: String, val index: Int, val title: String)
 private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
@@ -179,18 +188,41 @@ fun ChatMessageList(
     var focusedActivity by remember { mutableStateOf<String?>(null) }
     var pendingQuestion by remember { mutableStateOf<QuestionTarget?>(null) }
     val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" }
+    val thinking = state.responseStartedAt != null &&
+        (state.activeTurn.isEmpty() || state.rows.none { it.turnId() == state.activeTurn &&
+            it.type() == "agentMessage" && it.text().isNotBlank() })
     val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
     var seenReply by rememberSaveable(state.threadId) { mutableStateOf(replyMark) }
+    var jumpRequested by remember { mutableStateOf(false) }
+    var readingAnchor by remember { mutableStateOf<ReadingAnchor?>(null) }
+    var observedHistoryLoad by remember { mutableStateOf(false) }
+    val tailRevision by rememberUpdatedState(Triple(listItems, thinking, replyMark))
+
+    fun loadEarlier() {
+        following = false
+        observedHistoryLoad = false
+        readingAnchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "chat-history" }
+            ?.let { ReadingAnchor(it.key as String, -it.offset) }
+        actions.onLoadEarlier()
+    }
+
+    fun completedUsage(row: Timeline.RenderRow): String {
+        if (row.id() != latestReply?.id() || row.turnId() != state.latestTurn || row.turnId() == state.activeTurn) return ""
+        return listOfNotNull(
+            state.completedResponse?.takeIf { it.turnId == row.turnId() }?.let { "用时 ${it.elapsedSeconds}s" },
+            state.latestRequestTokens.takeIf { it > 0 }?.let { "$it Token" },
+        ).joinToString(" · ")
+    }
 
     LaunchedEffect(markdown) {
-        snapshotFlow { markdownRequests }.collect { requests ->
+        snapshotFlow { markdownRequests }.conflate().collect { requests ->
             requests.forEach { prepareReply(it) }
         }
     }
     LaunchedEffect(list) {
         list.interactionSource.interactions.collect { interaction ->
             when (interaction) {
-                is DragInteraction.Start -> { dragging = true; hasDragged = true; following = false }
+                is DragInteraction.Start -> { dragging = true; hasDragged = true; following = false; jumpRequested = false }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
                 else -> Unit
             }
@@ -204,11 +236,30 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(listItems, following, focusRowId) {
-        if (following && listItems.isNotEmpty() && !dragging && focusRowId == null) {
-            withFrameNanos { }
-            list.moveToEnd(listItems.size)
-            seenReply = replyMark
+    LaunchedEffect(list, following, focusRowId, dragging) {
+        if (following && !dragging && focusRowId == null) {
+            snapshotFlow { tailRevision }.conflate().collect { (_, _, mark) ->
+                withFrameNanos { }
+                if (list.layoutInfo.totalItemsCount > 1) list.moveToEnd()
+                seenReply = mark
+            }
+        }
+    }
+    LaunchedEffect(jumpRequested) {
+        if (jumpRequested) {
+            val tail = list.layoutInfo.totalItemsCount - 1
+            if (tail > 0) list.animateScrollToItem(tail)
+            following = true
+            jumpRequested = false
+        }
+    }
+    LaunchedEffect(state.history.loading, listItems) {
+        val anchor = readingAnchor ?: return@LaunchedEffect
+        if (state.history.loading) observedHistoryLoad = true
+        if (!state.history.loading && observedHistoryLoad) {
+            readingAnchor = null
+            val index = listItems.indexOfFirst { it.key == anchor.key }
+            if (index >= 0) list.requestScrollToItem(index + 1, anchor.scrollOffset)
         }
     }
     LaunchedEffect(focusRowId, entries, listItems) {
@@ -236,24 +287,19 @@ fun ChatMessageList(
     Box(modifier.fillMaxSize()) {
         PullToRefreshBox(isRefreshing = state.history.loading && state.history.loaded,
             onRefresh = {
-                if (state.history.canLoadEarlier) {
-                    following = false
-                    actions.onLoadEarlier()
-                } else actions.onRetryHistory()
+                if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = CodexSpacing.comfortable),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 item(key = "chat-history") {
-                    EarlierMessages(state.history, actions.copy(onLoadEarlier = {
-                        following = false
-                        actions.onLoadEarlier()
-                    }))
+                    EarlierMessages(state.history, actions.copy(onLoadEarlier = ::loadEarlier))
                 }
                 items(listItems, key = { it.key }, contentType = { it.contentType }) { item ->
                     when (item) {
                         is ConversationListItem.Block -> SelectableMarkdownBlock(item.value, item.partial)
+                        is ConversationListItem.ReplyContent -> SelectableMarkdownReply(item.value, item.partial)
                         is ConversationListItem.AwaitingReply -> {
                             if (item.request.rowId !in runningReplies) {
                                 LaunchedEffect(markdown, item.request) { prepareReply(item.request) }
@@ -263,15 +309,15 @@ fun ChatMessageList(
                         is ConversationListItem.ReplyFooter -> {
                             val row = item.row
                             Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                                if (item.streaming) StreamPulse(Modifier.padding(vertical = CodexSpacing.grid))
                                 AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
-                                    "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers) { question, option ->
+                                    "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers, completedUsage(row)) { question, option ->
                                     pendingQuestion = QuestionTarget(row.id(), question, option)
                                 }
                             }
                         }
                         is ConversationListItem.Original -> when (val entry = item.entry) {
-                            is ConversationEntry.Group -> TimelineActivityGroup(entry.rows, state.activeTurn, actions, focusedActivity)
+                            is ConversationEntry.Group -> TimelineActivityGroup(entry.rows, state.activeTurn, actions, focusedActivity,
+                                state.responseStartedAt, state.completedThinking)
                             is ConversationEntry.Message -> {
                                 val row = entry.row
                                 if (row.type() == "userMessage") UserBubble(row, actions)
@@ -279,7 +325,7 @@ fun ChatMessageList(
                                     val streaming = row.isStreamingReply(state.activeTurn)
                                     if (!row.questionFallback() && (row.text().isNotBlank() || streaming)) MarkdownRenderer(row.text(), streaming)
                                     AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
-                                        "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers) { question, option ->
+                                        "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers, completedUsage(row)) { question, option ->
                                         pendingQuestion = QuestionTarget(row.id(), question, option)
                                     }
                                 }
@@ -287,13 +333,17 @@ fun ChatMessageList(
                         }
                     }
                 }
+                if (thinking) item("chat-thinking") {
+                    val reasoning = state.rows.lastOrNull { it.turnId() == state.activeTurn && it.type() == "reasoning" }
+                    ThinkingStatus(checkNotNull(state.responseStartedAt), reasoning?.text().orEmpty())
+                }
             }
         }
-        if (entries.isEmpty() && state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
+        if (entries.isEmpty() && !thinking && state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
             Text("开始和 Codex 对话", Modifier.align(Alignment.Center), style = CodexTypography.bodyDefault, color = colors.textSecondary)
         }
         if (!following && !nearEnd && entries.isNotEmpty()) {
-            Surface(onClick = { following = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
+            Surface(onClick = { jumpRequested = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
                 color = colors.surfaceBase, contentColor = colors.accentPrimary, shape = CodexShapes.pill,
                 shadowElevation = 3.dp, border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
                 Row(Modifier.heightIn(min = 44.dp).padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
@@ -315,12 +365,36 @@ private fun LazyListState.nearEnd(threshold: Int): Boolean {
     return visible.index == layoutInfo.totalItemsCount - 1 && visible.offset + visible.size <= layoutInfo.viewportEndOffset + threshold
 }
 
-private suspend fun LazyListState.moveToEnd(index: Int) {
+private suspend fun LazyListState.moveToEnd() {
+    val index = layoutInfo.totalItemsCount - 1
     if (layoutInfo.visibleItemsInfo.lastOrNull()?.index != index) scrollToItem(index)
     val viewport = layoutInfo
     val tail = viewport.visibleItemsInfo.lastOrNull()?.takeIf { it.index == index } ?: return
-    val remaining = tail.offset + tail.size - viewport.viewportEndOffset
-    if (remaining > 0) scrollBy(remaining.toFloat())
+    val remaining = tail.offset + tail.size + viewport.afterContentPadding - viewport.viewportEndOffset
+    when {
+        remaining in 1..160 -> animateScrollBy(remaining.toFloat(), tween(durationMillis = 116))
+        remaining > 160 -> scrollBy(remaining.toFloat())
+    }
+}
+
+@Composable
+private fun ThinkingStatus(started: Long, reasoning: String) {
+    val colors = CodexTheme.colors
+    val elapsed by produceState(0L, started) {
+        while (true) {
+            value = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0) / 1_000
+            delay(250)
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = CodexSpacing.small),
+        verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+            StreamPulse()
+            Text("正在思考 · ${elapsed}s", style = CodexTypography.captionMeta, color = colors.textSecondary)
+        }
+        if (reasoning.isNotBlank()) Text(reasoning.takeLast(500).lineSequence().toList().takeLast(3).joinToString("\n"),
+            style = CodexTypography.bodyDefault, color = colors.textSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable
@@ -409,11 +483,14 @@ private fun AssistantReplyFooter(
     idle: Boolean,
     actions: ChatMessageActions,
     answers: Set<QuestionKey>,
+    usage: String,
     openQuestion: (ConversationQuestions.Question, String?) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val colors = CodexTheme.colors
+    var copied by remember(row.id()) { mutableStateOf(0) }
+    LaunchedEffect(copied) { if (copied > 0) { delay(1_400); copied = 0 } }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
         row.questions().forEach { question ->
             val answered = QuestionKey(row.id(), question.index(), question.title()) in answers
@@ -434,13 +511,18 @@ private fun AssistantReplyFooter(
                 }
             }
         }
-        if (row.outputDeferred() || row.clipped()) TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整回复") }
+        if (row.outputDeferred() || row.clipped() || row.settled() && row.text().length > 6_000) {
+            TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整回复") }
+        }
         AnimatedVisibility(row.settled() && row.text().isNotBlank(), enter = fadeIn()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
                     clipboard.setText(AnnotatedString(row.text()))
                     haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                }) { Icon(Icons.Rounded.ContentCopy, "复制全文", Modifier.size(18.dp), tint = colors.textSecondary) }
+                    copied++
+                }) { Icon(if (copied > 0) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    if (copied > 0) "已复制" else "复制全文", Modifier.size(18.dp),
+                    tint = if (copied > 0) colors.statusOnline else colors.textSecondary) }
                 TextButton(onClick = { actions.onQuote(row.text()) }) {
                     Icon(Icons.AutoMirrored.Rounded.Reply, null, Modifier.size(18.dp), tint = colors.textSecondary)
                     Text("回复", color = colors.textSecondary, modifier = Modifier.padding(start = CodexSpacing.grid))
@@ -459,6 +541,9 @@ private fun AssistantReplyFooter(
                     }
                 }
             }
+        }
+        if (usage.isNotBlank() && row.settled()) {
+            Text(usage, style = CodexTypography.captionMeta, color = colors.textSecondary)
         }
     }
 }
