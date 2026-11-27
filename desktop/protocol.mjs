@@ -93,9 +93,15 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   let stopped = false;
   let delay = 250;
   let attempts = 0;
+  let phase = "connecting";
+  let code;
+  let lastHeartbeat = 0;
 
-  function report(phase, code) {
-    try { onConnection({ phase, reconnects: attempts - 1, code }); } catch {}
+  function report(next, observed) {
+    phase = next === "closed" ? "offline" : next;
+    if (next === "closed") code = observed;
+    if (next === "ready") code = undefined;
+    try { onConnection({ phase: next, reconnects: attempts - 1, code: observed }); } catch {}
   }
 
   function retire(attempt, code, reason, observedCode = code) {
@@ -158,6 +164,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
             attempt.ready = true;
             attempt.heartbeat = frame.heartbeat === true;
             attempt.received = attempt.lastCheck = attempt.lastPing = Date.now();
+            lastHeartbeat = attempt.received;
             delay = 250;
             clearTimeout(attempt.handshake);
             attempt.watchdog = setInterval(() => watchdog(attempt), watchdogCadence);
@@ -168,9 +175,11 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
         }
         if (frame.type === "peer" && typeof frame.online === "boolean") {
           attempt.peer = frame.online;
+          attempt.phoneCount = !attempt.peer ? 0 : Number.isInteger(frame.count) && frame.count >= 1 && frame.count <= 4 ? frame.count : 1;
           onPeer(attempt.peer);
         } else if (typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
-        else if (frame.type !== "pong" || !attempt.heartbeat) return;
+        else if (frame.type === "pong" && attempt.heartbeat) lastHeartbeat = Date.now();
+        else return;
         attempt.received = Date.now();
         attempt.resumeDeadline = 0;
       } catch {}
@@ -201,6 +210,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
 
   start();
   return {
+    status() { return { phase, code, lastHeartbeat, phoneCount: active?.phoneCount ?? 0 }; },
     deliver(message, { gzip = false } = {}) {
       const attempt = active;
       // A request can arrive before the relay's presence update reaches this socket.

@@ -39,3 +39,14 @@ $shortcut.WorkingDirectory = $project
 $shortcut.Description = '在电脑上显示远程工作台的手机配对码'
 $shortcut.Save()
 Get-Item -LiteralPath $shortcutPath
+
+$trayPath = Join-Path $PSScriptRoot 'Codex-Remote-Tray.ps1'
+if (!(Test-Path -LiteralPath $trayPath -PathType Leaf)) { throw 'Codex-Remote-Tray.ps1 is missing from this clone.' }
+$trayShortcutPath = Join-Path $directory 'Codex 远程工作台托盘.lnk'
+$trayShortcut = $shell.CreateShortcut($trayShortcutPath)
+$trayShortcut.TargetPath = (Join-Path $PSHOME 'pwsh.exe')
+$trayShortcut.Arguments = '-NoProfile -WindowStyle Hidden -File "{0}" -PythonwPath "{1}"' -f $trayPath, $interpreter
+$trayShortcut.WorkingDirectory = $project
+$trayShortcut.Description = '查看远程工作台状态、显示手机配对码并打开日志'
+$trayShortcut.Save()
+Get-Item -LiteralPath $trayShortcutPath

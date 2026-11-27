@@ -46,6 +46,16 @@ def pairing_payload(path, allow_preview=False):
         raise ValueError("Invalid pairing endpoint")
     if local_lan:
         details["lanMode"] = True
+    fallback = stored.get("fallbackUrl")
+    if fallback:
+        secondary = urlsplit(fallback)
+        if (not local_lan or secondary.scheme != "wss" or not secondary.hostname or secondary.username is not None
+                or secondary.query or secondary.fragment or secondary.path not in ("", "/", "/v1/phone")):
+            raise ValueError("Invalid fallback endpoint")
+        details["fallbackUrl"] = fallback
+    name = stored.get("name")
+    if isinstance(name, str) and name.strip():
+        details["name"] = name.strip()[:64]
     return QR_PREFIX + json.dumps(details, separators=(",", ":")), f"{address.scheme}://{address.netloc}"
 
 
@@ -67,11 +77,13 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--preview-file", type=Path)
-    preview = parser.parse_args().preview_file
+    parser.add_argument("--pairing-file", type=Path)
+    args = parser.parse_args()
+    preview = args.preview_file
     window = tk.Tk()
     window.withdraw()
     try:
-        path = preview if preview is not None else pairing_file(Path(os.environ["LOCALAPPDATA"]))
+        path = preview or args.pairing_file or pairing_file(Path(os.environ["LOCALAPPDATA"]))
         payload, endpoint = pairing_payload(path, allow_preview=preview is not None)
     except FileNotFoundError:
         messagebox.showerror("手机扫码配对", "找不到本机的手机配对资料。", parent=window)

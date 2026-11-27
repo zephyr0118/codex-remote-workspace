@@ -3,7 +3,7 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     & go.exe build -trimpath -ldflags '-s -w' -o 'codex-remote-launcher.exe' 'launcher.go'
     if ($LASTEXITCODE) { throw 'The Windows launcher build failed.' }
-    foreach ($script in 'bridge.mjs','bridge-logger.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs') {
+    foreach ($script in 'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs') {
         & node.exe --check $script
         if ($LASTEXITCODE) { throw "The bridge syntax check failed for $script." }
     }

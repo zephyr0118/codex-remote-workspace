@@ -727,6 +727,13 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         return Json.first(Json.string(value, "name"), Json.first(Json.string(value, "preview"), "未命名会话"));
     }
 
+    String notificationThreadTitle(String thread) {
+        JSONObject record = threadRecord(Json.of("id", thread), isArchived(thread));
+        DesktopSidebar.Thread leaf = desktopSidebar == null ? null : desktopSidebar.thread(thread);
+        return Json.first(Json.string(record, "name"),
+            Json.first(leaf == null ? "" : leaf.label(), threadName(record)));
+    }
+
     String projectName(JSONObject thread) {
         String id = Json.string(thread, "projectId");
         JSONObject project = projects.get(id);

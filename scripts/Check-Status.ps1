@@ -21,7 +21,7 @@ $rpcMethods = @{
     threadSection = 'list,create,update'
     thread = 'list,search,read,turns/list,items/list,items/read,timeline/list,resume,fork,revert,name/set,archive,unarchive,section/move,metadata/update,compact/start,goal/get,goal/set,goal/clear,queue/list,queue/delete,queue/reorder,queue/start,start,queue/add,queue/update,section/list'
     turn = 'interrupt,start,steer'
-    remote = 'project/create,queue,thread/pin,attachment/start,attachment/chunk,attachment/cancel,image/read,image/info,image/chunk,pending/list,pending/respond,sidebar/get,status,sync,fs/list,project/createFromPath'
+    remote = 'project/create,queue,thread/pin,attachment/start,attachment/chunk,attachment/cancel,image/read,image/info,image/chunk,pending/list,pending/respond,sidebar/get,status,sync,fs/list,project/createFromPath,project/files,project/file/read,project/git/status,project/git/diff'
     review = 'start'
 }
 $knownMethods = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -179,9 +179,15 @@ try {
 } catch {}
 
 $relayStatus = if ($relayUri) { Get-RelayHealth $relayUri } else { 'skipped due to pairing file' }
+$backup = $null
+if ($pairingStatus -eq 'valid' -and $config.fallbackRelayUrl) {
+    $backupUri = Read-RelayUri $config.fallbackRelayUrl
+    $backup = if ($backupUri -and $backupUri.Scheme -eq 'wss') { Get-RelayHealth $backupUri } else { 'invalid pairing address' }
+}
 $lockStatus = Get-BridgeLockStatus (Join-Path ([IO.Path]::GetDirectoryName($configFullPath)) 'desktop-owner.lock')
 Write-Output ('{0,-20}{1}' -f 'Pairing file', $pairingStatus)
 Write-Output ('{0,-20}{1}' -f 'Relay /healthz', $relayStatus)
+if ($backup) { Write-Output ('{0,-20}{1}' -f 'Backup /healthz', $backup) }
 Write-Output ('{0,-20}{1}' -f 'Bridge owner', $lockStatus)
 Write-Output ('{0,-20}{1}' -f 'Codex executable', $registeredCodex)
 Write-Output ('{0,-20}{1}' -f 'Codex version', $codexVersion)

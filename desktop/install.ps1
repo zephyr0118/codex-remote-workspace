@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
-$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
+$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 foreach ($name in $bundle) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "The Windows release is missing $name." }
 }
@@ -26,7 +26,11 @@ const folder = dirname(process.argv[1]);
 const settings = JSON.parse(Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8'));
 try {
   const { serviceUrl } = await import(pathToFileURL(join(folder, 'protocol.mjs')));
-  serviceUrl(settings.relayUrl);
+  const primary = serviceUrl(settings.relayUrl);
+  if (settings.fallbackRelayUrl !== undefined) {
+    const fallback = serviceUrl(settings.fallbackRelayUrl);
+    if (primary.protocol !== 'ws:' || fallback.protocol !== 'wss:') throw new Error('Expected LAN primary and WSS fallback');
+  }
 } catch { process.exit(1); }
 try {
   const { validateWorkspaceRoots } = await import(pathToFileURL(join(folder, 'workspace.mjs')));
@@ -34,6 +38,12 @@ try {
 } catch { process.exitCode = 2; }
 '@
     $validatedFields = @{relayUrl = $pairing.relayUrl}
+    $hasFallback = $null -ne $pairing.PSObject.Properties['fallbackRelayUrl']
+    if ($hasFallback) { $validatedFields.fallbackRelayUrl = $pairing.fallbackRelayUrl }
+    $hasCodexPath = $null -ne $pairing.PSObject.Properties['codexPath']
+    if ($hasCodexPath -and ($pairing.codexPath -isnot [string] -or ![IO.Path]::IsPathRooted($pairing.codexPath) -or
+        !(Test-Path -LiteralPath $pairing.codexPath -PathType Leaf) -or $pairing.codexPath -notmatch '\.exe$' -or
+        [IO.Path]::GetFileName($pairing.codexPath) -eq 'codex-remote-launcher.exe')) { throw 'Invalid Codex executable path' }
     $hasWorkspaceRoots = $null -ne $pairing.PSObject.Properties['workspaceRoots']
     if ($hasWorkspaceRoots) { $validatedFields.workspaceRoots = $pairing.workspaceRoots }
     $encodedFields = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($validatedFields | ConvertTo-Json -Compress -Depth 3)))
@@ -61,6 +71,8 @@ if ($PSScriptRoot -ne $destination) {
 $settings = @{relayUrl = $pairing.relayUrl; token = $pairing.token; key = $pairing.key}
 if ($pairing.lanMode -is [bool] -and $pairing.lanMode) { $settings.lanMode = $true }
 if ($hasWorkspaceRoots) { $settings.workspaceRoots = $pairing.workspaceRoots }
+if ($hasFallback) { $settings.fallbackRelayUrl = $pairing.fallbackRelayUrl }
+if ($hasCodexPath) { $settings.codexPath = $pairing.codexPath }
 if ($ChainPrevious) { $settings.chainPrevious = $previous }
 [IO.File]::WriteAllText((Join-Path $destination 'desktop-pairing.json'), ($settings | ConvertTo-Json -Compress))
 [IO.File]::WriteAllText((Join-Path $destination 'runtime.json'), (@{nodePath = $node.Source} | ConvertTo-Json -Compress))

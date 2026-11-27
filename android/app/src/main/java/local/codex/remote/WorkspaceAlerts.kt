@@ -140,8 +140,7 @@ internal class WorkspaceAlerts(
     }
 
     private fun notice(channel: String, target: AlertTarget, generic: String, details: String, hideDetails: Boolean): NotificationCompat.Builder {
-        val record = workspace.threadRecord(Json.of("id", target.thread), workspace.isArchived(target.thread))
-        val title = WorkspaceConnection.threadName(record).ifBlank { "Codex" }
+        val title = workspace.notificationThreadTitle(target.thread)
         val public = NotificationCompat.Builder(context, channel)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(generic)

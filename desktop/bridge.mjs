@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
+import { createBridgeStatusWriter } from "./bridge-status.mjs";
 import { createController } from "./controller.mjs";
 import { connectRelay, serviceUrl } from "./protocol.mjs";
 
@@ -237,10 +238,11 @@ function acquire(folder) {
   }
 }
 
-export function wireDesktop(child, { config, lockFolder, streams = process, logger }) {
+export function wireDesktop(child, { config, lockFolder, streams = process, logger, writeStatus }) {
   const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
   const relays = [];
+  let statusTimer;
   let release;
   let desktopExperimental = false;
   let desktopInitialized = false;
@@ -251,6 +253,11 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   let peerOnline = false;
   const onlineRelays = new Map();
   const additions = [];
+
+  function publishStatus(running = true, failure) {
+    if (!writeStatus) return undefined;
+    return writeStatus(relays.map(({ kind, link }) => ({ kind, ...link.status() })), running, failure);
+  }
 
   function flush() {
     if (!atBoundary() || child.stdin.destroyed || finished) return;
@@ -296,7 +303,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
       controller = createController({
         send, deliver: (message, options) => {
           let delivered = false;
-          for (const relay of relays) delivered = relay.deliver(message, options) || delivered;
+          for (const { link } of relays) delivered = link.deliver(message, options) || delivered;
           return delivered;
         }, experimental: desktopExperimental, sidebarHome: codexHome,
         workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc,
@@ -310,17 +317,24 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
         controller.receive(command);
       };
       for (const route of routes) {
-        relays.push(connectRelay(route.config, receive, (online) => {
+        const link = connectRelay(route.config, receive, (online) => {
           onlineRelays.set(route.kind, online);
           const reachable = [...onlineRelays.values()].some(Boolean);
           if (reachable !== peerOnline) logger?.recordBridge(reachable ? "peer_online" : "peer_offline");
           peerOnline = reachable;
           controller.peerChanged(reachable);
-        }, logger?.recordRelay));
+        }, logger?.recordRelay);
+        relays.push({ kind: route.kind, link });
+      }
+      if (writeStatus) {
+        void publishStatus();
+        statusTimer = setInterval(() => { void publishStatus(); }, 2_000);
+        statusTimer.unref();
       }
       logger?.recordBridge("bridge_enabled");
     } catch {
-      for (const relay of relays.splice(0)) relay.close();
+      for (const { link } of relays.splice(0)) link.close();
+      if (release || !lockFolder) void publishStatus(false, "CONFIGURATION");
       controller?.close();
       controller = undefined;
       release?.();
@@ -366,11 +380,13 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   return () => {
     if (finished) return;
     finished = true;
+    clearInterval(statusTimer);
+    const statusFinished = relays.length ? publishStatus(false) : undefined;
     controller?.close();
-    for (const relay of relays.splice(0)) relay.close();
-    if (logger) {
-      logger.recordBridge("bridge_closed");
-      void logger.flush().finally(() => release?.());
+    for (const { link } of relays.splice(0)) link.close();
+    if (logger || statusFinished) {
+      logger?.recordBridge("bridge_closed");
+      void Promise.allSettled([logger?.flush(), statusFinished]).finally(() => release?.());
     } else release?.();
     for (const item of additions.splice(0)) {
       clearTimeout(item.timer);
@@ -395,8 +411,15 @@ function main() {
   const capture = config && args.includes("app-server") && !args.some((arg) => /^(?:ws|wss|unix):\/\//u.test(arg));
   const child = spawn(chained ? previous : real, args, { env, windowsHide: true, stdio: capture ? ["pipe", "pipe", "inherit"] : "inherit" });
   const logDir = process.env.CODEX_REMOTE_LOG_DIR;
-  const logger = capture ? createBridgeLogger({ file: logDir && isAbsolute(logDir) ? join(logDir, "bridge.log") : undefined }) : undefined;
-  const cleanup = capture ? wireDesktop(child, { config, logger, lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")) }) : () => {};
+  const statusFolder = logDir && isAbsolute(logDir) ? logDir
+    : process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "CodexRemotePairing");
+  const logger = capture ? createBridgeLogger({ file: statusFolder ? join(statusFolder, "bridge.log") : undefined }) : undefined;
+  const writeStatus = capture && statusFolder && isAbsolute(statusFolder)
+    ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), { executable: real, pid: process.pid, childPid: child.pid })
+    : undefined;
+  const cleanup = capture ? wireDesktop(child, {
+    config, logger, writeStatus, lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")),
+  }) : () => {};
   if (capture) process.stdout.on("error", () => { cleanup(); child.kill(); });
   child.once("error", (error) => {
     process.stderr.write(`Codex Remote bridge could not start Codex (${error.code ?? "unknown"}).\n`);
