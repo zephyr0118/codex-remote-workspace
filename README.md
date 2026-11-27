@@ -12,7 +12,7 @@
 
 正在进行的分阶段重构以 [全栈诊断规格](docs/CODEX_AUDIT_AND_REBUILD_SPEC.md)、[Android 设计规范](docs/ANDROID_UI_DESIGN_SYSTEM_SPEC.md) 和 [逐阶段执行与验收](docs/CODEX_EXECUTION_PROMPTS.md) 为准。
 
-通过 USB 在 Windows 和 Android 上试用 1.2 的独立预览包，见 [Android 改造和真机复现](docs/mobile-overhaul.md)。
+通过 USB 或 Android 模拟器试用独立预览，见 [Android 改造和本机复现](docs/mobile-overhaul.md)。
 
 ## 从源码部署
 

@@ -1,0 +1,392 @@
+package local.codex.remote.ui.chat
+
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import local.codex.remote.RemoteLink
+import local.codex.remote.SessionThreadActions
+import local.codex.remote.data.model.SessionTab
+import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.ui.home.StatusDot
+import local.codex.remote.ui.theme.CodexShapes
+import local.codex.remote.ui.theme.CodexSpacing
+import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.CodexTypography
+import org.json.JSONObject
+import java.text.NumberFormat
+
+private sealed interface ChatOverlay {
+    data object More : ChatOverlay
+    data object Attach : ChatOverlay
+    data object Models : ChatOverlay
+    data object Queue : ChatOverlay
+    data object Pending : ChatOverlay
+    data object Search : ChatOverlay
+    data object Rename : ChatOverlay
+    data object Project : ChatOverlay
+    data object Section : ChatOverlay
+    data object Goal : ChatOverlay
+    data object Review : ChatOverlay
+    data class Approval(val id: String) : ChatOverlay
+    data class Confirm(val title: String, val body: String, val button: String, val execute: suspend () -> Unit) : ChatOverlay
+}
+
+@Composable
+internal fun ChatScreen(
+    viewModel: ChatViewModel,
+    operations: SessionThreadActions,
+    openRequest: Int,
+    onConsumeRequest: () -> Unit,
+    onBack: () -> Unit,
+    onNewThread: () -> Unit,
+    onOpenThread: (JSONObject) -> Unit,
+    onCamera: () -> Unit,
+    onGallery: () -> Unit,
+    onDocuments: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val colors = CodexTheme.colors
+    val snackbar = remember { SnackbarHostState() }
+    val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    var sheet by remember { mutableStateOf<ChatOverlay?>(null) }
+    var revealRow by remember { mutableStateOf<String?>(null) }
+    var focusComposer by remember { mutableStateOf(false) }
+    val openThread by rememberUpdatedState(onOpenThread)
+    val handleComposerFocus = remember { { focusComposer = false } }
+    val changedFiles = changedFileCount(state)
+    val running = state.activeTurn.isNotEmpty() || state.latestStatus in setOf("active", "inProgress", "in_progress", "running")
+
+    fun openSheet(next: ChatOverlay) {
+        focus.clearFocus()
+        sheet = next
+    }
+
+    fun closeSheet() { sheet = null }
+
+    fun openPending() {
+        val first = state.pending.firstOrNull() ?: return
+        openSheet(if (state.pending.size == 1) ChatOverlay.Approval(first.id) else ChatOverlay.Pending)
+    }
+
+    fun runAction(success: String? = null, execute: suspend () -> Unit) {
+        scope.launch {
+            try {
+                execute()
+                if (success != null) snackbar.showSnackbar(success)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                snackbar.showSnackbar(failure.message?.take(500) ?: "操作未完成。")
+            }
+        }
+    }
+
+    LaunchedEffect(openRequest, state.pending.map { it.id }) {
+        if (openRequest > 0 && state.pending.isNotEmpty()) {
+            openPending()
+            onConsumeRequest()
+        }
+        val current = sheet as? ChatOverlay.Approval
+        if (current != null && state.pending.none { it.id == current.id }) closeSheet()
+    }
+    LaunchedEffect(state.actionError) {
+        if (state.actionError.isNotEmpty() && sheet !is ChatOverlay.Approval) {
+            snackbar.showSnackbar(state.actionError)
+            viewModel.clearActionError()
+        }
+    }
+
+    val messages = remember(viewModel, operations, scope, focus) {
+        val onFork: (String) -> Unit = { turn -> runAction { openThread(operations.fork(turn)) } }
+        val onRevert: (String) -> Unit = { turn ->
+            openSheet(ChatOverlay.Confirm("回退到这一轮之前", "桌面原会话将恢复到这轮开始前的状态。", "回退") {
+                operations.revert(turn)
+                viewModel.refreshAfterRevert()
+            })
+        }
+        ChatMessageActions(
+            onQuote = {
+                viewModel.quote(it)
+                focusComposer = true
+            },
+            onBranch = onFork,
+            onRevert = onRevert,
+            onAnswer = viewModel::answerMessage,
+            onLoadEarlier = viewModel::loadEarlier,
+            onOpenActivity = { viewModel.selectTab(SessionTab.ACTIVITY) },
+            onOpenOutput = { viewModel.loadOutput(it.id()) },
+            onOpenImage = { viewModel.previewDesktopImage(it.id()) },
+            onOpenAttachedImage = viewModel::previewAttachedImage,
+            onRetryHistory = viewModel::refresh,
+        )
+    }
+    val composer = remember(viewModel, focus) {
+        ChatComposerActions(
+            onTextChange = viewModel::editDraft,
+            onClearQuote = { viewModel.quote("") },
+            onAttachments = { openSheet(ChatOverlay.Attach) },
+            onRemoveAttachment = viewModel::removeAttachment,
+            onPreviewAttachment = viewModel::previewAttachment,
+            onCancelUpload = viewModel::cancelAttachmentWork,
+            onChooseModel = {
+                viewModel.loadModels()
+                openSheet(ChatOverlay.Models)
+            },
+            onQueue = {
+                viewModel.refreshQueue()
+                openSheet(ChatOverlay.Queue)
+            },
+            onSend = viewModel::send,
+            onStop = {
+                openSheet(ChatOverlay.Confirm("停止这一轮", "Codex 当前正在桌面上执行。", "停止", viewModel::stopCurrentTurn))
+            },
+        )
+    }
+
+    Column(
+        Modifier.fillMaxSize().background(colors.bgCanvas)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .navigationBarsPadding().imePadding(),
+    ) {
+        ChatTopBar(state, running, onBack, onNewThread) { openSheet(ChatOverlay.More) }
+        ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            when (state.tab) {
+                SessionTab.CONVERSATION -> ChatMessageList(
+                    state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                )
+                SessionTab.ACTIVITY -> ChatActivityList(
+                    state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                )
+                SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize())
+            }
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+        }
+        state.pending.firstOrNull()?.let { request ->
+            PendingApprovalCard(
+                request = request, enabled = state.ready, onOpen = ::openPending, onDecision = viewModel::resolveApproval,
+                submitting = state.resolvingRequestId == request.id,
+                additionalCount = (state.pending.size - 1).coerceAtLeast(0),
+                modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
+            )
+        }
+        if (state.tab == SessionTab.CONVERSATION) {
+            ChatComposer(
+                threadId = state.threadId, composer = state.composer, ready = state.ready, running = running,
+                activeTurn = state.activeTurn, methods = state.methods, maxAttachments = state.attachmentLimits.maxCount,
+                modelDisplayName = state.models.items.firstOrNull { it.id == state.composer.model }?.title,
+                focusRequested = focusComposer, onFocusHandled = handleComposerFocus, actions = composer,
+            )
+        }
+    }
+
+    when (val current = sheet) {
+        ChatOverlay.More -> {
+            fun action(kind: ChatActionKind, label: String, method: String? = null, idle: Boolean = false, run: () -> Unit): ChatAction {
+                val enabled = (method == null || state.ready && method in state.methods) && (!idle || !running)
+                return ChatAction(kind, label, run, enabled)
+            }
+            val archived = operations.archived
+            val available = listOf(
+                action(ChatActionKind.REFRESH, "刷新会话") { closeSheet(); viewModel.refresh() },
+                action(ChatActionKind.SEARCH, "查找会话内容") { openSheet(ChatOverlay.Search) },
+                action(ChatActionKind.QUEUE, "待发送队列", "thread/queue/list", run = composer.onQueue),
+                action(ChatActionKind.REVIEW, "代码审查", "review/start", idle = true) { openSheet(ChatOverlay.Review) },
+                action(ChatActionKind.RENAME, "重命名会话", "thread/name/set") { openSheet(ChatOverlay.Rename) },
+                action(ChatActionKind.PIN, if (operations.pinned) "取消置顶" else "置顶会话", "remote/thread/pin") {
+                    closeSheet()
+                    runAction { operations.pin(!operations.pinned) }
+                },
+                action(ChatActionKind.MOVE_PROJECT, "移动到项目", "thread/metadata/update") { openSheet(ChatOverlay.Project) },
+                action(ChatActionKind.MOVE_SECTION, "移动到会话分组", "thread/section/move") { openSheet(ChatOverlay.Section) },
+                action(ChatActionKind.GOAL, "会话目标", "thread/goal/get") { openSheet(ChatOverlay.Goal) },
+                action(ChatActionKind.FORK, "从当前分支新建", "thread/fork") {
+                    closeSheet()
+                    runAction { onOpenThread(operations.fork()) }
+                },
+                action(ChatActionKind.COMPACT, "整理上下文", "thread/compact/start", idle = true) {
+                    openSheet(ChatOverlay.Confirm("整理上下文", "Codex 会压缩原会话的上下文。", "开始整理", operations::compact))
+                },
+                action(if (archived) ChatActionKind.RESTORE else ChatActionKind.ARCHIVE,
+                    if (archived) "恢复会话" else "归档会话", if (archived) "thread/unarchive" else "thread/archive", idle = true) {
+                    val verb = if (archived) "恢复" else "归档"
+                    openSheet(ChatOverlay.Confirm(verb + "原会话", "此操作会同步到桌面。", verb) {
+                        operations.archive(!archived)
+                        if (!archived) onBack()
+                    })
+                },
+            )
+            ChatActionsSheet(available, ::closeSheet)
+        }
+        ChatOverlay.Attach -> ChatAttachmentSheet(state, ::closeSheet,
+            { closeSheet(); onCamera() }, { closeSheet(); onGallery() }, { closeSheet(); onDocuments() })
+        ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort ->
+            viewModel.selectModel(model, effort)
+            closeSheet()
+        }
+        ChatOverlay.Queue -> ChatQueueSheet(state, ::closeSheet, viewModel::refreshQueue,
+            viewModel::updateQueue, viewModel::moveQueue, viewModel::deleteQueue, viewModel::startQueue)
+        ChatOverlay.Pending -> PendingRequestsSheet(state.pending, ::closeSheet) { id -> openSheet(ChatOverlay.Approval(id)) }
+        is ChatOverlay.Approval -> state.pending.firstOrNull { it.id == current.id }?.let { request ->
+            ApprovalSheet(request, state.ready, onDismiss = { viewModel.clearActionError(); closeSheet() },
+                viewModel::resolveApproval, viewModel::resolveQuestions,
+                submitting = state.resolvingRequestId == request.id, error = state.actionError)
+        }
+        ChatOverlay.Search -> LoadedChatSearchSheet(state.rows, ::closeSheet) { row ->
+            closeSheet()
+            revealRow = row.id()
+            val fromConversation = row.type() in setOf("userMessage", "agentMessage")
+            viewModel.selectTab(if (fromConversation) SessionTab.CONVERSATION else SessionTab.ACTIVITY)
+        }
+        ChatOverlay.Rename -> ChatTextDialog("重命名会话", "会话标题", state.title, "保存", 240, ::closeSheet) { name ->
+            closeSheet()
+            runAction { operations.rename(name) }
+        }
+        ChatOverlay.Project -> ChatDestinationSheet("移动到项目", "移出项目", operations.projects(), ::closeSheet) { id ->
+            closeSheet()
+            runAction("已更新会话项目") { operations.moveToProject(id) }
+        }
+        ChatOverlay.Section -> ChatDestinationSheet("移动到会话分组", "移出分组", operations.sections(), ::closeSheet) { id ->
+            closeSheet()
+            runAction("已更新会话分组") { operations.moveToSection(id) }
+        }
+        ChatOverlay.Goal -> ChatGoalDialog(operations, ::closeSheet) { objective ->
+            closeSheet()
+            runAction { operations.saveObjective(objective) }
+        }
+        ChatOverlay.Review -> ChatReviewDialog(::closeSheet) { kind, ref ->
+            closeSheet()
+            runAction("已启动代码审查") { operations.review(kind, ref) }
+        }
+        is ChatOverlay.Confirm -> ChatConfirmDialog(current.title, current.body, current.button, ::closeSheet) {
+            closeSheet()
+            runAction(execute = current.execute)
+        }
+        null -> Unit
+    }
+    state.output?.let { ChatOutputDialog(it, viewModel::dismissOutput) }
+    state.mediaPreview?.let { ChatMediaDialog(it, viewModel::dismissMediaPreview) }
+}
+
+@Composable
+private fun ChatTopBar(state: SessionUiState, running: Boolean, onBack: () -> Unit, onNewThread: () -> Unit, onMore: () -> Unit) {
+    val colors = CodexTheme.colors
+    val tokens = remember(state.latestRequestTokens, state.contextWindow) {
+        val format = NumberFormat.getIntegerInstance()
+        if (state.latestRequestTokens <= 0) ""
+        else if (state.contextWindow <= 0) format.format(state.latestRequestTokens) + " Token"
+        else format.format(state.latestRequestTokens) + " / " + format.format(state.contextWindow) + " Token"
+    }
+    val status = when {
+        state.ready && running -> "执行中"
+        state.ready -> "桌面已连接"
+        state.connection.state == RemoteLink.State.ONLINE -> "正在同步"
+        state.connection.state == RemoteLink.State.RETRYING -> "正在重连"
+        else -> "桌面离线"
+    }
+    Surface(color = colors.bgCanvas) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = CodexSpacing.small),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = colors.textPrimary) }
+            Column(Modifier.weight(1f).padding(horizontal = CodexSpacing.grid)) {
+                Text(state.title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
+                    color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val subtitle = listOf(state.projectName, status, tokens).filter(String::isNotBlank).joinToString(" · ")
+                Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onNewThread, enabled = state.ready && "thread/start" in state.methods) {
+                Icon(Icons.Rounded.Add, "新建会话")
+            }
+            IconButton(onClick = onMore) { Icon(Icons.Rounded.MoreHoriz, "会话操作", tint = colors.textPrimary) }
+        }
+    }
+}
+
+@Composable
+private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit) {
+    val colors = CodexTheme.colors
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(
+        horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small,
+    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(CodexSpacing.grid)) {
+        val segmentWidth = maxWidth / SessionTab.entries.size
+        val offset by animateDpAsState(segmentWidth * active.ordinal, label = "当前会话视图")
+        Box(Modifier.matchParentSize()) {
+            Box(Modifier.offset(x = offset).width(segmentWidth).fillMaxHeight()
+                .clip(CodexShapes.pill).background(colors.accentSoftBg))
+        }
+        Row(Modifier.selectableGroup().fillMaxWidth()) {
+            SessionTab.entries.forEach { tab ->
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CodexShapes.pill)
+                    .selectable(selected = tab == active, onClick = { onSelect(tab) }, role = Role.Tab)
+                    .padding(horizontal = CodexSpacing.grid),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (tab == SessionTab.ACTIVITY && running) StatusDot(colors.statusRunning, true, 6.dp)
+                    val title = when (tab) {
+                        SessionTab.CONVERSATION -> "对话"
+                        SessionTab.ACTIVITY -> "执行过程"
+                        SessionTab.DIFF -> "文件变更"
+                    }
+                    Text(title, style = CodexTypography.captionMeta, color = if (tab == active) colors.accentPrimary else colors.textSecondary)
+                    if (tab == SessionTab.DIFF && files > 0) {
+                        Text(files.toString(), style = CodexTypography.captionMeta, color = colors.accentPrimary)
+                    }
+                }
+            }
+        }
+    }
+}

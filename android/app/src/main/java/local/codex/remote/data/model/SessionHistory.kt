@@ -20,8 +20,9 @@ internal class SessionHistory(
     private var forward = ""
     private var latestStartedAt = 0L
     private var legacy = false
+    private var needOlder = false
 
-    val canLoadEarlier: Boolean get() = older != null || gap != null
+    val canLoadEarlier: Boolean get() = older != null || gap != null || needOlder
     val hasGap: Boolean get() = gap != null
 
     fun reset() {
@@ -30,6 +31,38 @@ internal class SessionHistory(
         forward = ""
         latestStartedAt = 0
         legacy = false
+        needOlder = false
+    }
+
+    fun restoreCheckpoint(record: JSONObject) {
+        fun read(tokenKey: String, anchorKey: String): Cursor? {
+            val token = Json.string(record, tokenKey).ifEmpty { return null }
+            val anchor = Json.string(record, anchorKey)
+            if (anchor.isNotEmpty() && timeline.renderedItem(anchor) == null) return null
+            return Cursor(token, anchor)
+        }
+        older = read("olderCursor", "olderAnchor")
+        gap = read("gapCursor", "gapAnchor")
+        needOlder = record.optBoolean("needOlderCursor") ||
+            (older == null && Json.string(record, "olderCursor").isNotEmpty()) ||
+            (gap == null && Json.string(record, "gapCursor").isNotEmpty())
+        forward = if (needOlder) "" else Json.string(record, "forwardCursor")
+        latestStartedAt = record.optLong("latestStartedAt")
+        legacy = record.optBoolean("legacyHistory")
+    }
+
+    fun checkpoint(snapshot: Timeline.Snapshot): JSONObject {
+        fun retained(cursor: Cursor?): Cursor? = cursor?.takeIf {
+            if (it.anchor.isEmpty()) !snapshot.trimmed() else snapshot.contains(it.anchor)
+        }
+        val prior = retained(older)
+        val missing = retained(gap)
+        val reload = needOlder || older != prior || gap != missing || (older == null && snapshot.trimmed())
+        return Json.of("nativeHistory", timeline.hasNativeItems() && !legacy, "legacyHistory", legacy,
+            "olderCursor", prior?.token.orEmpty(), "olderAnchor", prior?.anchor.orEmpty(),
+            "gapCursor", missing?.token.orEmpty(), "gapAnchor", missing?.anchor.orEmpty(),
+            "forwardCursor", if (reload) "" else forward, "savedMarker", "", "latestStartedAt", latestStartedAt,
+            "needOlderCursor", reload)
     }
 
     suspend fun refresh() {
@@ -58,6 +91,11 @@ internal class SessionHistory(
     }
 
     suspend fun loadEarlier() {
+        if (needOlder) {
+            needOlder = false
+            try { refresh() }
+            catch (failure: Exception) { needOlder = true; throw failure }
+        }
         val missing = gap
         if (missing != null) loadDescending(missing, catchUp = true)
         else older?.let { if (legacy || !supports(ITEMS)) loadLegacy(it) else loadDescending(it, catchUp = false) }

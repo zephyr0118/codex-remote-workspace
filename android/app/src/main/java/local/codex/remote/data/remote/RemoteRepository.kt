@@ -78,21 +78,17 @@ class RemoteRepository private constructor(private val application: Context) : R
 
     private val published = EventWatermark()
     private var pairing: ConnectionConfig? = null
-    private var legacyObserver: RemoteLink.Listener? = null
+    private var sessionCoordinator: RemoteLink.Listener? = null
 
     fun loadSavedPairing(): ConnectionConfig? = ConnectionConfig.load(application)
 
     @MainThread
-    fun attachLegacyObserver(observer: RemoteLink.Listener) {
-        if (legacyObserver === observer) return
-        legacyObserver = observer
+    fun attachSessionCoordinator(observer: RemoteLink.Listener) {
+        if (sessionCoordinator === observer) return
+        check(sessionCoordinator == null)
+        sessionCoordinator = observer
         val current = connectionState.value
         observer.onState(current.state, current.detail)
-    }
-
-    @MainThread
-    fun detachLegacyObserver(observer: RemoteLink.Listener) {
-        if (legacyObserver === observer) legacyObserver = null
     }
 
     @MainThread
@@ -122,12 +118,12 @@ class RemoteRepository private constructor(private val application: Context) : R
             catalogState.value = catalogState.value.copy(verified = false)
         }
         connectionState.value = ConnectionState(state, detail, current?.endpoint(), current?.isLanEndpoint() == true)
-        legacyObserver?.onState(state, detail)
+        sessionCoordinator?.onState(state, detail)
     }
 
     override fun onEvent(event: JSONObject) {
         // The session coordinator reconciles bridge restarts, gaps, and replay before publishing.
-        legacyObserver?.onEvent(event)
+        sessionCoordinator?.onEvent(event)
     }
 
     @MainThread

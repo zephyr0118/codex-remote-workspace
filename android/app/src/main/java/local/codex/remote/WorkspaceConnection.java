@@ -1,0 +1,749 @@
+package local.codex.remote;
+
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.os.Handler;
+import android.os.Looper;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import kotlinx.coroutines.flow.MutableStateFlow;
+import kotlinx.coroutines.flow.StateFlow;
+import kotlinx.coroutines.flow.StateFlowKt;
+import local.codex.remote.data.remote.RemoteRepository;
+
+/** Reconciles remote events and encrypted metadata independently of the Android Activity. */
+final class WorkspaceConnection implements RemoteLink.Listener {
+    private static final int MAX_THREADS = 800;
+    private static final int MAX_EVENTS_DURING_SYNC = 500;
+    private static final int MAX_PAGES = 16;
+    private static final String SIDEBAR_CACHE = "sidebar-v1";
+    private static final String CREATE_PROJECT_RESULT = "remote/project/create/result";
+    private static WorkspaceConnection instance;
+
+    private final Context application;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final RemoteLink link;
+    private final RemoteRepository repository;
+    private final DraftStore drafts = new DraftStore();
+    private final MutableStateFlow<Integer> draftsVersion = StateFlowKt.MutableStateFlow(0);
+    private final MutableStateFlow<Boolean> activeWork = StateFlowKt.MutableStateFlow(false);
+    private final Map<String, JSONObject> projects = new LinkedHashMap<>();
+    private final Map<String, JSONObject> threads = new LinkedHashMap<>();
+    private final Map<String, CachedThread> cachedThreads = new LinkedHashMap<>();
+    private final Map<String, JSONObject> archive = new LinkedHashMap<>();
+    private final Map<String, JSONObject> sections = new LinkedHashMap<>();
+    private final Map<String, String> statuses = new LinkedHashMap<>();
+    private final Map<String, JSONObject> prompts = new LinkedHashMap<>();
+    private final Set<String> methods = new LinkedHashSet<>();
+    private final List<JSONObject> duringSync = new ArrayList<>();
+
+    private DesktopSidebar desktopSidebar;
+    private DesktopSidebar publishedSidebar;
+    private JSONObject publishedSidebarJson;
+    private Network defaultNetwork;
+    private ConnectionConfig config;
+    private EncryptedCache encryptedCache;
+    private String homeError = "";
+    private String sidebarError = "";
+    private String epoch = "";
+    private long lastSequence;
+    private int listGeneration;
+    private int catalogGeneration;
+    private int connectGeneration;
+    private int sidebarGeneration;
+    private boolean ready;
+    private boolean syncing;
+    private boolean syncOverflow;
+    private boolean loadingThreads;
+    private boolean loadingSidebar;
+    private boolean loadingSidebarCache;
+    private boolean sidebarRefreshAgain;
+    private boolean sidebarVerified;
+    private boolean sidebarCacheDirty;
+    private boolean sidebarHasThreadMetadata;
+    private boolean catalogsLoaded;
+    private boolean renderQueued;
+
+    static synchronized WorkspaceConnection get(Context context) {
+        if (instance == null) instance = new WorkspaceConnection(context.getApplicationContext());
+        return instance;
+    }
+
+    private WorkspaceConnection(Context context) {
+        application = context;
+        repository = RemoteRepository.get(application);
+        link = repository.getLink();
+        config = repository.loadSavedPairing();
+        loadSidebarCache();
+        repository.connect(config);
+        repository.attachSessionCoordinator(this);
+
+        ConnectivityManager connectivity = application.getSystemService(ConnectivityManager.class);
+        if (connectivity != null) {
+            defaultNetwork = connectivity.getActiveNetwork();
+            connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    boolean changed = !network.equals(defaultNetwork);
+                    defaultNetwork = network;
+                    if (changed || link.state() == RemoteLink.State.RETRYING) link.onNetworkAvailable();
+                }
+
+                @Override public void onLost(Network network) {
+                    if (network.equals(defaultNetwork)) defaultNetwork = null;
+                }
+            }, main);
+        }
+    }
+
+    RemoteRepository repository() { return repository; }
+    ConnectionConfig pairing() { return config; }
+    StateFlow<Integer> getDraftsVersion() { return draftsVersion; }
+    StateFlow<Boolean> getActiveWork() { return activeWork; }
+    String draft(String id) { return drafts.get(id); }
+    void rememberDraft(String id, String text) { drafts.remember(id, text); }
+    void resume() { link.onForegroundResume(); }
+
+    void flush() {
+        drafts.flush();
+        saveSidebarCache();
+    }
+
+    void refresh() {
+        if (ready()) {
+            catalogsLoaded = false;
+            refreshHome();
+            refreshPending();
+        } else if (link.state() != RemoteLink.State.ONLINE) repository.reconnect();
+    }
+
+    void applyPairing(ConnectionConfig next) throws Exception {
+        next.save(application);
+        EncryptedCache cache = EncryptedCache.forPairing(application, next);
+        boolean changed = config == null || !config.samePairing(next);
+        config = next;
+        if (changed) {
+            if (encryptedCache != null && !encryptedCache.samePairing(cache)) encryptedCache.clear();
+            encryptedCache = cache;
+            setDraftCache(cache);
+            clearCachedState();
+            loadSidebarCache();
+        }
+        repository.connect(next);
+        if (link.state() == RemoteLink.State.REJECTED || link.state() == RemoteLink.State.RETRYING) repository.reconnect();
+    }
+
+    void forgetPairing() {
+        ConnectionConfig.forget(application);
+        config = null;
+        if (encryptedCache != null) encryptedCache.clear();
+        encryptedCache = null;
+        setDraftCache(null);
+        clearCachedState();
+        repository.connect(null);
+    }
+
+    private void clearCachedState() {
+        threads.clear();
+        cachedThreads.clear();
+        projects.clear();
+        sections.clear();
+        archive.clear();
+        statuses.clear();
+        prompts.clear();
+        methods.clear();
+        readFeatures(null);
+        catalogsLoaded = false;
+        ready = false;
+        syncing = false;
+        connectGeneration++;
+        homeError = "";
+        sidebarError = "";
+        epoch = "";
+        lastSequence = 0;
+        loadingThreads = false;
+        desktopSidebar = null;
+        loadingSidebar = false;
+        loadingSidebarCache = false;
+        sidebarVerified = false;
+        sidebarRefreshAgain = false;
+        sidebarCacheDirty = false;
+        listGeneration++;
+        catalogGeneration++;
+        sidebarGeneration++;
+        main.removeCallbacks(delayedRefresh);
+        main.removeCallbacks(delayedSidebar);
+        main.removeCallbacks(saveSidebar);
+        queueHome();
+    }
+
+    String rememberProject(JSONObject project) {
+        String id = Json.string(project, "id");
+        if (!id.isEmpty()) {
+            projects.put(id, project);
+            catalogsLoaded = false;
+            scheduleHomeRefresh();
+            queueHome();
+        }
+        return id;
+    }
+
+    JSONObject threadRecord(JSONObject seed, boolean archived) {
+        String id = Json.string(seed, "id");
+        JSONObject detail = archived ? archive.get(id) : threads.get(id);
+        JSONObject record = Json.of();
+        if (detail != null) mergeMissing(record, detail);
+        CachedThread cached = cachedThreads.get(id);
+        if (cached != null) mergeMissing(record, cached.toJson());
+        mergeMissing(record, seed);
+        if (archived) archive.putIfAbsent(id, record);
+        return record;
+    }
+
+    private static void mergeMissing(JSONObject target, JSONObject source) {
+        source.keys().forEachRemaining(key -> {
+            if (!Json.string(target, key).isEmpty()) return;
+            try { target.put(key, source.opt(key)); }
+            catch (org.json.JSONException invalid) { throw new IllegalStateException(invalid); }
+        });
+    }
+
+    @Override public void onState(RemoteLink.State state, String detail) {
+        if (state != RemoteLink.State.ONLINE) {
+            connectGeneration++;
+            ready = false;
+            repository.publishSynchronization(epoch, lastSequence, false);
+            syncing = false;
+            duringSync.clear();
+            loadingThreads = false;
+            loadingSidebar = false;
+            sidebarRefreshAgain = false;
+            sidebarVerified = false;
+            main.removeCallbacks(delayedSidebar);
+            if (state == RemoteLink.State.REJECTED) homeError = detail;
+            queueHome();
+            return;
+        }
+        establish();
+    }
+
+    private void establish() {
+        int connection = ++connectGeneration;
+        syncing = true;
+        ready = false;
+        repository.publishSynchronization(epoch, lastSequence, false);
+        sidebarVerified = false;
+        loadingSidebar = false;
+        sidebarRefreshAgain = false;
+        syncOverflow = false;
+        duringSync.clear();
+        link.call("remote/status", Json.of(), (result, failure) -> {
+            if (connection != connectGeneration) return;
+            if (failure != null) {
+                syncing = false;
+                homeError = failure;
+                    queueHome();
+                main.postDelayed(() -> {
+                    if (connection == connectGeneration && link.state() == RemoteLink.State.ONLINE) establish();
+                }, 3_000);
+                return;
+            }
+            finishEstablish(connection, result);
+        });
+    }
+
+    private void finishEstablish(int connection, JSONObject result) {
+        if (connection != connectGeneration) return;
+        String current = Json.string(result, "epoch");
+        if (!epoch.equals(current)) {
+            lastSequence = 0;
+            statuses.clear();
+            prompts.clear();
+            catalogsLoaded = false;
+        }
+        epoch = current;
+        link.setEpoch(epoch);
+        repository.publishSynchronization(epoch, lastSequence, false);
+        repository.publishCapabilities(result);
+        methods.clear();
+        JSONArray available = result.optJSONArray("methods");
+        if (available != null) for (int i = 0; i < available.length(); i++) methods.add(available.optString(i));
+        readFeatures(result.optJSONObject("features"));
+        replay(connection, lastSequence, new ArrayList<>(), 0);
+    }
+
+    private void readFeatures(JSONObject features) {
+        JSONObject sidebar = features == null ? null : features.optJSONObject("sidebar");
+        sidebarHasThreadMetadata = sidebar != null && sidebar.optBoolean("threadMetadata");
+    }
+
+    private void replay(int connection, long after, List<JSONObject> batch, int page) {
+        link.call("remote/sync", Json.of("after", after, "epoch", epoch), (synced, syncError) -> {
+            if (connection != connectGeneration) return;
+            long latest = synced == null ? after : synced.optLong("latest", after);
+            if (synced != null && synced.optBoolean("complete") && !syncOverflow) {
+                batch.addAll(Json.rows(synced.optJSONArray("events")));
+                long next = synced.optLong("nextAfter", latest);
+                if (next > after && next < latest && page + 1 < MAX_PAGES && batch.size() < MAX_EVENTS_DURING_SYNC) {
+                    replay(connection, next, batch, page + 1);
+                    return;
+                }
+            } else if (synced != null) {
+                batch.clear();
+                lastSequence = Math.max(lastSequence, latest);
+            }
+            batch.addAll(duringSync);
+            duringSync.clear();
+            syncing = false;
+            batch.sort(Comparator.comparingLong(event -> event.optLong("seq", Long.MAX_VALUE)));
+            for (JSONObject event : batch) handleEvent(event);
+            ready = true;
+            repository.publishSynchronization(epoch, lastSequence, true);
+            homeError = "";
+            refreshHome();
+            refreshPending();
+        });
+    }
+
+    @Override public void onEvent(JSONObject event) {
+        if (syncing) {
+            if (duringSync.size() < MAX_EVENTS_DURING_SYNC) duringSync.add(event);
+            else syncOverflow = true;
+            return;
+        }
+        String incoming = Json.string(event, "epoch");
+        long seq = event.optLong("seq");
+        boolean changedEpoch = !incoming.isEmpty() && !epoch.isEmpty() && !incoming.equals(epoch);
+        boolean gap = ready && lastSequence > 0 && seq > lastSequence + 1;
+        if (changedEpoch || gap) {
+            establish();
+            duringSync.add(event);
+            return;
+        }
+        handleEvent(event);
+    }
+
+    private void handleEvent(JSONObject frame) {
+        String incoming = Json.string(frame, "epoch");
+        if (!epoch.isEmpty() && !incoming.isEmpty() && !epoch.equals(incoming)) return;
+        long seq = frame.optLong("seq");
+        if (seq > 0 && seq <= lastSequence) return;
+        if (seq > 0) lastSequence = seq;
+        repository.publishEvent(frame);
+        String method = Json.string(frame, "method");
+        if (method.equals(DesktopSidebar.CHANGED)) {
+            requestSidebarRefresh();
+            return;
+        }
+        JSONObject params = frame.optJSONObject("params");
+        if (params == null) return;
+        if (method.equals(CREATE_PROJECT_RESULT)) {
+            if (params.optBoolean("ok")) rememberProject(params.optJSONObject("project"));
+            return;
+        }
+        String thread = Json.string(params, "threadId");
+        if (method.equals("thread/started")) {
+            JSONObject nativeThread = params.optJSONObject("thread");
+            if (nativeThread != null) appendThread(nativeThread);
+            requestSidebarRefresh();
+            queueHome();
+        } else if (method.equals("turn/started") || method.equals("turn/completed")) {
+            statuses.put(thread, method.equals("turn/started") ? "inProgress" :
+                Json.first(Json.string(params.optJSONObject("turn"), "status"), "completed"));
+            queueHome();
+        } else if (method.equals("thread/status/changed")) {
+            statuses.put(thread, Json.string(params.optJSONObject("status"), "type"));
+            queueHome();
+        } else if (method.endsWith("requestApproval") || method.endsWith("requestUserInput")) {
+            String id = Json.string(params, "requestId");
+            if (!id.isEmpty()) {
+                prompts.put(id, Json.of("requestId", id, "params", params, "method", method));
+                queueHome();
+            }
+        } else if (method.equals("serverRequest/resolved")) {
+            prompts.remove(Json.string(params, "requestId"));
+            queueHome();
+        } else if (method.equals("thread/name/updated")) {
+            JSONObject known = threads.get(thread);
+            String title = Json.first(Json.string(params, "name"), Json.string(params, "threadName"));
+            if (known != null && !title.isEmpty()) {
+                try { known.put("name", title); }
+                catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+                if (rememberThread(known)) persistSidebarSoon();
+                queueHome();
+            }
+            requestSidebarRefresh();
+        } else if (method.equals("thread/archived") || method.equals("thread/unarchived")) {
+            JSONObject metadata = params.optJSONObject("thread");
+            archiveChanged(Json.first(thread, Json.string(metadata, "id")), metadata, method.equals("thread/archived"));
+        } else if (method.equals("thread/project/updated") || method.equals("thread/section/changed")) {
+            if (sidebarHasThreadMetadata) requestSidebarRefresh();
+            else scheduleHomeRefresh();
+        } else if (method.equals("project/changed") || method.equals("threadSection/changed")) {
+            catalogsLoaded = false;
+            scheduleHomeRefresh();
+        }
+    }
+
+    private final Runnable delayedRefresh = this::refreshHome;
+    private final Runnable delayedSidebar = this::refreshSidebar;
+
+    private void scheduleHomeRefresh() {
+        main.removeCallbacks(delayedRefresh);
+        main.postDelayed(delayedRefresh, 160);
+    }
+
+    private void requestSidebarRefresh() {
+        if (!supports(DesktopSidebar.GET)) return;
+        main.removeCallbacks(delayedSidebar);
+        main.postDelayed(delayedSidebar, 160);
+    }
+
+    boolean ready() { return ready && link.state() == RemoteLink.State.ONLINE; }
+    boolean supports(String method) { return methods.contains(method); }
+    EncryptedCache cache() { return encryptedCache; }
+    boolean isArchived(String thread) { return archive.containsKey(thread); }
+
+    void archiveChanged(JSONObject thread, boolean archived) {
+        archiveChanged(Json.string(thread, "id"), thread, archived);
+    }
+
+    private void archiveChanged(String id, JSONObject metadata, boolean archived) {
+        if (id.isEmpty()) return;
+        if (archived) {
+            JSONObject known = threads.remove(id);
+            if (known == null) known = metadata;
+            if (known == null && desktopSidebar != null) {
+                DesktopSidebar.Thread leaf = desktopSidebar.thread(id);
+                if (leaf != null) known = Json.of("id", id, "name", leaf.label(), "projectId", leaf.projectId());
+            }
+            archive.putIfAbsent(id, known == null ? Json.of("id", id) : known);
+        } else {
+            JSONObject restored = archive.remove(id);
+            if (metadata != null) restored = metadata;
+            if (restored != null && id.equals(Json.string(restored, "id"))) appendThread(restored);
+        }
+        if (!sidebarHasThreadMetadata) scheduleHomeRefresh();
+        else requestSidebarRefresh();
+        queueHome();
+    }
+    boolean isPinned(String thread) { return desktopSidebar != null && desktopSidebar.isPinned(thread); }
+    String status(String thread) {
+        String latest = statuses.getOrDefault(thread, "");
+        if (!latest.isEmpty()) return latest;
+        DesktopSidebar.Thread leaf = desktopSidebar == null ? null : desktopSidebar.thread(thread);
+        return sidebarVerified && leaf != null ? leaf.status() : "";
+    }
+
+    void call(String method, JSONObject options, RemoteLink.Result reply) {
+        if (!ready()) {
+            reply.done(null, "电脑尚未连接。");
+            return;
+        }
+        link.call(method, options, reply);
+    }
+
+    void queueHome() {
+        boolean hasWork = config != null && (!prompts.isEmpty() || statuses.values().stream().anyMatch(WorkspaceConnection::running)
+            || desktopSidebar != null && desktopSidebar.recent().stream().anyMatch(thread ->
+                running(statuses.getOrDefault(thread.threadId(), thread.status()))));
+        activeWork.setValue(hasWork);
+        if (renderQueued) return;
+        renderQueued = true;
+        main.postDelayed(() -> {
+            renderQueued = false;
+            if (publishedSidebar != desktopSidebar) {
+                publishedSidebar = desktopSidebar;
+                publishedSidebarJson = desktopSidebar == null ? null : desktopSidebar.snapshot();
+            }
+            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(),
+                sidebarVerified, loadingSidebar || loadingThreads, Json.first(sidebarError, homeError));
+            repository.publishPending(prompts.values());
+        }, 90);
+    }
+
+    private static boolean running(String status) {
+        return status.equals("active") || status.equals("inProgress") || status.equals("in_progress") || status.equals("running");
+    }
+
+    private void loadSidebarCache() {
+        if (encryptedCache == null && config != null) {
+            encryptedCache = EncryptedCache.forPairing(application, config);
+            setDraftCache(encryptedCache);
+        }
+        EncryptedCache cache = encryptedCache;
+        if (cache == null) return;
+        loadingSidebarCache = true;
+        cache.read(SIDEBAR_CACHE, data -> {
+            if (encryptedCache != cache) return;
+            loadingSidebarCache = false;
+            if (data != null && data.optInt("version") == 1 && desktopSidebar == null) {
+                try {
+                    desktopSidebar = DesktopSidebar.parse(data.optJSONObject("sidebar"));
+                    for (JSONObject item : Json.rows(data.optJSONArray("threads"))) {
+                        CachedThread thread = CachedThread.from(item);
+                        if (desktopSidebar.threadIds().contains(thread.id()) && cachedThreads.size() < MAX_THREADS) {
+                            cachedThreads.putIfAbsent(thread.id(), thread);
+                        }
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // Cache formats are optional. The next connection will read a full snapshot.
+                }
+            }
+            queueHome();
+            refreshSidebar();
+        });
+    }
+
+    private void setDraftCache(EncryptedCache cache) {
+        drafts.setCache(cache, () -> draftsVersion.setValue(draftsVersion.getValue() + 1));
+    }
+
+    private final Runnable saveSidebar = this::saveSidebarCache;
+
+    private void persistSidebarSoon() {
+        if (encryptedCache == null || desktopSidebar == null) return;
+        sidebarCacheDirty = true;
+        main.removeCallbacks(saveSidebar);
+        main.postDelayed(saveSidebar, 750);
+    }
+
+    private void saveSidebarCache() {
+        EncryptedCache cache = encryptedCache;
+        DesktopSidebar sidebar = desktopSidebar;
+        if (cache == null || sidebar == null || !sidebarCacheDirty) return;
+        sidebarCacheDirty = false;
+        List<CachedThread> summaries = new ArrayList<>();
+        for (CachedThread thread : cachedThreads.values()) {
+            if (sidebar.threadIds().contains(thread.id())) summaries.add(thread);
+        }
+        cache.write(SIDEBAR_CACHE, () -> {
+            JSONArray saved = new JSONArray();
+            for (CachedThread summary : summaries) saved.put(summary.toJson());
+            return Json.of("version", 1, "sidebar", sidebar.snapshot(), "threads", saved);
+        });
+    }
+
+    private record CachedThread(String id, String name, String cwd, String projectId) {
+        static CachedThread from(JSONObject value) {
+            return new CachedThread(Json.string(value, "id"), Timeline.truncate(Json.string(value, "name"), 240),
+                Timeline.truncate(Json.string(value, "cwd"), 1024), Json.string(value, "projectId"));
+        }
+
+        JSONObject toJson() { return Json.of("id", id, "name", name, "cwd", cwd, "projectId", projectId); }
+    }
+
+    private boolean rememberThread(JSONObject value) {
+        CachedThread thread = CachedThread.from(value);
+        if (thread.id().isEmpty() || thread.equals(cachedThreads.get(thread.id()))) return false;
+        if (cachedThreads.size() >= MAX_THREADS && !cachedThreads.containsKey(thread.id())) {
+            cachedThreads.remove(cachedThreads.keySet().iterator().next());
+        }
+        cachedThreads.put(thread.id(), thread);
+        return true;
+    }
+
+    private void refreshHome() {
+        if (!ready()) return;
+        refreshSidebar();
+        boolean nativeMetadata = supports(DesktopSidebar.GET) && sidebarHasThreadMetadata;
+        if (!nativeMetadata || !catalogsLoaded) {
+            int generation = ++catalogGeneration;
+            catalogsLoaded = true;
+            if (supports("project/list")) listCatalog("project/list", projects, "", generation, 0);
+            if (supports("threadSection/list")) listCatalog("threadSection/list", sections, "", generation, 0);
+            else if (supports("thread/section/list")) listCatalog("thread/section/list", sections, "", generation, 0);
+        }
+        if (!nativeMetadata && supports("thread/list")) {
+            loadingThreads = true;
+            listThreads("", ++listGeneration, connectGeneration, 0, new LinkedHashMap<>());
+        }
+        queueHome();
+    }
+
+    private void refreshSidebar() { refreshSidebar(false); }
+
+    private void refreshSidebar(boolean forceFull) {
+        if (!ready() || !supports(DesktopSidebar.GET) || loadingSidebarCache) return;
+        main.removeCallbacks(delayedSidebar);
+        if (loadingSidebar) {
+            sidebarRefreshAgain = true;
+            return;
+        }
+        DesktopSidebar previous = desktopSidebar;
+        boolean requestDelta = previous != null && !forceFull;
+        int request = ++sidebarGeneration;
+        int connection = connectGeneration;
+        long requestedAfter = lastSequence;
+        loadingSidebar = true;
+        if (previous == null) queueHome();
+        JSONObject options = requestDelta ? Json.of("revision", previous.revision()) : Json.of();
+        call(DesktopSidebar.GET, options, (response, error) -> {
+            if (request != sidebarGeneration || connection != connectGeneration) return;
+            loadingSidebar = false;
+            boolean refreshAgain = sidebarRefreshAgain;
+            sidebarRefreshAgain = false;
+            if (error == null) {
+                try {
+                    DesktopSidebar next = DesktopSidebar.apply(requestDelta ? previous : null, response);
+                    boolean changed = previous == null || !previous.revision().equals(next.revision()) ||
+                        !previous.warning().equals(next.warning());
+                    if (changed) {
+                        desktopSidebar = next;
+                        persistSidebarSoon();
+                    }
+                    boolean clearedStatuses = sidebarHasThreadMetadata && requestedAfter == lastSequence
+                        && statuses.keySet().removeIf(id -> {
+                            DesktopSidebar.Thread thread = next.thread(id);
+                            return thread != null && !thread.status().isEmpty();
+                        });
+                    if (changed || clearedStatuses || !sidebarVerified || !sidebarError.isEmpty()) queueHome();
+                    sidebarVerified = true;
+                    sidebarError = "";
+                } catch (IllegalArgumentException invalid) {
+                    if (requestDelta) {
+                        refreshSidebar(true);
+                        sidebarRefreshAgain = refreshAgain;
+                        return;
+                    }
+                    sidebarError = invalid.getMessage();
+                    queueHome();
+                }
+            } else {
+                sidebarError = error;
+                queueHome();
+            }
+            if (refreshAgain) requestSidebarRefresh();
+        });
+    }
+
+    private void listCatalog(String method, Map<String, JSONObject> target, String cursor, int generation, int page) {
+        JSONObject args = cursor.isEmpty() ? Json.of("limit", 80) : Json.of("limit", 80, "cursor", cursor);
+        call(method, args, (response, error) -> {
+            if (generation != catalogGeneration) return;
+            if (error != null || response == null) {
+                catalogsLoaded = false;
+                return;
+            }
+            if (page == 0) target.clear();
+            for (JSONObject entry : Json.rows(response.optJSONArray("data"))) {
+                String id = Json.string(entry, "id");
+                if (!id.isEmpty()) target.put(id, entry);
+            }
+            queueHome();
+            String next = Json.string(response, "nextCursor");
+            if (!next.isEmpty() && page + 1 < MAX_PAGES) listCatalog(method, target, next, generation, page + 1);
+        });
+    }
+
+    private void listThreads(String cursor, int generation, int connection, int page, Map<String, JSONObject> collected) {
+        JSONObject args = cursor.isEmpty()
+            ? Json.of("limit", 80, "archived", false)
+            : Json.of("limit", 80, "archived", false, "cursor", cursor);
+        call("thread/list", args, (response, error) -> {
+            if (generation != listGeneration || connection != connectGeneration) return;
+            JSONArray data = response == null ? null : response.optJSONArray("data");
+            if (error != null || data == null) {
+                loadingThreads = false;
+                homeError = Json.first(error, "电脑返回的会话列表格式无效。");
+                queueHome();
+                return;
+            }
+            boolean cacheChanged = false;
+            for (JSONObject entry : Json.rows(data)) {
+                String id = Json.string(entry, "id");
+                if (!id.isEmpty()) {
+                    collected.put(id, entry);
+                    statuses.putIfAbsent(id, Json.string(entry.optJSONObject("status"), "type"));
+                    cacheChanged |= rememberThread(entry);
+                }
+            }
+            if (cacheChanged) persistSidebarSoon();
+            String next = Json.string(response, "nextCursor");
+            boolean more = !next.isEmpty() && !next.equals(cursor) && page + 1 < MAX_PAGES && collected.size() < MAX_THREADS;
+            threads.clear();
+            threads.putAll(collected);
+            homeError = "";
+            loadingThreads = more;
+            queueHome();
+            if (more) listThreads(next, generation, connection, page + 1, collected);
+        });
+    }
+
+    void refreshPending() {
+        if (!ready() || !supports("remote/pending/list")) return;
+        int connection = connectGeneration;
+        call("remote/pending/list", Json.of(), (response, error) -> {
+            if (error != null || response == null || connection != connectGeneration) return;
+            JSONArray data = response.optJSONArray("data");
+            if (data == null) return;
+            prompts.clear();
+            for (JSONObject entry : Json.rows(data)) {
+                String id = Json.string(entry, "requestId");
+                if (!id.isEmpty()) prompts.put(id, entry);
+            }
+            queueHome();
+        });
+    }
+
+    static String threadName(JSONObject value) {
+        return Json.first(Json.string(value, "name"), Json.first(Json.string(value, "preview"), "未命名会话"));
+    }
+
+    String projectName(JSONObject thread) {
+        String id = Json.string(thread, "projectId");
+        JSONObject project = projects.get(id);
+        if (project != null) return Json.first(Json.string(project, "name"), "项目");
+        if (desktopSidebar != null) {
+            String label = desktopSidebar.projectLabel(id);
+            if (!label.isEmpty()) return label;
+        }
+        return "未归入项目";
+    }
+
+    private String projectTitle(String id) {
+        return Json.first(Json.string(projects.get(id), "name"),
+            desktopSidebar == null ? "项目" : Json.first(desktopSidebar.projectLabel(id), "项目"));
+    }
+
+    List<JSONObject> projectChoices() {
+        if (desktopSidebar == null) return new ArrayList<>(projects.values());
+        List<JSONObject> choices = new ArrayList<>(projects.values());
+        desktopSidebar.projects().forEach((id, label) -> {
+            if (!projects.containsKey(id)) choices.add(Json.of("id", id, "name", label));
+        });
+        return choices;
+    }
+    List<JSONObject> sectionChoices() { return new ArrayList<>(sections.values()); }
+
+    void appendThread(JSONObject thread) {
+        String id = Json.string(thread, "id");
+        if (!id.isEmpty()) {
+            threads.put(id, thread);
+            statuses.put(id, Json.string(thread.optJSONObject("status"), "type"));
+            if (rememberThread(thread)) persistSidebarSoon();
+            queueHome();
+        }
+    }
+
+    JSONObject projectDetails(String id) {
+        JSONObject project = projects.get(id);
+        String path = "";
+        for (JSONObject root : Json.rows(project == null ? null : project.optJSONArray("roots"))) {
+            path = Json.string(root, "path");
+            if (!path.isEmpty()) break;
+        }
+        return Json.of("name", projectTitle(id), "path", path);
+    }
+
+}

@@ -3,6 +3,7 @@ package local.codex.remote.ui.theme
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -79,12 +80,13 @@ fun CodexRemoteTheme(
         }
     }
 
-    CompositionLocalProvider(LocalCodexColors provides if (darkTheme) ObsidianDark else WarmAlabaster) {
+    val colors = if (darkTheme) ObsidianDark else WarmAlabaster
+    CompositionLocalProvider(LocalCodexColors provides colors) {
         MaterialTheme(
             colorScheme = if (darkTheme) darkMaterialColors else lightMaterialColors,
             typography = CodexMaterialTypography,
             shapes = CodexMaterialShapes,
-            content = content,
+            content = { CompositionLocalProvider(LocalContentColor provides colors.textPrimary, content = content) },
         )
     }
 }

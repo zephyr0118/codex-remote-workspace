@@ -1,0 +1,211 @@
+package local.codex.remote.ui.chat
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import local.codex.remote.Json
+import local.codex.remote.Timeline
+import local.codex.remote.data.model.HistoryUiState
+import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.ui.components.MarkdownRenderer
+import local.codex.remote.ui.theme.CodexShapes
+import local.codex.remote.ui.theme.CodexSpacing
+import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.CodexTypography
+
+private val chatItemTypes = setOf("agentMessage", "userMessage")
+private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan")
+internal fun Timeline.RenderRow.isChatMessage(): Boolean = type() in chatItemTypes
+
+@Composable
+fun ChatActivityList(
+    state: SessionUiState,
+    actions: ChatMessageActions,
+    modifier: Modifier = Modifier,
+    focusRowId: String? = null,
+    onFocusConsumed: () -> Unit = {},
+) {
+    val activities = remember(state.rows) { state.rows.filterNot { it.isChatMessage() } }
+    val list = rememberLazyListState()
+    LaunchedEffect(focusRowId, activities) {
+        if (focusRowId != null) {
+            val target = activities.indexOfFirst { it.id() == focusRowId }
+            if (target >= 0) {
+                list.scrollToItem(target + 1)
+                onFocusConsumed()
+            }
+        }
+    }
+    if (activities.isEmpty() && state.history.loaded && !state.history.loading && !state.history.canLoadEarlier &&
+        state.history.error.isEmpty()) {
+        Box(modifier.fillMaxSize().padding(CodexSpacing.pageHorizontal), contentAlignment = Alignment.Center) {
+            Text("当前会话暂无执行过程", style = CodexTypography.bodyDefault, color = CodexTheme.colors.textSecondary)
+        }
+    } else LazyColumn(state = list, modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
+        verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+        item(key = "activity-history") { EarlierMessages(state.history, actions) }
+        items(activities, key = { it.id() }, contentType = { it.type() }) { row ->
+            Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = CodexTheme.colors.surfaceBase,
+                border = BorderStroke(CodexSpacing.hairline, CodexTheme.colors.borderSubtle)) {
+                ActivityItem(row, state.activeTurn, actions, expanded = true)
+            }
+        }
+    }
+}
+
+internal fun activitySummary(rows: List<Timeline.RenderRow>): String {
+    val commands = rows.count { it.type() == "commandExecution" }
+    val files = rows.filter { it.type() == "fileChange" }
+    val fileCount = files.flatMap { it.fileChanges() }.map { it.path() }.filter { it.isNotEmpty() }.distinct().size
+    val tools = rows.count { it.type() !in nonToolActivityTypes }
+    return buildList {
+        if (rows.any { it.type() == "reasoning" }) add("思考摘要")
+        if (rows.any { it.type() == "plan" }) add("执行计划")
+        if (commands > 0) add("执行 $commands 条命令")
+        if (fileCount > 0) add("修改 $fileCount 个文件") else if (files.isNotEmpty()) add("文件变更")
+        if (tools > 0) add("调用 $tools 项工具")
+    }.joinToString(" · ").ifEmpty { "执行过程" }
+}
+
+@Composable
+internal fun TimelineActivityGroup(
+    rows: List<Timeline.RenderRow>,
+    activeTurn: String,
+    actions: ChatMessageActions,
+    focusedRow: String? = null,
+) {
+    val colors = CodexTheme.colors
+    val haptic = LocalHapticFeedback.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
+    val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
+    val failed = rows.any { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
+    val current = if (ongoing) rows.lastOrNull { !it.settled() && it.detail().isNotBlank() }?.detail().orEmpty() else ""
+    val summary = remember(rows) { activitySummary(rows) }
+    Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = colors.surfaceBase,
+        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
+        Column(Modifier.animateContentSize()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
+                expanded = !expanded
+                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+            }.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
+                if (ongoing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.statusRunning)
+                else Icon(if (failed) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle, null,
+                    Modifier.size(18.dp), tint = if (failed) colors.diffDelText else colors.statusOnline)
+                Column(Modifier.weight(1f)) {
+                    Text(summary, style = CodexTypography.captionMeta, color = colors.textPrimary, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                    if (current.isNotEmpty()) Text(current, style = CodexTypography.codeBlock, color = colors.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    if (expanded) "收起执行过程" else "展开执行过程", Modifier.size(20.dp), tint = colors.textSecondary)
+            }
+            if (expanded) {
+                rows.forEach { row ->
+                    ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow)
+                }
+                TextButton(onClick = actions.onOpenActivity, modifier = Modifier.padding(start = CodexSpacing.grid)) {
+                    Text("查看完整执行过程")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: ChatMessageActions, expanded: Boolean) {
+    val colors = CodexTheme.colors
+    val type = row.type()
+    val active = activeTurn.isNotEmpty() && activeTurn == row.turnId() && !row.settled()
+    val canShow = row.text().isNotBlank() || row.outputDeferred() || row.clipped()
+    val openImage = (type == "imageView") && row.turnId().isNotEmpty()
+    val subtitle = if (row.exitCode() == null) row.status() else row.status().substringBeforeLast(" · ")
+    Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+        verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(row.title(), style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.weight(1f))
+            if (active) Text("执行中", style = CodexTypography.captionMeta, color = colors.accentPrimary)
+            else if (subtitle.isNotEmpty()) Text(Json.mapStatus(subtitle), style = CodexTypography.captionMeta, color = colors.textSecondary)
+            row.exitCode()?.let { result ->
+                Text(result.toString(), style = CodexTypography.captionMeta,
+                    color = if (result == 0) colors.diffAddText else colors.diffDelText,
+                    modifier = Modifier.background(if (result == 0) colors.diffAddBg else colors.diffDelBg, CodexShapes.badge)
+                        .padding(horizontal = CodexSpacing.small, vertical = 2.dp))
+            }
+        }
+        if (row.detail().isNotBlank()) Text(row.detail(), style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.bodyDefault,
+            color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
+        if ((type == "reasoning" || type == "plan") && row.text().isNotBlank()) MarkdownRenderer(row.text())
+        else if (expanded && row.text().isNotBlank()) {
+            Text(row.text().take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
+                maxLines = 5, overflow = TextOverflow.Ellipsis)
+        }
+        if (openImage) TextButton(onClick = { actions.onOpenImage(row) }) { Text("预览桌面截图") }
+        else if (canShow && type != "reasoning" && type != "plan") {
+            TextButton(onClick = { actions.onOpenOutput(row) }) { Text(if (type == "commandExecution") "查看终端输出" else "查看完整内容") }
+        }
+    }
+}
+
+@Composable
+internal fun EarlierMessages(history: HistoryUiState, actions: ChatMessageActions) {
+    val colors = CodexTheme.colors
+    when {
+        history.error.isNotEmpty() -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(history.error, style = CodexTypography.bodyDefault, color = colors.diffDelText)
+            TextButton(onClick = actions.onRetryHistory) { Text("重试") }
+        }
+        history.loading && !history.loaded -> Box(Modifier.fillMaxWidth().padding(CodexSpacing.pageHorizontal), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+        }
+        history.canLoadEarlier -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            TextButton(onClick = actions.onLoadEarlier, enabled = !history.loading) {
+                Text(if (history.loading) "正在读取…" else if (history.hasGap) "补齐会话记录" else "查看更早消息")
+            }
+        }
+    }
+}

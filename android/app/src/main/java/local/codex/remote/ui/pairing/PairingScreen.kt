@@ -48,6 +48,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -66,6 +67,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -112,6 +114,8 @@ fun PairingScreen(
     actions: PairingActions,
     modifier: Modifier = Modifier,
     error: String = "",
+    backgroundConnection: Boolean = false,
+    onBackgroundConnection: (Boolean) -> Unit = {},
 ) {
     val palette = CodexTheme.colors
     val focus = LocalFocusManager.current
@@ -246,6 +250,19 @@ fun PairingScreen(
                             SecretField("端到端密钥", key) { key = it; formError = "" }
                         }
                     }
+                }
+            }
+            Surface(color = palette.surfaceBase, shape = CodexShapes.field,
+                border = BorderStroke(CodexSpacing.hairline, palette.borderSubtle)) {
+                Row(Modifier.fillMaxWidth().padding(CodexSpacing.pageHorizontal),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("后台保持连接", style = CodexTypography.bodyDefault, color = palette.textPrimary)
+                        Text("桌面有运行中或待处理的任务时显示通知", style = CodexTypography.captionMeta, color = palette.textSecondary)
+                    }
+                    Switch(backgroundConnection, onBackgroundConnection,
+                        modifier = Modifier.semantics { contentDescription = "后台保持连接" })
                 }
             }
         }

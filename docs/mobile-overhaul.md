@@ -97,3 +97,27 @@ Debug、Release 和 21 项 Android 单元测试均通过，原有 `TimelineSmoke
 - 左滑真实测试会话显示操作按钮。在「全部」中归档，随后从「已归档」恢复并确认回到「全部」。
 - 从手机端的文件夹面板进入 Windows 授权目录，直接新建项目，确认实际目录与项目创建成功。
 - Debug、Release 构建通过，24 项 Android 单元测试通过。模拟器验收使用手动输入或导入，真机扫码保留为独立验收项。
+
+## Phase 5 Android 对话与附件
+
+- 安卓对话页现在通过 Compose 显示对话、执行过程和文件变更，并继续读取原会话、加密缓存和草稿。引用回复进入同一个桌面会话。Codex 提问的选项和自定义答案按原问题编号提交。
+- 长文使用流式 Markdown、可横向滚动的高亮代码和真实表格。执行活动按轮折叠。文件变更显示逐文件统计和行级差异。
+- 在模拟器从系统文件选择器发送一个 5,242,880 字节的文档。Windows 会话工作区收到的原始文件与源文件 SHA-256 一致。新对话页也通过桥接打开了 1,172,893 字节的桌面图片。
+- 模拟器验证了软件键盘、引用回复、模型选择面板，以及在 Activity 重建后恢复同一会话。引用回复已写入隔离的本机 Codex App Server 会话记录。
+- 非调试 Release 验收包通过真实 Go 中转连接隔离交互端。验证了含增删行的两文件 Diff、内联提问的原条目和索引回执，以及待处理提问的请求编号与答案。
+- 在配对设置中开启「后台保持连接」后，执行期间 Android 显示前台服务通知。模拟器切出应用后服务继续运行，桌面完成该轮后自动退出。[Android 前台服务类型](https://developer.android.com/develop/background-work/services/fgs/service-types#remote-messaging)
+- 有待处理提问时，模拟器息屏 61 秒后，后台服务仍在运行，唤醒后成功提交答案。
+- Debug、Release 和 39 项 Android 单元测试通过，另通过独立 `TimelineSmoke`、`DesktopSidebarSmoke`、45 项桌面测试、Go 测试和 `go vet`。原 Java 业务弹窗与 `ListView` 已退出应用，系统文件选择器与相机继续使用 Android 提供的界面。
+- 长回复以 Markdown 块为单位进入可滚动列表。代码块独立高亮，可以横向滚动。全文复制和引用以完整回复为单位，拖选限于当前块。Pixel 8 软件渲染模拟器同样例、同手势前后对比中，超出帧期限的比例从 17.58% 降至 11.81%，第 95 百分位均为 65 毫秒。两次向上翻阅时均保留了滚动位置。
+- 同一窗口的硬件渲染 Release 验收中，263 帧里有 17 帧超出期限，第 95 百分位为 26 毫秒，Android 记录的慢 UI 线程事件为 0。滚动位置保持正常，仍有帧超期，尚未达到零掉帧。
+
+### 在 Windows 复现长回复
+
+安装 Debug APK 到 Android 模拟器，使用已经安装的 Node.js 22 或以上版本运行预览脚本。将下方设备序列号替换为 `adb devices` 显示的模拟器序列号。
+
+```powershell
+$env:ANDROID_SERIAL = 'emulator-5562'
+node .\scripts\usb-preview.mjs --emulator-lan --no-qr --chat-showcase
+```
+
+在安卓的连接页通过剪贴板或文件导入脚本生成的测试配对资料。打开「检查 USB 预览连接」，发送 `preview-markdown`。预览脚本生成 2,371 个字符的样例，经本机 Codex App Server 流式传输，其中包括 8 个代码块和 8 张表格。流式输出时可以向上浏览，点「回到最新」继续读。项目、会话和配对资料均属于该独立预览实例。

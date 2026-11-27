@@ -14,6 +14,8 @@ class PreferencesStore private constructor(context: Context) {
     )
 
     val themeMode: StateFlow<ThemeMode> = selectedTheme.asStateFlow()
+    private val keepConnection = MutableStateFlow(settings.getBoolean(BACKGROUND_CONNECTION, false))
+    val backgroundConnection: StateFlow<Boolean> = keepConnection.asStateFlow()
 
     fun setThemeMode(mode: ThemeMode) {
         if (selectedTheme.value == mode) return
@@ -21,8 +23,15 @@ class PreferencesStore private constructor(context: Context) {
         selectedTheme.value = mode
     }
 
+    fun setBackgroundConnection(enabled: Boolean) {
+        if (keepConnection.value == enabled) return
+        settings.edit().putBoolean(BACKGROUND_CONNECTION, enabled).apply()
+        keepConnection.value = enabled
+    }
+
     companion object {
         private const val THEME_MODE = "theme-mode"
+        private const val BACKGROUND_CONNECTION = "background-connection"
         @Volatile private var instance: PreferencesStore? = null
 
         @JvmStatic

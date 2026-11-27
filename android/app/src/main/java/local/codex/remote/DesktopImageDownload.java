@@ -10,15 +10,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 /** Reads one screenshot at a time without decoding Base64 on the UI thread. */
-final class DesktopImageDownload {
-    static final String INFO = "remote/image/info";
-    static final String CHUNK = "remote/image/chunk";
-    static final int MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+public final class DesktopImageDownload {
+    public static final String INFO = "remote/image/info";
+    public static final String CHUNK = "remote/image/chunk";
+    public static final int MAX_IMAGE_BYTES = 2 * 1024 * 1024;
     private static final int MAX_CHUNK_BYTES = 384 * 1024;
 
-    record Preview(String name, String mime, byte[] bytes) {}
+    public record Preview(String name, String mime, byte[] bytes) {}
     private record Reply(JSONObject result, String error) {}
-    interface Listener {
+    public interface Listener {
         void progress(int percent);
         void done(Preview preview, String error);
     }
@@ -28,16 +28,16 @@ final class DesktopImageDownload {
     private final Thread worker;
     private volatile boolean canceled;
 
-    DesktopImageDownload(Handler main, AttachmentTransfer.Call remote, String threadId, String turnId, String itemId,
+    public DesktopImageDownload(Handler main, AttachmentTransfer.Call remote, String threadId, String turnId, String itemId,
                          Listener listener) {
         this.main = main;
         this.remote = remote;
         worker = new Thread(() -> run(threadId, turnId, itemId, listener), "desktop-image-download");
     }
 
-    void start() { worker.start(); }
+    public void start() { worker.start(); }
 
-    void cancel() {
+    public void cancel() {
         canceled = true;
         worker.interrupt();
     }

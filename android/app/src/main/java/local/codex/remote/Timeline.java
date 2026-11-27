@@ -1,13 +1,17 @@
 package local.codex.remote;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
 
 public final class Timeline {
     private static final int MAX_TEXT = 131_072;
@@ -15,6 +19,12 @@ public final class Timeline {
     private static final int CACHE_ROWS = 200;
     private static final int CACHE_TOTAL_CHARS = 152_000;
     private static final int CACHE_ITEM_CHARS = 30_000;
+    private static final int RETAINED_IMAGE_CHARS = 6_000_000;
+    private static final String ATTACHMENT_PREFIX = "手机发送的附件（本地路径）：";
+    private static final Pattern ATTACHMENT_BASENAME = Pattern.compile(
+        "^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})-([\\p{L}\\p{N}_-]+\\.(?:[a-z0-9]+|env\\.example))$",
+        Pattern.CASE_INSENSITIVE);
+    private static final Pattern DRIVE_PATH = Pattern.compile("^[A-Za-z]:/.*$");
 
     static final class Item {
         final String id;
@@ -30,10 +40,15 @@ public final class Timeline {
         boolean clipped;
         long changed;
         long startedAtMs;
+        Integer exitCode;
+        String body;
         int summarizedPart = -1;
         final StringBuilder text = new StringBuilder();
         List<ConversationQuestions.Question> questions = Collections.emptyList();
         List<ConversationQuestions.Reply> questionReplies = Collections.emptyList();
+        List<FilePatch> fileChanges = Collections.emptyList();
+        List<MessageMedia> media = Collections.emptyList();
+        List<Integer> bridgeAttachmentOffsets;
         private String answerText = "";
         private RenderRow rendered;
 
@@ -76,7 +91,8 @@ public final class Timeline {
             if (rendered == null || rendered.revision() != changed || rendered.fromHistory() != nativeSeen) {
                 rendered = new RenderRow(id, turn, type, title, displayText().toString(), detail, status, settled,
                     outputDeferred, clipped, nativeSeen, startedAtMs, changed, questions, questionReplies,
-                    ConversationQuestions.isQuestionFallback(text, questions));
+                    ConversationQuestions.isQuestionFallback(text, questions),
+                    body == null || !questionReplies.isEmpty() ? displayText().toString() : body, exitCode, fileChanges, media);
             }
             return rendered;
         }
@@ -98,7 +114,18 @@ public final class Timeline {
     public record RenderRow(String id, String turnId, String type, String title, String text, String detail, String status,
                             boolean settled, boolean outputDeferred, boolean clipped, boolean fromHistory, long startedAtMs,
                             long revision, List<ConversationQuestions.Question> questions,
-                            List<ConversationQuestions.Reply> questionReplies, boolean questionFallback) {}
+                            List<ConversationQuestions.Reply> questionReplies, boolean questionFallback, String bodyText,
+                            Integer exitCode, List<FilePatch> fileChanges, List<MessageMedia> media) {}
+
+    public record FilePatch(String path, String diff) {}
+
+    public record MessageMedia(String kind, String name, String imageData) {
+        public MessageMedia {
+            if (!"image".equals(kind) || !safeInlineImage(imageData)) imageData = "";
+        }
+
+        @Override public String toString() { return "MessageMedia(" + kind + ")"; }
+    }
 
     public record View(List<RenderRow> rows, String activeTurn, String latestTurn, String latestStatus, String diff,
                        long totalTokens, long latestRequestTokens, long contextWindow) {}
@@ -136,18 +163,20 @@ public final class Timeline {
 
     private record SavedItem(String id, String turn, String type, String title, String text, String detail,
                              String status, boolean deferred, boolean seen, boolean deltaOnly, boolean settled,
-                             boolean clipped, long startedAt, List<ConversationQuestions.Question> questions) {
+                             boolean clipped, long startedAt, List<ConversationQuestions.Question> questions,
+                             List<Integer> bridgeAttachmentOffsets) {
         JSONObject json() {
             return Json.of("id", id, "turn", turn, "type", type, "title", title, "text", text, "detail", detail,
                 "status", status, "deferred", deferred, "seen", seen, "deltaOnly", deltaOnly,
                 "settled", settled, "clipped", clipped, "startedAt", startedAt,
-                "questions", questions.isEmpty() ? null : ConversationQuestions.toJson(questions));
+                "questions", questions.isEmpty() ? null : ConversationQuestions.toJson(questions),
+                "bridgeAttachmentOffsets", bridgeAttachmentOffsets == null ? null : new JSONArray(bridgeAttachmentOffsets));
         }
     }
 
-    record Snapshot(List<SavedItem> items, String activeTurn, String latestTurn, String latestStatus, String diff,
-                    long totalTokens, long latestRequestTokens, long contextWindow, boolean trimmed) {
-        JSONObject json() {
+    public record Snapshot(List<SavedItem> items, String activeTurn, String latestTurn, String latestStatus, String diff,
+                           long totalTokens, long latestRequestTokens, long contextWindow, boolean trimmed) {
+        public JSONObject json() {
             JSONArray rows = new JSONArray();
             for (SavedItem item : items) rows.put(item.json());
             return Json.of("rows", rows, "activeTurn", activeTurn, "latestTurn", latestTurn,
@@ -156,14 +185,14 @@ public final class Timeline {
                 "trimmed", trimmed);
         }
 
-        boolean contains(String id) {
+        public boolean contains(String id) {
             for (SavedItem item : items) if (item.id.equals(id)) return true;
             return false;
         }
 
     }
 
-    Snapshot snapshot() {
+    public Snapshot snapshot() {
         List<Item> all = new ArrayList<>(items.values());
         List<SavedItem> saved = new ArrayList<>();
         int budget = CACHE_TOTAL_CHARS;
@@ -178,7 +207,8 @@ public final class Timeline {
             List<ConversationQuestions.Question> questions = questionChars <= budget - keep ? item.questions : Collections.emptyList();
             saved.add(new SavedItem(item.id, item.turn, item.type, item.title, item.text.substring(0, keep),
                 truncate(item.detail, 768), item.status, item.outputDeferred, item.nativeSeen, item.deltaOnly,
-                item.settled, item.clipped || keep < item.text.length(), item.startedAtMs, questions));
+                item.settled, item.clipped || keep < item.text.length(), item.startedAtMs, questions,
+                item.bridgeAttachmentOffsets));
             budget -= keep + Math.min(item.detail.length(), 768) + 180 + (questions.isEmpty() ? 0 : questionChars);
         }
         Collections.reverse(saved);
@@ -194,9 +224,11 @@ public final class Timeline {
             if (id.isEmpty() || type.isEmpty() || saved.size() >= CACHE_ROWS) continue;
             Item item = new Item(id, Json.string(row, "turn"), type, Json.first(Json.string(row, "title"), label(type)));
             item.put(Json.string(row, "text"));
+            if (type.equals("userMessage")) restoreAttachmentProjection(item, row.optJSONArray("bridgeAttachmentOffsets"));
             item.questions = ConversationQuestions.read(row.optJSONArray("questions"));
             item.detail = Json.string(row, "detail");
             item.status = Json.string(row, "status");
+            if (type.equals("commandExecution")) item.exitCode = cachedExitCode(item.status);
             item.outputDeferred = row.optBoolean("deferred");
             item.nativeSeen = row.optBoolean("seen");
             item.deltaOnly = row.optBoolean("deltaOnly");
@@ -307,6 +339,7 @@ public final class Timeline {
         if (!inserted) merged.putAll(fetched);
         items.clear();
         items.putAll(merged);
+        boundRetainedImageData();
         return new Merge(fetched.keySet().iterator().next(), overlap, fetched.size(), changed);
     }
 
@@ -320,6 +353,7 @@ public final class Timeline {
             changed |= !equalItem(existing, merged);
             items.put(merged.id, merged);
         }
+        if (changed) boundRetainedImageData();
         return changed;
     }
 
@@ -342,7 +376,9 @@ public final class Timeline {
             && right.turn.equals(left.turn) && right.detail.equals(left.detail) && right.status.equals(left.status)
             && right.settled == left.settled && right.nativeSeen == left.nativeSeen && right.startedAtMs == left.startedAtMs
             && right.outputDeferred == left.outputDeferred && right.clipped == left.clipped
-            && right.questions.equals(left.questions)
+            && right.questions.equals(left.questions) && right.fileChanges.equals(left.fileChanges)
+            && right.media.equals(left.media) && Objects.equals(right.exitCode, left.exitCode)
+            && Objects.equals(right.body, left.body)
             && right.text.toString().contentEquals(left.text));
     }
 
@@ -379,6 +415,7 @@ public final class Timeline {
         fetched.changed = current.changed;
         if (fetched.startedAtMs == 0) fetched.startedAtMs = current.startedAtMs;
         fetched.summarizedPart = current.summarizedPart;
+        inheritMedia(fetched, current);
         return fetched;
     }
 
@@ -421,10 +458,29 @@ public final class Timeline {
     }
 
     public void sent(String userId, String text) {
-        if (items.containsKey(userId)) return;
+        sent(userId, text, Collections.emptyList());
+    }
+
+    public void sent(String userId, String body, List<MessageMedia> media) {
+        Item existing = items.get(userId);
+        if (existing != null) {
+            if (existing.type.equals("userMessage") && !media.isEmpty()) {
+                existing.media = Collections.unmodifiableList(new ArrayList<>(media));
+                existing.body = body;
+                existing.changed = ++revision;
+                boundRetainedImageData();
+            }
+            return;
+        }
         Item item = new Item(userId, activeTurn, "userMessage", "你");
-        item.put(text);
+        item.put(body);
+        item.bridgeAttachmentOffsets = Collections.emptyList();
+        if (!media.isEmpty()) {
+            item.media = Collections.unmodifiableList(new ArrayList<>(media));
+            item.body = body;
+        }
         items.put(userId, item);
+        if (!media.isEmpty()) boundRetainedImageData();
     }
 
     Item apply(String method, JSONObject params) {
@@ -469,9 +525,11 @@ public final class Timeline {
                 read.nativeSeen = old.nativeSeen;
                 read.startedAtMs = old.startedAtMs;
                 if (read.text.length() == 0) read.append(old.text.toString());
+                inheritMedia(read, old);
             }
             read.changed = ++revision;
             items.put(read.id, read);
+            if (!read.media.isEmpty()) boundRetainedImageData();
             return read;
         }
         if (method.equals("item/fileChange/patchUpdated")) {
@@ -482,7 +540,8 @@ public final class Timeline {
                 item = new Item(id, turnId, "fileChange", "文件变更");
                 items.put(id, item);
             }
-            item.put(patchText(params.optJSONArray("changes")));
+            item.fileChanges = patches(params.optJSONArray("changes"));
+            item.put(patchText(item.fileChanges));
             if (!item.settled) item.status = "inProgress";
             item.changed = ++revision;
             return item;
@@ -548,7 +607,11 @@ public final class Timeline {
         item.settled = completed;
         item.status = Json.string(raw, "status");
         switch (type) {
-            case "userMessage" -> item.put(inputs(raw.optJSONArray("content")));
+            case "userMessage" -> {
+                JSONArray content = raw.optJSONArray("content");
+                item.put(inputs(content));
+                collectUserPresentation(item, content);
+            }
             case "agentMessage" -> {
                 item.put(Json.string(raw, "text"));
                 if (Json.string(raw, "delivery").equals("async") && ConversationQuestions.isAsyncItem(id)) {
@@ -560,9 +623,15 @@ public final class Timeline {
             case "commandExecution" -> {
                 item.detail = truncate(Json.string(raw, "command"), 4_096);
                 item.put(Json.string(raw, "aggregatedOutput"));
-                if (!raw.isNull("exitCode")) item.status = Json.mapStatus(item.status) + " · " + raw.optInt("exitCode");
+                if (!raw.isNull("exitCode")) {
+                    item.exitCode = raw.optInt("exitCode");
+                    item.status = Json.mapStatus(item.status) + " · " + item.exitCode;
+                }
             }
-            case "fileChange" -> item.put(patchText(raw.optJSONArray("changes")));
+            case "fileChange" -> {
+                item.fileChanges = patches(raw.optJSONArray("changes"));
+                item.put(patchText(item.fileChanges));
+            }
             case "mcpToolCall", "dynamicToolCall" -> {
                 item.detail = Json.string(raw, "tool");
                 if (!Json.string(raw, "server").isEmpty()) item.detail = Json.string(raw, "server") + " / " + item.detail;
@@ -579,28 +648,207 @@ public final class Timeline {
         return item;
     }
 
-    private static String patchText(JSONArray changes) {
-        StringBuilder body = new StringBuilder();
+    private static List<FilePatch> patches(JSONArray changes) {
+        List<FilePatch> result = new ArrayList<>();
+        int budget = MAX_TEXT;
         for (JSONObject change : Json.rows(changes)) {
-            body.append(Json.string(change, "path")).append("\n");
-            String patch = Json.string(change, "diff");
-            if (!patch.isEmpty()) body.append(truncate(patch, 36_000)).append("\n");
+            String path = Json.string(change, "path");
+            String diff = truncate(Json.string(change, "diff"), 36_000);
+            result.add(new FilePatch(path, diff));
+            budget -= path.length() + diff.length() + 2;
+            if (budget <= 0) break;
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    private static String patchText(List<FilePatch> changes) {
+        StringBuilder body = new StringBuilder();
+        for (FilePatch change : changes) {
+            body.append(change.path()).append("\n");
+            if (!change.diff().isEmpty()) body.append(change.diff()).append("\n");
             if (body.length() >= MAX_TEXT) break;
         }
         return body.toString();
     }
 
-    static String inputs(JSONArray values) {
+    private static Integer cachedExitCode(String status) {
+        int separator = status.lastIndexOf(" · ");
+        if (separator < 0) return null;
+        try { return Integer.valueOf(status.substring(separator + 3)); }
+        catch (NumberFormatException invalid) { return null; }
+    }
+
+    private static boolean safeInlineImage(String data) {
+        return data != null && data.length() <= 600_000 && (data.startsWith("data:image/png;base64,")
+            || data.startsWith("data:image/jpeg;base64,") || data.startsWith("data:image/webp;base64,"));
+    }
+
+    private record BridgeAttachment(String operationId, String name) {}
+
+    private static BridgeAttachment bridgeAttachment(String line) {
+        if (!line.startsWith(ATTACHMENT_PREFIX) || line.indexOf('\n') >= 0 || line.indexOf('\r') >= 0) return null;
+        String encoded = line.substring(ATTACHMENT_PREFIX.length());
+        if (encoded.length() < 2 || encoded.charAt(0) != '"' || encoded.charAt(encoded.length() - 1) != '"') return null;
+        try {
+            JSONTokener tokens = new JSONTokener(encoded);
+            if (!(tokens.nextValue() instanceof String path) || tokens.nextClean() != 0 ||
+                path.chars().anyMatch(Character::isISOControl)) return null;
+            String normalized = path.replace('\\', '/');
+            if (!normalized.startsWith("/") && !DRIVE_PATH.matcher(normalized).matches()) return null;
+            int separator = normalized.lastIndexOf('/');
+            if (separator < 1 || !normalized.substring(0, separator).endsWith("/.codex-remote-attachments")) return null;
+            var file = ATTACHMENT_BASENAME.matcher(normalized.substring(separator + 1));
+            if (!file.matches() || file.group(2).isBlank()) return null;
+            return new BridgeAttachment(file.group(1), file.group(2));
+        } catch (JSONException invalid) { return null; }
+    }
+
+    private static boolean numberedAttachmentGroup(BridgeAttachment document, List<BridgeAttachment> documents) {
+        int position = 0;
+        for (BridgeAttachment related : documents) {
+            if (related.operationId().equalsIgnoreCase(document.operationId()) && !related.name().startsWith(++position + "-")) return false;
+        }
+        return position > 1;
+    }
+
+    private static MessageMedia documentMedia(BridgeAttachment file, List<BridgeAttachment> files) {
+        String name = file.name();
+        if (numberedAttachmentGroup(file, files)) name = name.substring(name.indexOf('-') + 1);
+        return new MessageMedia("file", name, "");
+    }
+
+    private static void collectUserPresentation(Item row, JSONArray values) {
+        List<JSONObject> entries = Json.rows(values);
+        Map<Integer, BridgeAttachment> documents = new LinkedHashMap<>();
+        for (int index = 0; index < entries.size(); index++) {
+            JSONObject value = entries.get(index);
+            if (!"text".equals(Json.string(value, "type"))) continue;
+            BridgeAttachment document = bridgeAttachment(Json.string(value, "text"));
+            if (document != null) documents.put(index, document);
+        }
+        List<BridgeAttachment> files = new ArrayList<>(documents.values());
+        List<MessageMedia> result = new ArrayList<>();
+        List<Integer> offsets = new ArrayList<>();
+        StringBuilder body = new StringBuilder();
+        int position = 0;
+        for (int index = 0; index < entries.size(); index++) {
+            JSONObject value = entries.get(index);
+            if (position != 0) position++;
+            String source = inputText(value);
+            BridgeAttachment document = documents.get(index);
+            if (document != null) {
+                offsets.add(position);
+                result.add(documentMedia(document, files));
+                position += source.length();
+                continue;
+            }
+            switch (Json.string(value, "type")) {
+                case "image" -> result.add(new MessageMedia("image", "图片", Json.string(value, "url")));
+                case "localImage" -> result.add(new MessageMedia("image", "图片", ""));
+                case "audio", "localAudio" -> result.add(new MessageMedia("audio", "音频", ""));
+                case "file" -> result.add(new MessageMedia("file", Json.first(Json.string(value, "name"), "附件"), ""));
+                default -> {
+                    if (body.length() > 0) body.append('\n');
+                    body.append(source);
+                }
+            }
+            position += source.length();
+            if (position >= MAX_TEXT) break;
+        }
+        row.bridgeAttachmentOffsets = Collections.unmodifiableList(offsets);
+        row.media = Collections.unmodifiableList(result);
+        if (!result.isEmpty()) row.body = truncate(body.toString(), MAX_TEXT);
+    }
+
+    private static void restoreAttachmentProjection(Item row, JSONArray storedOffsets) {
+        String[] lines = row.text.toString().split("\n", -1);
+        int[] offsets = new int[lines.length];
+        for (int index = 1; index < lines.length; index++) offsets[index] = offsets[index - 1] + lines[index - 1].length() + 1;
+        Map<Integer, BridgeAttachment> documents = new LinkedHashMap<>();
+        if (storedOffsets != null) {
+            java.util.HashSet<Integer> stored = new java.util.HashSet<>();
+            for (int index = 0; index < storedOffsets.length(); index++) stored.add(storedOffsets.optInt(index, -1));
+            for (int index = 0; index < lines.length; index++) {
+                BridgeAttachment document = stored.contains(offsets[index]) ? bridgeAttachment(lines[index]) : null;
+                if (document != null) documents.put(index, document);
+            }
+        } else {
+            // Old encrypted snapshots flatten content items. Recover only exact references
+            // at the end of the message, interleaved with the legacy attachment labels.
+            int first = lines.length;
+            while (first > 0) {
+                String line = lines[first - 1];
+                if (!line.isEmpty() && !line.equals("▧ 图片") && !line.equals("♪ 音频") &&
+                    !line.startsWith("▤ ") && bridgeAttachment(line) == null) break;
+                first--;
+            }
+            for (int index = first; index < lines.length; index++) {
+                BridgeAttachment document = bridgeAttachment(lines[index]);
+                if (document != null) documents.put(index, document);
+            }
+        }
+        List<Integer> confirmedOffsets = new ArrayList<>();
+        for (int index : documents.keySet()) confirmedOffsets.add(offsets[index]);
+        row.bridgeAttachmentOffsets = Collections.unmodifiableList(confirmedOffsets);
+        if (documents.isEmpty()) return;
+        List<BridgeAttachment> files = new ArrayList<>(documents.values());
+        List<MessageMedia> media = new ArrayList<>();
+        List<String> body = new ArrayList<>();
+        for (int index = 0; index < lines.length; index++) {
+            BridgeAttachment file = documents.get(index);
+            if (file == null) body.add(lines[index]); else media.add(documentMedia(file, files));
+        }
+        row.body = String.join("\n", body);
+        row.media = Collections.unmodifiableList(media);
+    }
+
+    private static void inheritMedia(Item row, Item previous) {
+        if (previous.media.isEmpty() || !row.type.equals("userMessage")) return;
+        boolean previousPreview = previous.media.stream().anyMatch(media -> !media.imageData().isEmpty());
+        boolean nextPreview = row.media.stream().anyMatch(media -> !media.imageData().isEmpty());
+        if (row.media.isEmpty() || previousPreview && !nextPreview) {
+            row.media = previous.media;
+            if (row.body == null) row.body = previous.body;
+        }
+    }
+
+    private void boundRetainedImageData() {
+        List<Item> chronological = new ArrayList<>(items.values());
+        int remaining = RETAINED_IMAGE_CHARS;
+        for (int rowIndex = chronological.size() - 1; rowIndex >= 0; rowIndex--) {
+            Item row = chronological.get(rowIndex);
+            List<MessageMedia> adjusted = null;
+            for (int index = 0; index < row.media.size(); index++) {
+                MessageMedia media = row.media.get(index);
+                int length = media.imageData().length();
+                if (length <= remaining) remaining -= length;
+                else {
+                    if (adjusted == null) adjusted = new ArrayList<>(row.media);
+                    adjusted.set(index, new MessageMedia(media.kind(), media.name(), ""));
+                }
+            }
+            if (adjusted != null) {
+                row.media = Collections.unmodifiableList(adjusted);
+                row.rendered = null;
+            }
+        }
+    }
+
+    private static String inputText(JSONObject item) {
+        return switch (Json.string(item, "type")) {
+            case "text" -> Json.string(item, "text");
+            case "image", "localImage" -> "▧ 图片";
+            case "audio", "localAudio" -> "♪ 音频";
+            case "file" -> "▤ " + Json.first(Json.string(item, "name"), "附件");
+            default -> Json.first(Json.string(item, "name"), Json.string(item, "type"));
+        };
+    }
+
+    public static String inputs(JSONArray values) {
         StringBuilder result = new StringBuilder();
         for (JSONObject item : Json.rows(values)) {
             if (result.length() > 0) result.append("\n");
-            switch (Json.string(item, "type")) {
-                case "text" -> result.append(Json.string(item, "text"));
-                case "image", "localImage" -> result.append("▧ 图片");
-                case "audio", "localAudio" -> result.append("♪ 音频");
-                case "file" -> result.append("▤ ").append(Json.first(Json.string(item, "name"), "附件"));
-                default -> result.append(Json.first(Json.string(item, "name"), Json.string(item, "type")));
-            }
+            result.append(inputText(item));
             if (result.length() >= MAX_TEXT) break;
         }
         return truncate(result.toString(), MAX_TEXT);

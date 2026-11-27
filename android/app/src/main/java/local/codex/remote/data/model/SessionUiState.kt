@@ -1,5 +1,6 @@
 package local.codex.remote.data.model
 
+import android.graphics.Bitmap
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.remote.ConnectionState
@@ -82,7 +83,62 @@ data class UploadProgress(val sentBytes: Long, val totalBytes: Long) {
         (sentBytes.coerceIn(0, totalBytes).toDouble() / totalBytes).toFloat()
 }
 
-data class AttachmentUiState(val id: String, val name: String, val bytes: Long, val image: Boolean)
+data class AttachmentUiState(
+    val id: String,
+    val name: String,
+    val bytes: Long,
+    val image: Boolean,
+    val thumbnail: Bitmap? = null,
+    val details: String = "",
+)
+
+data class AttachmentLimits(
+    val maxCount: Int = 1,
+    val maxInlineBytes: Int = 389_120,
+    val maxInlineDocumentBytes: Int = 0,
+    val maxFileBytes: Int = 0,
+    val maxTotalBytes: Int = 389_120,
+    val chunkBytes: Int = 0,
+    val extensions: Set<String> = emptySet(),
+) {
+    val supportsDocuments: Boolean get() = extensions.isNotEmpty() && maxFileBytes > 0
+}
+
+data class ModelEffortUiState(val id: String, val description: String)
+data class ModelOptionUiState(
+    val id: String,
+    val title: String,
+    val description: String,
+    val defaultEffort: String,
+    val efforts: List<ModelEffortUiState>,
+    val isDefault: Boolean,
+)
+data class ModelListUiState(val items: List<ModelOptionUiState> = emptyList(), val loading: Boolean = false, val error: String = "")
+
+data class QueuedItemUiState(
+    val id: String,
+    val preview: String,
+    val text: String,
+    val editable: Boolean,
+    val attachmentCount: Int,
+)
+data class QueueUiState(
+    val items: List<QueuedItemUiState> = emptyList(),
+    val complete: Boolean = false,
+    val loading: Boolean = false,
+    val actionInProgress: String? = null,
+    val error: String = "",
+)
+
+data class OutputUiState(val itemId: String, val title: String, val text: String = "", val loading: Boolean = false, val error: String = "")
+data class MediaPreviewUiState(
+    val title: String,
+    val bitmap: Bitmap? = null,
+    val progress: Int? = null,
+    val loading: Boolean = false,
+    val error: String = "",
+    val detail: String = "",
+)
 
 data class ComposerUiState(
     val text: String = "",
@@ -93,6 +149,8 @@ data class ComposerUiState(
     val attachments: List<AttachmentUiState> = emptyList(),
     val upload: UploadProgress? = null,
     val sending: Boolean = false,
+    val preparing: Boolean = false,
+    val canQueue: Boolean = false,
 )
 
 data class SessionUiState(
@@ -113,5 +171,12 @@ data class SessionUiState(
     val diff: String = "",
     val history: HistoryUiState = HistoryUiState(),
     val composer: ComposerUiState = ComposerUiState(),
+    val attachmentLimits: AttachmentLimits = AttachmentLimits(),
+    val models: ModelListUiState = ModelListUiState(),
+    val queue: QueueUiState = QueueUiState(),
+    val resolvingRequestId: String? = null,
+    val answeringQuestion: String? = null,
+    val output: OutputUiState? = null,
+    val mediaPreview: MediaPreviewUiState? = null,
     val actionError: String = "",
 )

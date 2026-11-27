@@ -30,7 +30,7 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
-final class EncryptedCache {
+public final class EncryptedCache {
     private static final String ROOT = "codex-remote-cache-v1";
     private static final String ALIAS = "codex-remote-cache-key-v1";
     private static final String AES = "AES/GCM/NoPadding";
@@ -71,7 +71,7 @@ final class EncryptedCache {
         return other != null && partition.equals(other.partition);
     }
 
-    void read(String record, Consumer<JSONObject> ready) {
+    public void read(String record, Consumer<JSONObject> ready) {
         AtomicFile entry = entry(record);
         if (entry == null || !enabled.get()) {
             MAIN.post(() -> ready.accept(null));
@@ -88,7 +88,7 @@ final class EncryptedCache {
         write(record, () -> value);
     }
 
-    void write(String record, Supplier<JSONObject> snapshot) {
+    public void write(String record, Supplier<JSONObject> snapshot) {
         AtomicFile entry = entry(record);
         if (entry == null || snapshot == null || !enabled.get()) return;
         IO.execute(() -> {
@@ -100,7 +100,7 @@ final class EncryptedCache {
         });
     }
 
-    void remove(String record) {
+    public void remove(String record) {
         AtomicFile entry = entry(record);
         if (entry != null && enabled.get()) IO.execute(entry::delete);
     }

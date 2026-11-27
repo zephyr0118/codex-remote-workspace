@@ -1,0 +1,213 @@
+package local.codex.remote.ui
+
+import kotlinx.coroutines.runBlocking
+import local.codex.remote.Json
+import local.codex.remote.Timeline
+import local.codex.remote.ui.chat.ConversationEntry
+import local.codex.remote.ui.chat.ConversationListItem
+import local.codex.remote.ui.chat.MarkdownRequest
+import local.codex.remote.ui.chat.PatchLine
+import local.codex.remote.ui.chat.PreparedReply
+import local.codex.remote.ui.chat.ReplyMarkdownCache
+import local.codex.remote.ui.chat.activitySummary
+import local.codex.remote.ui.chat.conversationEntries
+import local.codex.remote.ui.chat.conversationListItems
+import local.codex.remote.ui.chat.parseDiff
+import local.codex.remote.ui.components.MarkdownBlock
+import local.codex.remote.ui.components.MarkdownInline
+import local.codex.remote.ui.components.StreamingMarkdownDocument
+import local.codex.remote.ui.components.TableAlignment
+import local.codex.remote.ui.components.inlineMarkdown
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChatPresentationTest {
+    @Test fun `streaming freezes complete blocks and shows an open code fence as a card`() {
+        val parser = StreamingMarkdownDocument()
+        val prefix = "构建日志\n\n```kotlin\nval n = 2"
+        val streaming = parser.update(prefix)
+        assertEquals(MarkdownBlock.Code("kotlin", "val n = 2", false), streaming[1])
+        val complete = parser.update(prefix + "\n```\n\n## 下一个步骤")
+        assertSame(streaming.first(), complete.first())
+        assertEquals(MarkdownBlock.Code("kotlin", "val n = 2", true), complete[1])
+        assertEquals(MarkdownBlock.Heading(2, "下一个步骤"), complete[2])
+        assertEquals(listOf(MarkdownBlock.Paragraph("替换的流")), parser.update("替换的流"))
+    }
+
+    @Test fun `Markdown tables retain alignment code pipes and escaped delimiters`() {
+        val output = StreamingMarkdownDocument().update("| 路径 | 结果 |\n| :--- | ---: |\n| `a|b` | ok\\|yes |")
+        val table = output.single() as MarkdownBlock.Table
+        assertEquals(listOf(TableAlignment.START, TableAlignment.END), table.alignment)
+        assertEquals(listOf("`a|b`", "ok\\|yes"), table.rows.single())
+        assertEquals(listOf(MarkdownInline.Plain("ok|yes")), inlineMarkdown(table.rows.single()[1]))
+    }
+
+    @Test fun `partial inline emphasis and code retain content without exposing markers`() {
+        assertEquals(inlineMarkdown("进度 **完成**"), inlineMarkdown("进度 **完成", streaming = true))
+        assertEquals(listOf(MarkdownInline.Code("npm test")), inlineMarkdown("`npm test", streaming = true))
+        assertEquals(listOf(MarkdownInline.Link("说明", "https://example.test/a(b)")), inlineMarkdown("[说明](https://example.test/a(b))"))
+        assertFalse(inlineMarkdown("[本机](file:///home/test)").any { it is MarkdownInline.Link })
+        assertFalse(inlineMarkdown("[凭据](https://user:pass@example.test)").any { it is MarkdownInline.Link })
+    }
+
+    @Test fun `diff handles actual plus and minus content inside hunks and decodes Git paths`() {
+        val raw = "diff --git \"a/\\347\\254\\224\\350\\256\\260.md\" \"b/\\347\\254\\224\\350\\256\\260.md\"\n" +
+            "--- \"a/\\347\\254\\224\\350\\256\\260.md\"\n+++ \"b/\\347\\254\\224\\350\\256\\260.md\"\n" +
+            "@@ -1,2 +1,2 @@\n--- actual deletion\n+++ actual addition\n shared\n"
+        val doc = parseDiff(raw, emptyList())
+        assertEquals(raw, doc.patch)
+        assertEquals("笔记.md", doc.files.single().path)
+        assertEquals(1, doc.added)
+        assertEquals(1, doc.removed)
+        assertEquals(listOf(PatchLine.HUNK, PatchLine.DELETE, PatchLine.ADD), doc.files.single().lines.subList(3, 6))
+        val fallback = parseDiff("", listOf(Timeline.FilePatch("folder/file.txt", "@@ -0,0 +1,2 @@\n+a\n+b")))
+        assertEquals(2, fallback.added)
+        assertTrue(fallback.patch.startsWith("--- a/folder/file.txt\n+++ b/folder/file.txt"))
+    }
+
+    @Test fun `turn activity grouping preserves every user and assistant message in order`() {
+        val timeline = Timeline()
+        fun item(id: String, type: String, vararg fields: Any) = Json.of("turnId", "turn-one", "item",
+            Json.of("id", id, "type", type, *fields))
+        timeline.accept("item/completed", item("visible-user", "userMessage", "content",
+            JSONArray().put(Json.of("type", "text", "text", "开发计划"))))
+        timeline.accept("item/completed", item("reason", "reasoning", "summary", JSONArray().put("分析已完成")))
+        timeline.accept("item/completed", item("first", "agentMessage", "text", "普通进度"))
+        timeline.accept("item/completed", item("run", "commandExecution", "exitCode", 3, "command", "npm test"))
+        timeline.accept("item/completed", item("last", "agentMessage", "text", "最终说明"))
+        val entries = conversationEntries(timeline.view().rows())
+        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/first", "message/last"), entries.map { it.key })
+        val group = entries[1] as ConversationEntry.Group
+        assertEquals(listOf("reason", "run"), group.rows.map { it.id() })
+        assertEquals(3, group.rows.last().exitCode())
+        assertEquals("思考摘要 · 执行 1 条命令", activitySummary(group.rows))
+    }
+
+    @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
+        val timeline = Timeline()
+        val parser = StreamingMarkdownDocument()
+        val beginning = "第一段\n\n```kotlin\nval value = 1"
+        val remainder = "\n```\n\n最后一段"
+        fun delta(text: String) = timeline.accept("item/agentMessage/delta",
+            Json.of("turnId", "turn", "itemId", "reply", "delta", text))
+        fun items(active: String, docs: Map<String, PreparedReply>) =
+            conversationListItems(conversationEntries(timeline.view().rows()), active, docs)
+        delta(beginning)
+        assertEquals(listOf("message/reply", "message/reply/footer"), items("turn", emptyMap()).map { it.key })
+
+        val started = items("turn", mapOf("reply" to PreparedReply(beginning, parser.update(beginning))))
+        assertEquals(listOf("message/reply", "message/reply/markdown/1", "message/reply/footer"), started.map { it.key })
+        assertTrue((started[1] as ConversationListItem.Block).partial)
+
+        delta(remainder)
+        val complete = beginning + remainder
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+            Json.of("type", "agentMessage", "id", "reply", "text", complete)))
+        val finished = items("", mapOf("reply" to PreparedReply(complete, parser.update(complete))))
+        assertEquals(listOf("message/reply", "message/reply/markdown/1", "message/reply/markdown/2", "message/reply/footer"),
+            finished.map { it.key })
+        assertSame((started.first() as ConversationListItem.Block).value, (finished.first() as ConversationListItem.Block).value)
+        assertTrue(finished.filterIsInstance<ConversationListItem.Block>().none { it.partial })
+        assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
+    }
+
+    @Test fun `historical markdown requests are projected without parsing the older transcript`() {
+        val timeline = Timeline()
+        val short = "短回复"
+        val long = "较长的段落\n\n".repeat(330)
+        timeline.restore(Json.of("rows", JSONArray()
+            .put(Json.of("id", "short", "type", "agentMessage", "text", short, "seen", true, "settled", true))
+            .put(Json.of("id", "long", "type", "agentMessage", "text", long, "seen", true, "settled", true))))
+        val items = conversationListItems(conversationEntries(timeline.view().rows()), "", emptyMap())
+        assertTrue(items.first() is ConversationListItem.Original)
+        assertEquals(MarkdownRequest("long", long), (items[1] as ConversationListItem.AwaitingReply).request)
+        assertEquals("message/long/footer", items.last().key)
+    }
+
+    @Test fun `reply cache is bounded and only reparses the live suffix`() = runBlocking {
+        val cache = ReplyMarkdownCache()
+        val prefix = "先显示这一段\n\n"
+        cache.prepare(MarkdownRequest("visible", prefix + "后半")) { it == "visible" }
+        val head = cache.documents.getValue("visible").blocks.first()
+        cache.prepare(MarkdownRequest("visible", prefix + "后半继续生成")) { it == "visible" }
+        assertSame(head, cache.documents.getValue("visible").blocks.first())
+        repeat(18) { index -> cache.prepare(MarkdownRequest("history-$index", "已完成的历史回复")) { it == "visible" } }
+        assertEquals(16, cache.documents.size)
+        assertTrue(cache.documents.containsKey("visible"))
+        assertFalse(cache.documents.containsKey("history-0"))
+    }
+
+    @Test fun `historical photos never reuse desktop file paths or download unknown urls`() {
+        val timeline = Timeline()
+        val content = JSONArray().put(Json.of("type", "text", "text", "带附件的正文"))
+            .put(Json.of("type", "localImage", "path", "D:/private/example.png"))
+            .put(Json.of("type", "image", "url", "https://example.test/image.png"))
+            .put(Json.of("type", "image", "url", "data:image/png;base64,ABCDEFG"))
+            .put(Json.of("type", "file", "name", "sample.txt"))
+        timeline.accept("item/completed", Json.of("turnId", "one", "item",
+            Json.of("id", "message", "type", "userMessage", "content", content)))
+        val row = timeline.renderedItem("message")!!
+        assertEquals("带附件的正文", row.bodyText())
+        assertEquals(listOf("", "", "data:image/png;base64,ABCDEFG", ""), row.media().map { it.imageData() })
+        assertFalse(timeline.cacheSnapshot().toString().contains("ABCDEFG"))
+        assertFalse(row.media().toString().contains("D:/private"))
+    }
+
+    @Test fun `older photo metadata survives bounded in-memory image retention`() {
+        val timeline = Timeline()
+        val inline = "data:image/png;base64," + "A".repeat(580_000)
+        repeat(14) { timeline.sent("item-$it", "", listOf(Timeline.MessageMedia("image", "test-$it.png", inline))) }
+        assertEquals("test-0.png", timeline.renderedItem("item-0")!!.media().single().name())
+        assertEquals("", timeline.renderedItem("item-0")!!.media().single().imageData())
+        assertEquals(inline, timeline.renderedItem("item-13")!!.media().single().imageData())
+    }
+
+    @Test fun `mixed native document and image attachments remove only their protocol annotations`() {
+        val operation = "b6317004-ae70-4952-ac7c-901c3580d486"
+        val first = bridgeDocument("D:/项目/.codex-remote-attachments/$operation-1-样例.kt".replace('/', '\\'))
+        val second = bridgeDocument("D:/项目/.codex-remote-attachments/$operation-2-报告.pdf".replace('/', '\\'))
+        val manual = "这是我手工写的示例：\n$first\n保留示例正文。"
+        val content = JSONArray().put(Json.of("type", "text", "text", manual))
+            .put(Json.of("type", "text", "text", first))
+            .put(Json.of("type", "image", "url", "data:image/png;base64,ABCDEFG"))
+            .put(Json.of("type", "text", "text", second))
+        val timeline = Timeline()
+        val row = Json.of("turnId", "one", "item", Json.of("id", "mixed", "type", "userMessage", "content", content))
+        timeline.accept("item/started", row)
+        timeline.accept("item/completed", row)
+        val message = timeline.renderedItem("mixed")!!
+        assertEquals(listOf("样例.kt", "图片", "报告.pdf"), message.media().map { it.name() })
+        assertEquals(manual, message.bodyText())
+        assertTrue(message.text().endsWith(second))
+
+        val offline = Timeline()
+        offline.restore(timeline.cacheSnapshot())
+        val saved = offline.renderedItem("mixed")!!
+        assertTrue(saved.bodyText().contains(manual))
+        assertFalse(saved.bodyText().contains(second))
+        assertEquals(listOf("样例.kt", "报告.pdf"), saved.media().map { it.name() })
+        assertEquals(message.text(), saved.text())
+    }
+
+    @Test fun `legacy attachment references are recovered without rewriting ordinary recorded messages`() {
+        val operation = "b6317004-ae70-4952-ac7c-901c3580d486"
+        val valid = bridgeDocument("/workspace/.codex-remote-attachments/$operation-1-report.pdf")
+        val ordinary = bridgeDocument("C:/Users/sample/Downloads/$operation-normal.pdf")
+        val cache = Json.of("rows", JSONArray()
+            .put(Json.of("id", "legacy", "type", "userMessage", "text", "旧消息正文\n$valid"))
+            .put(Json.of("id", "ordinary", "type", "userMessage", "text", ordinary)))
+        val offline = Timeline()
+        offline.restore(cache)
+        assertEquals("旧消息正文", offline.renderedItem("legacy")!!.bodyText())
+        assertEquals("1-report.pdf", offline.renderedItem("legacy")!!.media().single().name())
+        assertEquals(ordinary, offline.renderedItem("ordinary")!!.bodyText())
+        assertTrue(offline.renderedItem("ordinary")!!.media().isEmpty())
+    }
+
+    private fun bridgeDocument(path: String): String = "手机发送的附件（本地路径）：${JSONObject.quote(path)}"
+}

@@ -17,6 +17,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const adb = process.env.CODEX_PREVIEW_ADB || "adb.exe";
 const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
 const emulatorLan = process.argv.includes("--emulator-lan");
+const chatShowcase = process.argv.includes("--chat-showcase");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
 }
@@ -39,14 +40,15 @@ function listen(server) {
 }
 
 async function respond(req, res) {
-  if (!image) req.resume();
+  if (!image && !chatShowcase) req.resume();
   if (!req.url.endsWith("/responses")) { res.writeHead(404).end(); return; }
   const id = "resp_" + randomUUID();
   const item = { id: "msg_" + randomUUID(), type: "message", role: "assistant", status: "in_progress", content: [] };
   const response = { id, object: "response", status: "in_progress", model: "preview", output: [] };
   const format = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
   const send = (type, fields) => res.write(format(type, fields));
-  if (image) {
+  let prompt = "";
+  if (image || chatShowcase) {
     const chunks = [];
     let input;
     try {
@@ -54,7 +56,9 @@ async function respond(req, res) {
       input = JSON.parse(Buffer.concat(chunks).toString("utf8")).input;
     } catch { res.writeHead(400).end(); return; }
     const user = Array.isArray(input) ? input.findLastIndex((entry) => entry.role === "user") : -1;
-    if (user >= 0 && Array.isArray(input[user].content) && input[user].content.some((part) => part.text?.trim() === "preview-image") &&
+    const userParts = user >= 0 && Array.isArray(input[user].content) ? input[user].content : [];
+    prompt = userParts.map((part) => part.text ?? "").join("\n").trim();
+    if (image && userParts.some((part) => part.text?.trim() === "preview-image") &&
         !input.slice(user + 1).some((entry) => entry.name === "view_image" || entry.call_id?.startsWith("call_preview_"))) {
       const args = JSON.stringify({ path: image });
       const call = { id: "fc_" + randomUUID(), type: "function_call", call_id: "call_preview_" + randomUUID(),
@@ -69,7 +73,8 @@ async function respond(req, res) {
     }
   }
   const content = { type: "output_text", text: "", annotations: [] };
-  const chunks = [
+  const longReply = chatShowcase && prompt === "preview-markdown";
+  const chunks = longReply ? markdownDemoChunks() : [
     "USB 预览已连通。\n\n",
     "这条消息经过本机 Codex App Server 和加密中转，正在流式显示。\n\n",
     "你可以返回导航，切换项目并继续会话。",
@@ -78,9 +83,10 @@ async function respond(req, res) {
   send("response.created", { response });
   send("response.output_item.added", { output_index: 0, item });
   send("response.content_part.added", { output_index: 0, content_index: 0, item_id: item.id, part: content });
+  const interval = longReply ? 18 : 250;
   const timers = chunks.map((delta, index) => setTimeout(() =>
     send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: item.id, delta }),
-    250 * (index + 1)));
+    interval * (index + 1)));
   timers.push(setTimeout(() => {
     const text = chunks.join("");
     const part = { ...content, text };
@@ -93,8 +99,42 @@ async function respond(req, res) {
         usage: { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0,
           output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 0 } },
     }));
-  }, 1100));
+  }, interval * (chunks.length + 1) + 100));
   res.on("close", () => timers.forEach(clearTimeout));
+}
+
+function markdownDemoChunks() {
+  const fence = String.fromCharCode(96).repeat(3);
+  const sample = [
+    "# 远程工作台排版验证",
+    "> 这段内容由本地验收脚本生成，用于检查流式渲染、滚动和复制。",
+    "- [x] 查看实时 Markdown",
+    "- [ ] 检查横向滚动",
+    "## 构建输出",
+    ...Array.from({ length: 8 }, (_, index) => [
+      `### 步骤 ${index + 1}`,
+      "",
+      "在手机上阅读这段较长的说明。代码块与表格保持各自的宽度。向上滚动后，新输出仍会继续到达。",
+      "",
+      `${fence}kotlin`,
+      `val stage${index + 1} = listOf("desktop-bridge", "encrypted-relay", "android-renderer")`,
+      `println(stage${index + 1}.joinToString(separator = " -> "))`,
+      fence,
+      "",
+      "| 步骤 | 预期结果 |",
+      "| --- | --- |",
+      "| 同步 | 手机显示实际回复并保留正文和完整换行 |",
+      "| 验收 | 检查键盘边界、长代码横向滚动与复制 |",
+    ].join("\n")),
+    "### 已完成",
+    "这行用于在 Android 上确认流式回复结束。",
+  ].join("\n\n");
+  const characters = Array.from(sample);
+  const chunks = [];
+  for (let offset = 0; offset < characters.length; offset += 19) {
+    chunks.push(characters.slice(offset, offset + 19).join(""));
+  }
+  return chunks;
 }
 
 let relay;
@@ -196,8 +236,11 @@ stream_max_retries = 0
   console.log(`${emulatorLan ? "模拟器局域网" : "USB"}预览已就绪 · ${phoneAddress}`);
   console.log(`测试配对文件  ${phonePairing}`);
   console.log(`手机端可浏览 Workspaces，并选取 SecondProject 或新建子文件夹。`);
+  if (chatShowcase) console.log("在样例会话发送 preview-markdown，检查长回复中的代码块、表格和流式滚动。");
   console.log(`桌面选择器测试目录  ${extraProject}`);
-  console.log("打开 Android 远程工作台，扫描配对码或导入测试配对文件。结束时输入 q 或按 Ctrl+C。");
+  console.log(process.argv.includes("--no-qr")
+    ? "在 Android 远程工作台粘贴或导入测试配对信息。结束时输入 q 或按 Ctrl+C。"
+    : "打开 Android 远程工作台，扫描配对码或导入测试配对文件。结束时输入 q 或按 Ctrl+C。");
   input = createInterface({ input: process.stdin });
   input.on("line", (line) => { if (line.trim().toLowerCase() === "q") stop(); });
   bridge.once("exit", stop);

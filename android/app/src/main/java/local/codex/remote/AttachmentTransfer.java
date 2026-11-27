@@ -16,16 +16,16 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 /** Sends a batch of app-private file snapshots. There is at most one chunk awaiting a reply. */
-final class AttachmentTransfer {
+public final class AttachmentTransfer {
     private static final String START = "remote/attachment/start";
     private static final String CHUNK = "remote/attachment/chunk";
     private static final String CANCEL = "remote/attachment/cancel";
     private static final int MAX_CHUNK = 256 * 1024;
 
-    record Part(String name, File snapshot, int bytes) {}
+    public record Part(String name, File snapshot, int bytes) {}
     private record Reply(JSONObject result, String error) {}
-    interface Call { void send(String method, JSONObject params, RemoteLink.Result callback); }
-    interface Listener {
+    public interface Call { void send(String method, JSONObject params, RemoteLink.Result callback); }
+    public interface Listener {
         void progress(int sent, int total);
         void done(List<String> uploadIds, String error, boolean canceled);
     }
@@ -35,7 +35,7 @@ final class AttachmentTransfer {
     private final Thread worker;
     private volatile boolean canceled;
 
-    AttachmentTransfer(Handler main, Call remote, String threadId, List<Part> parts, int chunkSize,
+    public AttachmentTransfer(Handler main, Call remote, String threadId, List<Part> parts, int chunkSize,
                        Listener listener) {
         this.main = main;
         this.remote = remote;
@@ -44,9 +44,9 @@ final class AttachmentTransfer {
         worker = new Thread(() -> run(threadId, parts, chunk, listener), "document-upload");
     }
 
-    void start() { worker.start(); }
+    public void start() { worker.start(); }
 
-    void cancel() {
+    public void cancel() {
         canceled = true;
         worker.interrupt();
     }
@@ -131,7 +131,7 @@ final class AttachmentTransfer {
         if (reply.error != null) throw new RemoteFailure(reply.error);
     }
 
-    static void release(Handler main, Call remote, List<String> ids) {
+    public static void release(Handler main, Call remote, List<String> ids) {
         for (String id : ids) release(main, remote, id, 2_000);
     }
 

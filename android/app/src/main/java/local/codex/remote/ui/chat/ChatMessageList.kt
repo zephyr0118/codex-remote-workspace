@@ -1,0 +1,522 @@
+package local.codex.remote.ui.chat
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import local.codex.remote.ConversationQuestions
+import local.codex.remote.Timeline
+import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.ui.components.MarkdownRenderer
+import local.codex.remote.ui.components.SelectableMarkdownBlock
+import local.codex.remote.ui.components.StreamPulse
+import local.codex.remote.ui.theme.CodexShapes
+import local.codex.remote.ui.theme.CodexSpacing
+import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.CodexTypography
+
+data class ChatMessageActions(
+    val onQuote: (String) -> Unit,
+    val onBranch: (String) -> Unit,
+    val onRevert: (String) -> Unit,
+    val onAnswer: (String, Int, String) -> Unit,
+    val onLoadEarlier: () -> Unit,
+    val onOpenActivity: () -> Unit,
+    val onOpenOutput: (Timeline.RenderRow) -> Unit,
+    val onOpenImage: (Timeline.RenderRow) -> Unit,
+    val onOpenAttachedImage: (Timeline.MessageMedia) -> Unit = {},
+    val onRetryHistory: () -> Unit = onLoadEarlier,
+)
+
+internal sealed interface ConversationEntry {
+    val key: String
+    data class Message(val row: Timeline.RenderRow) : ConversationEntry { override val key = "message/${row.id()}" }
+    data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry
+}
+
+internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<ConversationEntry> {
+    fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
+    val activities = rows.asSequence().filterNot { it.isChatMessage() }.groupBy(::groupKey)
+    val emitted = mutableSetOf<String>()
+    return rows.mapNotNull { row ->
+        if (row.isChatMessage()) ConversationEntry.Message(row)
+        else groupKey(row).takeIf(emitted::add)?.let { key -> ConversationEntry.Group(key, activities.getValue(key)) }
+    }
+}
+
+private data class QuestionKey(val item: String, val index: Int, val title: String)
+private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
+    val key: QuestionKey get() = QuestionKey(item, question.index(), question.title())
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatMessageList(
+    state: SessionUiState,
+    actions: ChatMessageActions,
+    modifier: Modifier = Modifier,
+    focusRowId: String? = null,
+    onFocusConsumed: () -> Unit = {},
+) {
+    val colors = CodexTheme.colors
+    val list = rememberLazyListState()
+    val entries = remember(state.rows) { conversationEntries(state.rows) }
+    val markdown = remember(state.threadId) { ReplyMarkdownCache() }
+    val documents = markdown.documents
+    val listItems = remember(entries, state.activeTurn, documents) { conversationListItems(entries, state.activeTurn, documents) }
+    val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
+        state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
+    })
+    val markdownRequests by rememberUpdatedState(remember(state.rows, runningReplies, documents) {
+        state.rows.mapNotNull { row ->
+            val loaded = documents[row.id()]
+            if ((loaded != null || row.id() in runningReplies) && loaded?.source != row.text())
+                MarkdownRequest(row.id(), row.text()) else null
+        }
+    })
+    suspend fun prepareReply(request: MarkdownRequest) {
+        markdown.prepare(request) { id ->
+            val anchor = replyAnchor(id)
+            id in runningReplies || list.layoutInfo.visibleItemsInfo.any { item ->
+                val key = item.key as? String
+                key == anchor || key?.startsWith("$anchor/") == true
+            }
+        }
+    }
+    val answers = remember(state.rows) {
+        state.rows.asSequence().flatMap { it.questionReplies().asSequence() }
+            .map { QuestionKey(it.itemId(), it.index(), it.question()) }.toSet()
+    }
+    val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
+    val nearEnd by remember(list, threshold) { derivedStateOf { list.nearEnd(threshold) } }
+    var following by rememberSaveable(state.threadId) { mutableStateOf(true) }
+    var dragging by remember { mutableStateOf(false) }
+    var hasDragged by remember { mutableStateOf(false) }
+    var focusedActivity by remember { mutableStateOf<String?>(null) }
+    var pendingQuestion by remember { mutableStateOf<QuestionTarget?>(null) }
+    val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" }
+    val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
+    var seenReply by rememberSaveable(state.threadId) { mutableStateOf(replyMark) }
+
+    LaunchedEffect(markdown) {
+        snapshotFlow { markdownRequests }.collect { requests ->
+            requests.forEach { prepareReply(it) }
+        }
+    }
+    LaunchedEffect(list) {
+        list.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> { dragging = true; hasDragged = true; following = false }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
+                else -> Unit
+            }
+        }
+    }
+    LaunchedEffect(list, dragging) {
+        if (!dragging && hasDragged) snapshotFlow { list.isScrollInProgress }.collect { moving ->
+            if (!moving && hasDragged) {
+                hasDragged = false
+                if (list.nearEnd(threshold)) following = true
+            }
+        }
+    }
+    LaunchedEffect(listItems, following, focusRowId) {
+        if (following && listItems.isNotEmpty() && !dragging && focusRowId == null) {
+            withFrameNanos { }
+            list.moveToEnd(listItems.size)
+            seenReply = replyMark
+        }
+    }
+    LaunchedEffect(focusRowId, entries, listItems) {
+        if (focusRowId != null) {
+            val target = entries.firstOrNull { entry ->
+                when (entry) {
+                    is ConversationEntry.Message -> entry.row.id() == focusRowId
+                    is ConversationEntry.Group -> entry.rows.any { it.id() == focusRowId }
+                }
+            }
+            val itemIndex = if (target != null) listItems.indexOfFirst { it.key == target.key } else -1
+            if (itemIndex >= 0) {
+                following = false
+                focusedActivity = if (target is ConversationEntry.Group) focusRowId else null
+                list.scrollToItem(itemIndex + 1)
+                onFocusConsumed()
+            }
+        }
+    }
+    LaunchedEffect(answers, pendingQuestion) {
+        val target = pendingQuestion
+        if (target != null && target.key in answers) pendingQuestion = null
+    }
+
+    Box(modifier.fillMaxSize()) {
+        PullToRefreshBox(isRefreshing = state.history.loading && state.history.loaded,
+            onRefresh = {
+                if (state.history.canLoadEarlier) {
+                    following = false
+                    actions.onLoadEarlier()
+                } else actions.onRetryHistory()
+            }, modifier = Modifier.fillMaxSize()) {
+            LazyColumn(state = list, modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
+                    top = CodexSpacing.small, bottom = CodexSpacing.comfortable),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+                item(key = "chat-history") {
+                    EarlierMessages(state.history, actions.copy(onLoadEarlier = {
+                        following = false
+                        actions.onLoadEarlier()
+                    }))
+                }
+                items(listItems, key = { it.key }, contentType = { it.contentType }) { item ->
+                    when (item) {
+                        is ConversationListItem.Block -> SelectableMarkdownBlock(item.value, item.partial)
+                        is ConversationListItem.AwaitingReply -> {
+                            if (item.request.rowId !in runningReplies) {
+                                LaunchedEffect(markdown, item.request) { prepareReply(item.request) }
+                            }
+                            if (item.request.source.isNotBlank()) Box(Modifier.fillMaxWidth().heightIn(min = 24.dp))
+                        }
+                        is ConversationListItem.ReplyFooter -> {
+                            val row = item.row
+                            Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                                if (item.streaming) StreamPulse(Modifier.padding(vertical = CodexSpacing.grid))
+                                AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
+                                    "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers) { question, option ->
+                                    pendingQuestion = QuestionTarget(row.id(), question, option)
+                                }
+                            }
+                        }
+                        is ConversationListItem.Original -> when (val entry = item.entry) {
+                            is ConversationEntry.Group -> TimelineActivityGroup(entry.rows, state.activeTurn, actions, focusedActivity)
+                            is ConversationEntry.Message -> {
+                                val row = entry.row
+                                if (row.type() == "userMessage") UserBubble(row, actions)
+                                else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                                    val streaming = row.isStreamingReply(state.activeTurn)
+                                    if (!row.questionFallback() && (row.text().isNotBlank() || streaming)) MarkdownRenderer(row.text(), streaming)
+                                    AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
+                                        "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers) { question, option ->
+                                        pendingQuestion = QuestionTarget(row.id(), question, option)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (entries.isEmpty() && state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
+            Text("开始和 Codex 对话", Modifier.align(Alignment.Center), style = CodexTypography.bodyDefault, color = colors.textSecondary)
+        }
+        if (!following && !nearEnd && entries.isNotEmpty()) {
+            Surface(onClick = { following = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
+                color = colors.surfaceBase, contentColor = colors.accentPrimary, shape = CodexShapes.pill,
+                shadowElevation = 3.dp, border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
+                Row(Modifier.heightIn(min = 44.dp).padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                    Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(16.dp))
+                    Text(if (seenReply != replyMark) "有新回复" else "回到最新", style = CodexTypography.captionMeta)
+                }
+            }
+        }
+    }
+    pendingQuestion?.let { target ->
+        InlineQuestionSheet(target, state.ready, state.composer.sending, state.actionError, onDismiss = { pendingQuestion = null },
+            onReply = { actions.onAnswer(target.item, target.question.index(), it) })
+    }
+}
+
+private fun LazyListState.nearEnd(threshold: Int): Boolean {
+    val visible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return true
+    return visible.index == layoutInfo.totalItemsCount - 1 && visible.offset + visible.size <= layoutInfo.viewportEndOffset + threshold
+}
+
+private suspend fun LazyListState.moveToEnd(index: Int) {
+    if (layoutInfo.visibleItemsInfo.lastOrNull()?.index != index) scrollToItem(index)
+    val viewport = layoutInfo
+    val tail = viewport.visibleItemsInfo.lastOrNull()?.takeIf { it.index == index } ?: return
+    val remaining = tail.offset + tail.size - viewport.viewportEndOffset
+    if (remaining > 0) scrollBy(remaining.toFloat())
+}
+
+@Composable
+private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
+    val colors = CodexTheme.colors
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val maximum = maxWidth * .82f
+        Surface(Modifier.align(Alignment.CenterEnd).widthIn(max = maximum), shape = CodexShapes.userBubble, color = colors.accentSoftBg,
+            contentColor = colors.textPrimary) {
+            Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                if (row.bodyText().isNotEmpty()) {
+                    if (row.bodyText().startsWith("> ")) MarkdownRenderer(row.bodyText())
+                    else Text(row.bodyText(), style = CodexTypography.bodyChat)
+                }
+                val images = row.media().filter { it.kind() == "image" && it.imageData().isNotEmpty() }
+                if (images.isNotEmpty()) {
+                    images.chunked(3).forEach { cluster ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                            cluster.forEach { image ->
+                                MessageThumbnail(image, Modifier.weight(1f)) { actions.onOpenAttachedImage(image) }
+                            }
+                            repeat(3 - cluster.size) { Box(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+                row.media().filter { it.kind() != "image" || it.imageData().isEmpty() }.forEach { part ->
+                    val icon = when (part.kind()) { "image" -> Icons.Rounded.Image; "audio" -> Icons.Rounded.AudioFile; else -> Icons.Rounded.InsertDriveFile }
+                    Row(Modifier.clip(CodexShapes.badge).background(colors.surfaceBase).padding(CodexSpacing.small),
+                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(icon, null, Modifier.size(16.dp), tint = colors.textSecondary)
+                        Text(part.name(), maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.textSecondary,
+                            style = CodexTypography.captionMeta)
+                    }
+                }
+                if (row.clipped()) TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整消息") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageThumbnail(media: Timeline.MessageMedia, modifier: Modifier, onClick: () -> Unit) {
+    val colors = CodexTheme.colors
+    val thumbnail by produceState<Bitmap?>(null, media.imageData()) {
+        value = withContext(Dispatchers.Default) { decodeThumbnail(media.imageData()) }
+    }
+    Surface(onClick = onClick, modifier = modifier.aspectRatio(1f), shape = CodexShapes.card,
+        color = colors.surfaceElevated, enabled = thumbnail != null) {
+        val decoded = thumbnail
+        if (decoded != null) Image(decoded.asImageBitmap(), "预览${media.name()}", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Image, media.name(), Modifier.size(20.dp)) }
+    }
+}
+
+private fun decodeThumbnail(data: String): Bitmap? = try {
+    val payload = Base64.decode(data.substringAfter(','), Base64.NO_WRAP)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(payload, 0, payload.size, bounds)
+    if (bounds.outWidth !in 1..32_768 || bounds.outHeight !in 1..32_768 || bounds.outMimeType == null ||
+        !data.startsWith("data:${bounds.outMimeType};base64,")) null
+    else {
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 320) sample *= 2
+        BitmapFactory.decodeByteArray(payload, 0, payload.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+} catch (_: IllegalArgumentException) { null }
+
+@Suppress("DEPRECATION")
+@Composable
+private fun AssistantReplyFooter(
+    row: Timeline.RenderRow,
+    ready: Boolean,
+    canFork: Boolean,
+    canRevert: Boolean,
+    idle: Boolean,
+    actions: ChatMessageActions,
+    answers: Set<QuestionKey>,
+    openQuestion: (ConversationQuestions.Question, String?) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    val colors = CodexTheme.colors
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+        row.questions().forEach { question ->
+            val answered = QuestionKey(row.id(), question.index(), question.title()) in answers
+            Surface(Modifier.fillMaxWidth(), color = colors.surfaceBase, shape = CodexShapes.card,
+                border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
+                Column(Modifier.padding(CodexSpacing.compact), verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    MarkdownRenderer(question.title())
+                    if (answered) Text("已回答", color = colors.textSecondary, style = CodexTypography.captionMeta)
+                    else {
+                        question.options().forEach { option ->
+                            OutlinedButton(onClick = { openQuestion(question, option) }, enabled = ready, modifier = Modifier.fillMaxWidth(),
+                                shape = CodexShapes.card) { Text(option, modifier = Modifier.fillMaxWidth()) }
+                        }
+                        TextButton(onClick = { openQuestion(question, null) }, enabled = ready) {
+                            Text(if (question.options().isEmpty()) "填写回答" else "自己填写")
+                        }
+                    }
+                }
+            }
+        }
+        if (row.outputDeferred() || row.clipped()) TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整回复") }
+        AnimatedVisibility(row.settled() && row.text().isNotBlank(), enter = fadeIn()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = {
+                    clipboard.setText(AnnotatedString(row.text()))
+                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                }) { Icon(Icons.Rounded.ContentCopy, "复制全文", Modifier.size(18.dp), tint = colors.textSecondary) }
+                TextButton(onClick = { actions.onQuote(row.text()) }) {
+                    Icon(Icons.AutoMirrored.Rounded.Reply, null, Modifier.size(18.dp), tint = colors.textSecondary)
+                    Text("回复", color = colors.textSecondary, modifier = Modifier.padding(start = CodexSpacing.grid))
+                }
+                if (row.turnId().isNotEmpty() && canFork) {
+                    IconButton(onClick = { actions.onBranch(row.turnId()) }, enabled = ready) {
+                        Icon(Icons.Rounded.Share, "从此轮分支", Modifier.size(18.dp),
+                            tint = colors.textSecondary.copy(alpha = if (ready) 1f else .60f))
+                    }
+                }
+                if (row.turnId().isNotEmpty() && canRevert) {
+                    val enabled = ready && idle
+                    IconButton(onClick = { actions.onRevert(row.turnId()) }, enabled = enabled) {
+                        Icon(Icons.Rounded.Restore, "回退至此轮前", Modifier.size(18.dp),
+                            tint = colors.textSecondary.copy(alpha = if (enabled) 1f else .60f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun InlineQuestionSheet(
+    target: QuestionTarget,
+    ready: Boolean,
+    submitting: Boolean,
+    error: String,
+    onDismiss: () -> Unit,
+    onReply: (String) -> Unit,
+) {
+    val colors = CodexTheme.colors
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = remember { FocusRequester() }
+    var selected by remember(target) { mutableStateOf(target.option) }
+    var custom by remember(target) { mutableStateOf("") }
+    var attempted by remember(target) { mutableStateOf(false) }
+    val current = (selected ?: custom).trim()
+    LaunchedEffect(selected) {
+        if (selected == null) {
+            withFrameNanos { }
+            focus.requestFocus()
+            keyboard?.show()
+        }
+    }
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true,
+        confirmValueChange = { !submitting || it != SheetValue.Hidden })
+    ModalBottomSheet(onDismissRequest = { if (!submitting) onDismiss() }, sheetState = sheet,
+        shape = CodexShapes.sheet, containerColor = colors.surfaceBase, tonalElevation = 0.dp) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(CodexSpacing.pageHorizontal),
+            verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+            Text("回答 Codex", style = CodexTypography.displayTitle)
+            MarkdownRenderer(target.question.title())
+            target.question.options().forEach { option ->
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CodexShapes.card)
+                    .background(if (selected == option) colors.accentSoftBg else colors.surfaceElevated)
+                    .selectable(selected = selected == option, enabled = !submitting, role = Role.RadioButton, onClick = {
+                        selected = option
+                        keyboard?.hide()
+                    }).padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    RadioButton(selected == option, onClick = null, enabled = !submitting)
+                    Text(option, style = CodexTypography.bodyDefault)
+                }
+            }
+            if (target.question.options().isNotEmpty()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CodexShapes.card)
+                    .background(if (selected == null) colors.accentSoftBg else colors.surfaceElevated)
+                    .selectable(selected = selected == null, enabled = !submitting, role = Role.RadioButton, onClick = { selected = null })
+                    .padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    RadioButton(selected == null, onClick = null, enabled = !submitting)
+                    Text("自己填写", style = CodexTypography.bodyDefault)
+                }
+            }
+            if (selected == null) OutlinedTextField(custom, { custom = it }, label = { Text("输入你的回答") },
+                enabled = !submitting, maxLines = 5, modifier = Modifier.fillMaxWidth().focusRequester(focus), shape = CodexShapes.field)
+            if (attempted && error.isNotEmpty()) Text(error, style = CodexTypography.bodyDefault, color = colors.diffDelText)
+            Button(onClick = {
+                keyboard?.hide()
+                attempted = true
+                onReply(current)
+            }, enabled = ready && !submitting && current.isNotEmpty(), shape = CodexShapes.field, modifier = Modifier.fillMaxWidth()) {
+                if (submitting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
+                else Text("发送回答")
+            }
+        }
+    }
+}

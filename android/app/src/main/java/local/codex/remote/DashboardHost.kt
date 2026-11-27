@@ -1,9 +1,13 @@
 package local.codex.remote
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import android.view.ViewGroup
-import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -15,25 +19,33 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.CreationExtras
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.ThreadUiState
-import local.codex.remote.data.remote.RemoteRepository
+import local.codex.remote.ui.chat.ChatScreen
+import local.codex.remote.ui.chat.ChatViewModel
 import local.codex.remote.ui.home.HomeActions
 import local.codex.remote.ui.home.HomeScreen
 import local.codex.remote.ui.home.HomeViewModel
@@ -49,13 +61,15 @@ import local.codex.remote.ui.search.GlobalSearchViewModel
 import local.codex.remote.ui.search.SearchFilter
 import local.codex.remote.ui.theme.CodexRemoteTheme
 import local.codex.remote.ui.theme.LocalCodexColors
+import org.json.JSONObject
 
 internal class DashboardHost(
-    private val activity: MainActivity,
-    private val repository: RemoteRepository,
-    private val chatView: FrameLayout,
+    private val activity: ComponentActivity,
+    private val workspace: WorkspaceConnection,
     restored: Bundle?,
 ) {
+    private val repository = workspace.repository()
+    private val navigation = ViewModelProvider(activity)[WorkspaceNavigation::class.java]
     private val home = ViewModelProvider(activity, HomeViewModel.factory(repository))[HomeViewModel::class.java]
     private val search = ViewModelProvider(activity, object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -63,15 +77,25 @@ internal class DashboardHost(
             GlobalSearchViewModel(repository) as T
     })[GlobalSearchViewModel::class.java]
     private val preferences = PreferencesStore.get(activity)
-    private val chatVisible = MutableStateFlow(false)
     private val sheet = MutableStateFlow<Sheet?>(null)
     private val pairing = MutableStateFlow(PairingValues())
     private val pairingError = MutableStateFlow("")
-
-    val view = ComposeView(activity).apply {
-        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-        setContent { DashboardContent() }
+    private val notificationPermission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) preferences.setBackgroundConnection(true)
+        else notify("允许通知后即可开启后台保持连接。")
     }
+
+    private val device = WorkspaceDeviceRequests(
+        activity, workspace, restored,
+        onPair = { config -> applyPairing(config).takeIf { it.isNotEmpty() }?.let(::notify) },
+        onAttachment = { threadId, uris, images, cleanup ->
+            val chat = navigation.chat.value?.viewModel
+            if (chat?.threadId == threadId) chat.attach(uris, images, cleanup) else cleanup.run()
+        },
+        notify = ::notify,
+    )
+    private var startingThread = false
+    private var waitingForDesktop = false
 
     init {
         val project = restored?.getString("selected-project").orEmpty()
@@ -81,8 +105,20 @@ internal class DashboardHost(
                 3 -> HomeFilter.ARCHIVED
                 else -> HomeFilter.ALL
             }
-        if (restored != null) {
+        if (restored != null && !navigation.restored) {
             if (project.isNotEmpty()) home.selectProject(project) else home.selectFilter(filter)
+            val restoredThread = restored.getString("chat-thread").orEmpty()
+            if (restoredThread.isNotEmpty()) {
+                val seed = Json.of("id", restoredThread, "projectId", restored.getString("chat-project").orEmpty())
+                showChat(seed, restored.getBoolean("chat-archived"))
+            }
+        }
+        navigation.restored = true
+        activity.lifecycleScope.launch {
+            workspace.draftsVersion.collect {
+                val chat = navigation.chat.value?.viewModel ?: return@collect
+                chat.restoreDraft(workspace.draft(chat.threadId))
+            }
         }
     }
 
@@ -95,50 +131,65 @@ internal class DashboardHost(
     fun save(state: Bundle) {
         state.putString("home-filter", home.uiState.value.filter.name)
         state.putString("selected-project", home.uiState.value.selectedProject)
+        navigation.chat.value?.let { chat ->
+            state.putString("chat-thread", chat.viewModel.threadId)
+            state.putString("chat-project", Json.string(chat.record, "projectId"))
+            state.putBoolean("chat-archived", workspace.isArchived(chat.viewModel.threadId))
+        }
+        device.save(state)
     }
 
-    fun showHome() {
-        chatVisible.value = false
+    fun flush() {
+        navigation.chat.value?.viewModel?.flushCache()
+        workspace.flush()
+    }
+
+    private fun showHome() {
+        navigation.closeChat()
         home.navigate(HomeDestination.HOME)
         home.editQuery("")
     }
 
-    fun resetPairingContext() {
-        chatVisible.value = false
+    private fun resetPairingContext() {
+        navigation.closeChat()
         sheet.value = null
         home.editQuery("")
         home.selectFilter(HomeFilter.ALL)
         search.changeQuery("")
         search.changeFilter(SearchFilter.ALL)
+        device.resetAttachmentRequests()
     }
 
-    fun showChat() {
-        chatVisible.value = true
-        home.navigate(HomeDestination.HOME)
-        home.editQuery("")
+    private fun selectProject(id: String) {
+        home.selectProject(id)
+        showHome()
     }
-
-    fun selectProject(id: String) = home.selectProject(id)
-    fun activeProject(): String = home.uiState.value.selectedProject
-    fun openDrawer() = setDrawer(true)
 
     private fun setDrawer(open: Boolean) {
-        if (open) activity.dismissKeyboard()
         if (!open) home.editQuery("")
         home.showDrawer(open)
     }
 
     fun showPairing() {
-        activity.dashboardDestinationChanged()
-        pairing.value = activity.savedPairing().toValues()
+        navigation.advance()
+        pairing.value = workspace.pairing().toValues()
         pairingError.value = ""
         home.editQuery("")
         home.navigate(HomeDestination.PAIRING)
     }
 
-    fun updatePairing(config: ConnectionConfig?) {
-        if (home.uiState.value.destination == HomeDestination.PAIRING) pairing.value = config.toValues()
-        pairingError.value = ""
+    private fun applyPairing(config: ConnectionConfig): String {
+        val previous = workspace.pairing()
+        return try {
+            workspace.applyPairing(config)
+            if (previous == null || !previous.samePairing(config)) resetPairingContext()
+            pairing.value = config.toValues()
+            ""
+        } catch (error: IllegalArgumentException) {
+            error.message ?: "请核对配对信息。"
+        } catch (_: Exception) {
+            "配对信息无法写入本机安全存储。"
+        }
     }
 
     private fun leavePairing() {
@@ -147,14 +198,8 @@ internal class DashboardHost(
         home.navigate(HomeDestination.HOME)
     }
 
-    fun showProjectSelection() { sheet.value = Sheet.ChooseProject }
-
-    fun showFolderSelection(canPickOnPhone: Boolean, canPickOnDesktop: Boolean) {
-        sheet.value = Sheet.ChooseFolder(canPickOnPhone, canPickOnDesktop)
-    }
-
     private fun openSearch() {
-        activity.dashboardDestinationChanged()
+        navigation.advance()
         home.editQuery("")
         home.navigate(HomeDestination.SEARCH)
         search.searchNow()
@@ -164,7 +209,28 @@ internal class DashboardHost(
         val state = home.uiState.value
         val thread = (state.threads + state.archivedThreads).firstOrNull { it.id == id }
         val seed = thread?.threadRecord() ?: Json.of("id", id)
-        activity.openDashboardThread(seed, thread?.archived == true, pending)
+        showChat(seed, thread?.archived == true, pending)
+    }
+
+    private fun showChat(seed: JSONObject, archived: Boolean = false, pending: Boolean = false) {
+        val id = Json.string(seed, "id").ifBlank { return }
+        val previous = navigation.chat.value
+        if (previous?.viewModel?.threadId == id) {
+            if (pending) navigation.chat.value = previous.copy(openRequest = previous.openRequest + 1)
+        } else {
+            val record = workspace.threadRecord(seed, archived)
+            val name = Json.first(Json.string(seed, "name"), WorkspaceConnection.threadName(record))
+            val project = home.uiState.value.projects.firstOrNull { it.id == Json.string(record, "projectId") }?.title
+                ?: workspace.projectName(record)
+            val factory = ChatViewModel.factory(
+                repository = repository, threadId = id, title = name, projectName = project,
+                initialDraft = workspace.draft(id), persistDraft = { workspace.rememberDraft(id, it) },
+                attachmentContext = activity.applicationContext, cache = workspace.cache(),
+            )
+            navigation.openChat(record, factory, pending)
+        }
+        home.navigate(HomeDestination.HOME)
+        home.editQuery("")
     }
 
     private fun cycleTheme() = preferences.setThemeMode(
@@ -175,29 +241,168 @@ internal class DashboardHost(
         },
     )
 
+    private fun notify(message: String) {
+        if (!activity.isDestroyed) Toast.makeText(activity, message.take(220), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun setBackgroundConnection(enabled: Boolean) {
+        if (enabled && Build.VERSION.SDK_INT >= 33 &&
+            activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else preferences.setBackgroundConnection(enabled)
+    }
+
+    private fun reconnect() {
+        if (workspace.pairing() == null) showPairing() else workspace.refresh()
+    }
+
+    private fun ensureReady(message: String): Boolean {
+        if (workspace.ready()) return true
+        if (workspace.pairing() == null) showPairing() else notify(message)
+        return false
+    }
+
+    private fun createThread() {
+        if (!ensureReady("电脑上线后即可新建会话。")) return
+        val active = navigation.chat.value
+        val project = if (active == null) home.uiState.value.selectedProject else Json.string(active.record, "projectId")
+        if (project.isEmpty()) sheet.value = Sheet.ChooseProject else startThread(project)
+    }
+
+    private fun startThread(projectId: String) {
+        if (!ensureReady("电脑上线后即可新建会话。") || startingThread) return
+        if (!workspace.supports("thread/start")) {
+            notify("这台电脑的桥接暂不支持新建会话。")
+            return
+        }
+        val source = navigation.revision
+        startingThread = true
+        activity.lifecycleScope.launch {
+            try {
+                val result = repository.call("thread/start", Json.of("projectId", projectId))
+                val thread = requireNotNull(result.optJSONObject("thread")) { "电脑未返回新会话。" }
+                workspace.appendThread(thread)
+                if (navigation.revision == source) showChat(thread)
+                else notify("会话已创建，可在项目中打开。")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notify(failure.message ?: "无法新建会话。")
+            } finally {
+                startingThread = false
+            }
+        }
+    }
+
+    private fun createProject() {
+        if (!ensureReady("电脑上线后即可新增项目。")) return
+        if (waitingForDesktop) {
+            notify("请在电脑弹出的窗口中选择文件夹。")
+            return
+        }
+        val phone = workspace.supports("remote/fs/list") && workspace.supports("remote/project/createFromPath")
+        val desktop = workspace.supports("remote/project/create")
+        if (phone || desktop) sheet.value = Sheet.ChooseFolder(phone, desktop)
+        else notify("请更新电脑桥接后新增项目。")
+    }
+
+    private fun acceptProject(project: JSONObject) {
+        val id = workspace.rememberProject(project)
+        if (id.isNotEmpty() && navigation.chat.value == null) selectProject(id)
+        if (id.isNotEmpty()) notify("项目已添加到电脑。")
+    }
+
+    private fun createProjectOnDesktop(name: String) {
+        if (waitingForDesktop || !ensureReady("电脑上线后即可新增项目。")) return
+        val source = navigation.revision
+        waitingForDesktop = true
+        activity.lifecycleScope.launch {
+            try {
+                val result = desktopProjectResult(name)
+                when {
+                    result == null -> notify("尚未收到项目结果，请在电脑上选择文件夹。")
+                    result.optBoolean("ok") -> {
+                        val project = requireNotNull(result.optJSONObject("project")) { "电脑未返回新增项目。" }
+                        val id = workspace.rememberProject(project)
+                        if (id.isNotEmpty() && navigation.revision == source && navigation.chat.value == null) selectProject(id)
+                        notify("项目已添加到电脑。")
+                    }
+                    result.optBoolean("cancelled") -> notify("已取消新增项目。")
+                    else -> notify(Json.first(Json.string(result, "error"), "未能添加项目。"))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notify(failure.message ?: "未能在电脑打开文件夹选择器。")
+            } finally {
+                waitingForDesktop = false
+            }
+        }
+    }
+
+    private suspend fun desktopProjectResult(name: String): JSONObject? = coroutineScope {
+        val results = Channel<JSONObject>(8)
+        val events = launch(start = CoroutineStart.UNDISPATCHED) {
+            repository.events.collect { event ->
+                if (event.method == "remote/project/create/result") results.trySend(event.params())
+            }
+        }
+        try {
+            val ack = repository.call("remote/project/create", Json.of("name", name))
+            val requestId = Json.string(ack, "requestId")
+            require(ack.optBoolean("pending") && requestId.isNotEmpty()) { "未能在电脑打开文件夹选择器。" }
+            notify("请在电脑弹出的窗口中选择文件夹。")
+            withTimeoutOrNull(150_000L) {
+                var result: JSONObject
+                do { result = results.receive() } while (Json.string(result, "requestId") != requestId)
+                result
+            }
+        } finally {
+            events.cancel()
+            results.close()
+        }
+    }
+
+    private fun renameProject(id: String, name: String) {
+        if (!ensureReady("电脑上线后即可重命名项目。")) return
+        activity.lifecycleScope.launch {
+            try {
+                val previous = workspace.projectChoices().firstOrNull { Json.string(it, "id") == id }
+                val result = repository.call("project/update", Json.of("projectId", id, "name", name))
+                val updated = result.optJSONObject("project")?.takeIf { Json.string(it, "id") == id }
+                    ?: Json.of("id", id, "name", name, "roots", previous?.optJSONArray("roots"))
+                workspace.rememberProject(updated)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notify(failure.message ?: "未能重命名项目。")
+            }
+        }
+    }
+
     private val homeActions = HomeActions(
         onDrawerChange = ::setDrawer,
         onCycleTheme = ::cycleTheme,
         onPairing = ::showPairing,
-        onReconnect = activity::refreshConnection,
+        onReconnect = ::reconnect,
         onSearch = ::openSearch,
         onNewThread = {
             setDrawer(false)
-            activity.createThread()
+            createThread()
         },
         onNewProject = {
             setDrawer(false)
-            activity.createProject()
+            createProject()
         },
         onFilter = {
             home.editQuery("")
             home.selectFilter(it)
-            activity.backToHome(false)
+            showHome()
         },
-        onProject = { activity.showProject(it) },
+        onProject = ::selectProject,
         onRefresh = {
             if (home.uiState.value.filter == HomeFilter.ARCHIVED) home.loadArchive()
-            else activity.refreshDashboard()
+            else workspace.refresh()
         },
         onThread = { showThread(it) },
         onPin = { id, pinned -> home.setThreadPinned(id, pinned) },
@@ -213,17 +418,25 @@ internal class DashboardHost(
 
     private val pairingActions = PairingActions(
         onBack = ::leavePairing,
-        onScan = activity::scanPairing,
+        onScan = device::scanPairing,
         onPaste = {
-            activity.pastePairing()?.let {
-                updatePairing(it)
-                activity.toast("已读取配对信息，点按保存并连接。")
+            device.pastePairing()?.let {
+                pairing.value = it.toValues()
+                pairingError.value = ""
+                notify("已读取配对信息，点按保存并连接。")
             }
         },
-        onImport = activity::pickPairing,
-        onSave = { pairingError.value = activity.savePairing(it.endpoint, it.token, it.key, it.lanMode) },
-        onUnpair = activity::clearPairing,
-        onReconnect = activity::refreshConnection,
+        onImport = device::pickPairing,
+        onSave = {
+            pairingError.value = applyPairing(ConnectionConfig(it.endpoint, it.token, it.key, it.lanMode))
+        },
+        onUnpair = {
+            workspace.forgetPairing()
+            resetPairingContext()
+            pairing.value = PairingValues()
+            pairingError.value = ""
+        },
+        onReconnect = ::reconnect,
     )
 
     private val searchActions = GlobalSearchActions(
@@ -234,16 +447,19 @@ internal class DashboardHost(
         onRetry = search::retry,
         onBack = { home.navigate(HomeDestination.HOME) },
         onOpen = { result ->
-            activity.openDashboardThread(result.threadRecord(), result.archived, false)
+            showChat(result.threadRecord(), result.archived)
         },
     )
 
     @Composable
-    private fun DashboardContent() {
+    fun Content() {
         val mode by preferences.themeMode.collectAsStateWithLifecycle()
         val state by home.uiState.collectAsStateWithLifecycle()
-        val showChat by chatVisible.collectAsStateWithLifecycle()
+        val activeChat by navigation.chat.collectAsStateWithLifecycle()
+        val showChat = activeChat != null
         val modal by sheet.collectAsStateWithLifecycle()
+        val focus = LocalFocusManager.current
+        LaunchedEffect(state.drawerOpen) { if (state.drawerOpen) focus.clearFocus() }
         val dark = when (mode) {
             ThemeMode.SYSTEM -> isSystemInDarkTheme()
             ThemeMode.DARK -> true
@@ -261,7 +477,7 @@ internal class DashboardHost(
                 state.drawerOpen -> setDrawer(false)
                 state.destination == HomeDestination.PAIRING -> leavePairing()
                 state.destination == HomeDestination.SEARCH -> home.navigate(HomeDestination.HOME)
-                showChat -> activity.backFromChat()
+                showChat -> showHome()
                 else -> home.selectFilter(HomeFilter.ALL)
             }
         }
@@ -271,7 +487,9 @@ internal class DashboardHost(
                     HomeDestination.PAIRING -> {
                         val fields by pairing.collectAsStateWithLifecycle()
                         val error by pairingError.collectAsStateWithLifecycle()
-                        PairingScreen(state.connection, state.synchronization, fields, pairingActions, error = error)
+                        val backgroundConnection by preferences.backgroundConnection.collectAsStateWithLifecycle()
+                        PairingScreen(state.connection, state.synchronization, fields, pairingActions, error = error,
+                            backgroundConnection = backgroundConnection, onBackgroundConnection = ::setBackgroundConnection)
                     }
                     HomeDestination.SEARCH -> {
                         val results by search.uiState.collectAsStateWithLifecycle()
@@ -287,31 +505,44 @@ internal class DashboardHost(
                         GlobalSearchScreen(visibleResults, names, searchActions)
                     }
                     HomeDestination.HOME -> WorkspaceNavigationDrawer(state, mode, homeActions) {
-                        if (showChat) {
-                            AndroidView(
-                                factory = { context ->
-                                    (chatView.parent as? ViewGroup)?.removeView(chatView)
-                                    FrameLayout(context).apply { addView(chatView, FrameLayout.LayoutParams(-1, -1)) }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                                onRelease = { it.removeView(chatView) },
-                                update = {},
-                            )
+                        val opened = activeChat
+                        if (opened != null) {
+                            key(opened.viewModel.threadId) {
+                                val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
+                                ChatScreen(
+                                    viewModel = opened.viewModel,
+                                    operations = operations,
+                                    openRequest = opened.openRequest,
+                                    onConsumeRequest = { navigation.consumeRequest(opened.openRequest) },
+                                    onBack = ::showHome,
+                                    onNewThread = ::createThread,
+                                    onOpenThread = { thread ->
+                                        workspace.appendThread(thread)
+                                        showChat(thread)
+                                    },
+                                    onCamera = { device.photo(opened.viewModel.threadId) },
+                                    onGallery = { device.gallery(opened.viewModel.threadId) },
+                                    onDocuments = { device.documents(opened.viewModel.threadId) },
+                                )
+                            }
                         } else homeState.SaveableStateProvider("home") { HomeScreen(state, homeActions) }
                     }
                 }
                 when (val current = modal) {
                     Sheet.ChooseProject -> ProjectSelectionSheet(
                         projects = state.projects,
-                        onChoose = { id -> sheet.value = null; activity.startThread(id) },
-                        onCreate = { activity.createProject() },
+                        onChoose = { id ->
+                            sheet.value = null
+                            startThread(id)
+                        },
+                        onCreate = ::createProject,
                         onDismiss = { sheet.value = null },
                     )
                     is Sheet.ChooseFolder -> WorkspaceFolderSheet(
                         repository = repository,
-                        onCreated = activity::acceptDashboardProject,
+                        onCreated = ::acceptProject,
                         onDismiss = { sheet.value = null },
-                        onDesktopFallback = if (current.canPickOnDesktop) activity::createProjectOnDesktop else null,
+                        onDesktopFallback = if (current.canPickOnDesktop) ::createProjectOnDesktop else null,
                         desktopOnly = !current.canPickOnPhone,
                     )
                     is Sheet.ManageProject -> ManageProject(current.id)
@@ -323,10 +554,10 @@ internal class DashboardHost(
 
     @Composable
     private fun ManageProject(id: String) {
-        val details = remember(id) { activity.dashboardProject(id) }
+        val details = remember(id) { workspace.projectDetails(id) }
         val title = Json.string(details, "name")
         val path = Json.string(details, "path")
-        val canRename = activity.ready() && activity.supports("project/update")
+        val canRename = workspace.ready() && workspace.supports("project/update")
         var name by remember(id) { mutableStateOf(title) }
         AlertDialog(
             onDismissRequest = { sheet.value = null },
@@ -340,12 +571,48 @@ internal class DashboardHost(
             confirmButton = {
                 if (canRename) TextButton(
                     enabled = name.isNotBlank() && name.trim() != title,
-                    onClick = { sheet.value = null; activity.renameProject(id, name.trim()) },
+                    onClick = {
+                        sheet.value = null
+                        renameProject(id, name.trim())
+                    },
                 ) { Text("保存") }
             },
             dismissButton = { TextButton(onClick = { sheet.value = null }) { Text("关闭") } },
         )
     }
+}
+
+
+internal class WorkspaceNavigation : ViewModel() {
+    data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val openRequest: Int = 0)
+
+    val chat = MutableStateFlow<Chat?>(null)
+    var revision = 0L
+        private set
+    var restored = false
+    private var session = ViewModelStore()
+
+    fun advance() { revision++ }
+
+    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, pending: Boolean) {
+        closeChat()
+        val model = ViewModelProvider(session, factory)[ChatViewModel::class.java]
+        chat.value = Chat(record, model, if (pending) 1 else 0)
+    }
+
+    fun consumeRequest(request: Int) {
+        val opened = chat.value ?: return
+        if (opened.openRequest == request) chat.value = opened.copy(openRequest = 0)
+    }
+
+    fun closeChat() {
+        advance()
+        chat.value = null
+        session.clear()
+        session = ViewModelStore()
+    }
+
+    override fun onCleared() { session.clear() }
 }
 
 private fun ConnectionConfig?.toValues() = if (this == null) PairingValues()

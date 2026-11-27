@@ -1,13 +1,10 @@
 package local.codex.remote;
 
-import android.Manifest;
 import android.app.Activity;
-import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.provider.MediaStore;
 
@@ -38,23 +35,10 @@ public final class CameraCapture {
         directory = new File(activity.getCacheDir(), "camera-captures");
     }
 
-    boolean launch(int requestCode) {
-        // The QR scanner already declares CAMERA. Android also checks it for capture intents in this app.
-        if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, requestCode);
-            return true;
-        }
-        return launchCamera(requestCode);
-    }
-
-    boolean onPermissionResult(int requestCode, int[] grantResults) {
-        return grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && launchCamera(requestCode);
-    }
-
-    private boolean launchCamera(int requestCode) {
+    Intent prepare() {
         resolve(false);
         pruneExpired();
-        if (!directory.isDirectory() && !directory.mkdirs()) return false;
+        if (!directory.isDirectory() && !directory.mkdirs()) return null;
         File target = null;
         Uri uri = null;
         try {
@@ -62,19 +46,18 @@ public final class CameraCapture {
             uri = FileProvider.getUriForFile(activity, authority, target);
             if (!preferences.edit().putString(PENDING_FILE, target.getName()).commit()) {
                 target.delete();
-                return false;
+                return null;
             }
             Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             capture.putExtra(MediaStore.EXTRA_OUTPUT, uri);
             capture.setClipData(ClipData.newRawUri("camera-photo", uri));
             capture.addFlags(CAMERA_GRANT);
-            activity.startActivityForResult(capture, requestCode);
-            return true;
-        } catch (ActivityNotFoundException | IOException | IllegalArgumentException | SecurityException unavailable) {
+            return capture;
+        } catch (IOException | IllegalArgumentException | SecurityException unavailable) {
             preferences.edit().remove(PENDING_FILE).apply();
             if (uri != null) activity.revokeUriPermission(uri, CAMERA_GRANT);
             if (target != null) target.delete();
-            return false;
+            return null;
         }
     }
 
