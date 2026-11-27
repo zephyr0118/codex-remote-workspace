@@ -5,11 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import "./bridge-logger.test.mjs";
+import "./workspace.test.mjs";
 import { pipeFrames, wireDesktop } from "./bridge.mjs";
 import { createController } from "./controller.mjs";
 import { attachmentUploadLimits, documentAttachments, execute } from "./operations.mjs";
 import { connectRelay, decodeKey, seal, serviceUrl, unseal } from "./protocol.mjs";
 import { getSidebar, pinnedSectionId, projectSidebar, sidebarResponse } from "./sidebar.mjs";
+import "./image-attachments.test.mjs";
 
 test("connects after the desktop's successful initialize response without a notification", (t) => {
   let connections = 0;

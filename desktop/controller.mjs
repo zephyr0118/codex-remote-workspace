@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { relative } from "node:path";
 import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
+import { createWorkspaceBrowser, workspaceList, workspaceProject } from "./workspace.mjs";
 
 const eventsAllowed = new Set([
   "project/changed", "thread/started", "thread/status/changed", "thread/closed", "thread/name/updated",
@@ -21,7 +23,8 @@ const approvals = new Set([
 const readOnly = new Set([
   "remote/status", "remote/sync", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
-  "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/sidebar/get",
+  "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
+  "remote/image/chunk", "remote/sidebar/get", workspaceList,
 ]);
 
 const sidebarEvents = new Set([
@@ -30,6 +33,11 @@ const sidebarEvents = new Set([
 ]);
 const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
 const projectCreate = "remote/project/create";
+const remoteMethods = [...methods, workspaceList, workspaceProject];
+const heavyRead = new Set(["thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get"]);
+const readTimeout = 25_000;
+const defaultTimeout = 10_000;
+const diagnosticErrors = new Set(["TIMEOUT", "BRIDGE_CLOSED", "RPC_ERROR"]);
 
 const nativePrefix = "codex-remote-bridge:";
 const replyBudget = 600_000;
@@ -44,6 +52,10 @@ const definedId = (id) => typeof id === "string" || typeof id === "number";
 
 function encodeSize(value) { return Buffer.byteLength(JSON.stringify(value)); }
 
+function operationError(message, code) {
+  return Object.assign(new Error(message), { code });
+}
+
 function removeUnpublishedDetails(value) {
   if (Array.isArray(value)) return value.map(removeUnpublishedDetails);
   if (!object(value)) return value;
@@ -51,7 +63,8 @@ function removeUnpublishedDetails(value) {
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, removeUnpublishedDetails(entry)]));
 }
 
-export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile, selectProjectFolder }) {
+export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
+  selectProjectFolder, workspaceRoots, onRpc = () => {} }) {
   const epoch = randomUUID();
   const unavailable = new Set();
   const waiting = new Map();
@@ -60,6 +73,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const rpcCalls = new Map();
   const usedMutationIds = new Set();
   const uploads = createAttachmentUploads();
+  const workspace = createWorkspaceBrowser(workspaceRoots);
   const replay = [];
   let replayBytes = 0;
   let seq = 0;
@@ -71,6 +85,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   let sidebarCatalog;
   let accountRevision = 0;
   let projectSelection;
+  let workspaceSession = new AbortController();
   let offlineUploadTimer;
   const sidebarHistory = new Map();
   const stopPreferenceWatch = sidebarHome ? watchSidebarPreferences(sidebarHome, (ownerChanged) => {
@@ -81,6 +96,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
   function resetAccountViews() {
     accountRevision += 1;
     projectSelection?.abort();
+    workspaceSession.abort();
+    workspaceSession = new AbortController();
     uploads.reset();
     sidebarHistory.clear();
     invalidateSidebar(true);
@@ -130,23 +147,29 @@ export function createController({ send, deliver, experimental = false, sidebarH
   async function sidebar(params) {
     const revision = typeof params.revision === "string" && /^[\w-]{1,80}$/u.test(params.revision) ? params.revision : undefined;
     const owner = accountRevision;
-    const data = await loadSidebar();
-    if (owner !== accountRevision) throw new Error("电脑端已切换账号，请刷新目录");
-    return sidebarResponse(data, revision, sidebarHistory.get(revision));
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(operationError("读取桌面目录超时，请刷新重试", "TIMEOUT")), readTimeout).unref();
+      });
+      const data = await Promise.race([loadSidebar(), timeout]);
+      if (owner !== accountRevision) throw new Error("电脑端已切换账号，请刷新目录");
+      return sidebarResponse(data, revision, sidebarHistory.get(revision));
+    } finally { clearTimeout(timer); }
   }
 
-  function rpc(method, params, alias = method) {
-    if (closed) return Promise.reject(new Error("Codex 桌面连接已关闭"));
-    if (unavailable.has(alias)) return Promise.reject(new Error(`当前 Codex 版本暂不支持 ${alias}`));
+  function rpc(method, params, alias = method, guard) {
+    if (closed) return Promise.reject(operationError("Codex 桌面连接已关闭", "BRIDGE_CLOSED"));
+    if (unavailable.has(alias)) return Promise.reject(operationError(`当前 Codex 版本暂不支持 ${alias}`, -32601));
     const id = nativePrefix + randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         rpcCalls.delete(id);
-        reject(new Error("没有收到电脑回执。请先核对原会话，避免重复操作"));
-      }, 12_000);
+        reject(operationError("没有收到电脑回执。请先核对原会话，避免重复操作", "TIMEOUT"));
+      }, heavyRead.has(method) ? readTimeout : defaultTimeout);
       timer.unref();
       rpcCalls.set(id, { resolve, reject, timer, alias });
-      Promise.resolve().then(() => send({ id, method, params })).catch((error) => {
+      Promise.resolve().then(() => send({ id, method, params }, guard)).catch((error) => {
         clearTimeout(timer);
         rpcCalls.delete(id);
         reject(error);
@@ -195,8 +218,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
         const message = short(frame.error.message, 500);
         if (frame.error.code === -32601 || /unknown method|method not found|requires experimentalApi capability/iu.test(message)) {
           unavailable.add(call.alias);
-          call.reject(new Error(`当前 Codex 连接暂不支持 ${call.alias}`));
-        } else call.reject(new Error(message || "Codex 拒绝了此次操作"));
+          call.reject(operationError(`当前 Codex 连接暂不支持 ${call.alias}`, -32601));
+        } else call.reject(operationError(message || "Codex 拒绝了此次操作",
+          Number.isSafeInteger(frame.error.code) ? frame.error.code : "RPC_ERROR"));
       }
       return true;
     }
@@ -277,6 +301,33 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return experimental && typeof selectProjectFolder === "function" && !unavailable.has(projectCreate);
   }
 
+  function supportsWorkspaceProject() {
+    return experimental && workspace.enabled && !unavailable.has(workspaceProject);
+  }
+
+  async function createWorkspaceProject(params, id) {
+    if (!supportsWorkspaceProject()) throw new Error("当前桌面连接暂不支持从手机选择项目目录");
+    const name = projectName(params);
+    const signal = workspaceSession.signal;
+    const selection = workspace.select(params);
+    const guard = () => !signal.aborted && selection.verify();
+    let project;
+    try {
+      project = await createSelectedProject((method, request) => {
+        if (!guard() || relative(selection.path, request.roots[0].path)) throw new Error("项目目录已经变更，请重新选择");
+        return rpc(method, request, workspaceProject, guard);
+      }, name, selection.path, id, signal);
+    } catch (error) {
+      if (params.folderName !== undefined && guard()) {
+        throw operationError(`${short(error?.message, 450) || "Codex 未确认项目创建"}。文件夹已建立，刷新后可以选择该目录。`, error?.code);
+      }
+      throw error;
+    }
+    signal.throwIfAborted();
+    invalidateSidebar(true);
+    return { project };
+  }
+
   function requestProjectSelection(params, id) {
     if (!supportsProjectPicker()) throw new Error("当前桌面连接暂不支持选择项目目录");
     const name = projectName(params);
@@ -308,7 +359,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
   async function handle(method, params, id) {
     if (method === "remote/status") return {
       protocol: 1, epoch, connected: true,
-      methods: methods.filter((name) => name !== "project/create" && !unavailable.has(name) && (name !== projectCreate || supportsProjectPicker())),
+      methods: remoteMethods.filter((name) => name !== "project/create" && !unavailable.has(name) &&
+        (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
+        (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
       features: { documentAttachments: { ...documentAttachments, ...attachmentUploadLimits }, sidebar: { incremental: true, threadMetadata: true } },
     };
@@ -319,6 +372,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
     }
     if (method === "remote/pending/respond") return answer(params);
     if (method === projectCreate) return requestProjectSelection(params, id);
+    if (method === workspaceList) return workspace.list(params);
+    if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (method === "remote/attachment/start") return uploads.start(params, rpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
@@ -328,7 +383,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function receive(command) {
-    if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !methods.includes(command.method)) return;
+    if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !remoteMethods.includes(command.method)) return;
     const { id, method } = command;
     const mutate = !readOnly.has(method);
     const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
@@ -350,14 +405,21 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (remember) usedMutationIds.add(id);
     waitingCommands.add(id);
     const params = command.params ?? {};
+    const started = performance.now();
+    let failureCode;
     Promise.resolve().then(async () => {
       if (!object(params)) throw new Error("操作参数格式无效");
       const result = removeUnpublishedDetails(await handle(method, params, id));
       const response = { type: "result", id, ok: true, result };
       if (encodeSize(response) > Math.min(replyBudget, plainLimit)) throw new Error("结果过大，请缩小页面大小后重试");
       return response;
-    }).catch((error) => ({ type: "result", id, ok: false, error: short(error?.message, 640) || "操作失败" })).then((response) => {
+    }).catch((error) => {
+      failureCode = Number.isSafeInteger(error?.code) || diagnosticErrors.has(error?.code) ? error.code : "REQUEST_FAILED";
+      return { type: "result", id, ok: false, error: short(error?.message, 640) || "操作失败" };
+    }).then((response) => {
       waitingCommands.delete(id);
+      try { onRpc({ method, durationMs: Math.round(performance.now() - started), ok: response.ok, code: failureCode }); }
+      catch { /* Diagnostics must not block the application response. */ }
       if (remember) {
         settled.set(id, response);
         if (settled.size > 128) settled.delete(settled.keys().next().value);
@@ -384,6 +446,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     close() {
       closed = true;
       projectSelection?.abort();
+      workspaceSession.abort();
       uploads.close();
       clearTimeout(offlineUploadTimer);
       clearTimeout(sidebarTimer);
@@ -391,7 +454,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       sidebarHistory.clear();
       for (const call of rpcCalls.values()) {
         clearTimeout(call.timer);
-        call.reject(new Error("Codex 桌面连接已关闭"));
+        call.reject(operationError("Codex 桌面连接已关闭", "BRIDGE_CLOSED"));
       }
       rpcCalls.clear();
       waiting.clear();

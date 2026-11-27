@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
-$bundle = 'codex-remote-launcher.exe','bridge.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','environment.ps1','uninstall.ps1'
+$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 foreach ($name in $bundle) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "The Windows release is missing $name." }
 }
@@ -18,20 +18,31 @@ try {
     $keyBytes = [Convert]::FromBase64String($pairing.key)
     if ($keyBytes.Length -ne 32) { throw 'The encryption key is invalid.' }
     if ($pairing.relayUrl -isnot [string]) { throw 'Invalid URL' }
-    $validateEndpoint = @'
+    $validatePairing = @'
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+const folder = dirname(process.argv[1]);
+const settings = JSON.parse(Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8'));
 try {
-  const { serviceUrl } = await import(pathToFileURL(process.argv[1]));
-  const input = Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8');
-  serviceUrl(input);
-} catch { process.exitCode = 1; }
+  const { serviceUrl } = await import(pathToFileURL(join(folder, 'protocol.mjs')));
+  serviceUrl(settings.relayUrl);
+} catch { process.exit(1); }
+try {
+  const { validateWorkspaceRoots } = await import(pathToFileURL(join(folder, 'workspace.mjs')));
+  validateWorkspaceRoots(settings.workspaceRoots);
+} catch { process.exitCode = 2; }
 '@
-    $encodedEndpoint = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pairing.relayUrl))
-    $encodedEndpoint | & $node.Source '--input-type=module' '--eval' $validateEndpoint (Join-Path $PSScriptRoot 'protocol.mjs')
-    if ($LASTEXITCODE -ne 0) { throw 'Invalid URL' }
+    $validatedFields = @{relayUrl = $pairing.relayUrl}
+    $hasWorkspaceRoots = $null -ne $pairing.PSObject.Properties['workspaceRoots']
+    if ($hasWorkspaceRoots) { $validatedFields.workspaceRoots = $pairing.workspaceRoots }
+    $encodedFields = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($validatedFields | ConvertTo-Json -Compress -Depth 3)))
+    $encodedFields | & $node.Source '--input-type=module' '--eval' $validatePairing (Join-Path $PSScriptRoot 'protocol.mjs')
+    $validationResult = $LASTEXITCODE
 } catch { throw 'Check the relay URL and end-to-end encryption key in the local desktop pairing file.' }
 finally { if ($keyBytes) { [Array]::Clear($keyBytes, 0, $keyBytes.Length) } }
+if ($validationResult -eq 2) { throw 'workspaceRoots must be an array of absolute directories on local drives.' }
+if ($validationResult -ne 0) { throw 'Check the relay URL and end-to-end encryption key in the local desktop pairing file.' }
 
 [void][IO.Directory]::CreateDirectory($destination)
 $release = Join-Path $destination 'codex-remote-launcher.exe'
@@ -49,6 +60,7 @@ if ($PSScriptRoot -ne $destination) {
 }
 $settings = @{relayUrl = $pairing.relayUrl; token = $pairing.token; key = $pairing.key}
 if ($pairing.lanMode -is [bool] -and $pairing.lanMode) { $settings.lanMode = $true }
+if ($hasWorkspaceRoots) { $settings.workspaceRoots = $pairing.workspaceRoots }
 if ($ChainPrevious) { $settings.chainPrevious = $previous }
 [IO.File]::WriteAllText((Join-Path $destination 'desktop-pairing.json'), ($settings | ConvertTo-Json -Compress))
 [IO.File]::WriteAllText((Join-Path $destination 'runtime.json'), (@{nodePath = $node.Source} | ConvertTo-Json -Compress))

@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { uuid } from "./protocol.mjs";
 import { listNativePages, pinnedSectionId } from "./sidebar.mjs";
 
@@ -23,7 +25,12 @@ export const documentAttachments = Object.freeze({
   multiple: true,
   maxCount: 6,
   maxCombinedBytes: 400 * 1024,
-  extensions: Object.freeze(["pdf", "txt", "md", "csv", "json", "docx", "xlsx", "log", "zip"]),
+  extensions: Object.freeze([
+    "pdf", "txt", "md", "csv", "json", "docx", "xlsx", "log", "zip",
+    "py", "js", "mjs", "ts", "tsx", "jsx", "java", "kt", "go", "rs", "c", "cpp", "h", "cs", "swift", "rb", "php",
+    "sql", "sh", "ps1", "bat", "yaml", "yml", "toml", "ini", "xml", "html", "css", "scss", "diff", "patch", "env.example",
+    "svg", "png", "jpg", "jpeg", "webp",
+  ]),
 });
 export const attachmentUploadLimits = Object.freeze({
   uploadMaxBytes: 32 * 1024 * 1024,
@@ -36,6 +43,10 @@ export const attachmentUploadMethods = [
 const uploadIdleMs = 10 * 60 * 1000;
 const uploadSlots = 12;
 const uploadFolderPrefix = "codex-remote-attachment-staging-v1-";
+const legacyImageLimit = 420_000;
+const imageLimit = 2 * 1024 * 1024;
+const imageChunkBytes = 384 * 1024;
+const imageMethods = ["remote/image/read", "remote/image/info", "remote/image/chunk"];
 let uploadStagingHome;
 
 function select(raw, allowed, required = []) {
@@ -51,7 +62,9 @@ function select(raw, allowed, required = []) {
 function documentName(value) {
   if (!bounded(255)(value)) throw invalid("附件名称");
   const originalName = win32.basename(value).normalize("NFC");
-  const extension = win32.extname(originalName).slice(1).toLowerCase();
+  const lower = originalName.toLowerCase();
+  const extension = lower === "env.example" || lower.endsWith(".env.example")
+    ? "env.example" : win32.extname(lower).slice(1);
   if (!documentAttachments.extensions.includes(extension)) throw new Error("手机暂不支持此附件类型");
   const stem = originalName.slice(0, -extension.length - 1).replace(/[^\p{L}\p{N}_-]+/gu, "_");
   const name = `${Array.from(stem).slice(0, 72).join("") || "attachment"}.${extension}`;
@@ -432,8 +445,8 @@ const standard = new Map(Object.entries({
   "turn/interrupt": [turn, ["threadId", "turnId"]],
 }));
 
-const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/image/read", "remote/thread/pin"];
-export const methods = [...standard.keys(), ...special, ...attachmentUploadMethods, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
+const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/thread/pin"];
+export const methods = [...standard.keys(), ...special, ...attachmentUploadMethods, ...imageMethods, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
 
 export function projectName(raw) {
   if (!name(raw.name) || !raw.name.trim() || /\p{Cc}/u.test(raw.name)) throw invalid("项目名称");
@@ -452,8 +465,41 @@ export async function createSelectedProject(rpc, name, selectedPath, commandId, 
   return { id: project.id, name: typeof project.name === "string" && project.name.trim() ? project.name.slice(0, 300) : name };
 }
 
-async function workspaceImage(raw, rpc) {
-  const params = select(raw, { ...turn, itemId }, ["threadId", "turnId", "itemId"]);
+function imageRevision(info) {
+  return createHash("sha256").update([info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":")).digest("hex");
+}
+
+function imageMime(header) {
+  if (header.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "image/png";
+  if (header.subarray(0, 3).toString("hex") === "ffd8ff") return "image/jpeg";
+  if (header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  throw new Error("这张截图使用了手机端暂不支持的格式");
+}
+
+async function readImageBytes(file, length, offset) {
+  const bytes = Buffer.alloc(length);
+  try { await readBytes(file, bytes, length, offset); }
+  catch { throw new Error("截图正在更新，请稍后再试"); }
+  return bytes;
+}
+
+function sourceImagePath(cwd, path) {
+  if (!/^file:/iu.test(path)) return resolve(cwd, path);
+  const url = new URL(path);
+  if (url.hostname || url.search || url.hash) throw new Error("截图地址无效");
+  return fileURLToPath(url);
+}
+
+async function workspaceImage(method, raw, rpc) {
+  const chunk = method === "remote/image/chunk";
+  const required = ["threadId", "turnId", "itemId"];
+  const fields = { ...turn, itemId };
+  if (chunk) {
+    fields.revision = (value) => typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
+    fields.offset = (value) => Number.isSafeInteger(value) && value >= 0 && value < imageLimit;
+    required.push("revision", "offset");
+  }
+  const params = select(raw, fields, required);
   const [route, detail] = await Promise.all([
     rpc("thread/read", { threadId: params.threadId, includeTurns: false }),
     rpc("thread/items/read", { threadId: params.threadId, turnId: params.turnId, itemIds: [params.itemId] }),
@@ -463,25 +509,53 @@ async function workspaceImage(raw, rpc) {
   if (!item || item.type !== "imageView" || typeof item.path !== "string" || typeof cwd !== "string" || !isAbsolute(cwd)) {
     throw new Error("这轮会话没有可用的截图");
   }
-  let root;
-  let path;
-  try { [root, path] = await Promise.all([realpath(cwd), realpath(resolve(cwd, item.path))]); }
-  catch { throw new Error("工作区中的截图文件已移动或不可读取"); }
-  const workspacePath = relative(root, path);
+  const root = await workspaceDetails(cwd);
+  let source;
+  try { source = sourceImagePath(cwd, item.path); }
+  catch { throw new Error("工作区中的截图地址无效"); }
+  const path = await realpath(source).catch(() => null);
+  if (!path) throw new Error("工作区中的截图文件已移动或不可读取");
+  const workspacePath = relative(root.path, path);
   if (!workspacePath || workspacePath === ".." || workspacePath.startsWith(".." + sep) || isAbsolute(workspacePath)) throw new Error("此截图位于当前会话工作区之外");
-  const file = await open(path, "r");
+  const initial = await lstat(path, { bigint: true }).catch(() => null);
+  if (!initial?.isFile() || initial.isSymbolicLink()) throw new Error("工作区中的截图文件不可读取");
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fsConstants;
+  const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK).catch(() => null);
+  if (!file) throw new Error("工作区中的截图文件已移动或不可读取");
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size < 12 || info.size > 420_000) throw new Error("预览支持 420 KB 以内的图片");
-    const data = Buffer.alloc(info.size);
-    const { bytesRead } = await file.read(data, 0, data.length, 0);
-    if (bytesRead !== info.size) throw new Error("截图正在更新，请稍后再试");
-    let mime;
-    if (data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") mime = "image/png";
-    else if (data.subarray(0, 3).toString("hex") === "ffd8ff") mime = "image/jpeg";
-    else if (data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") mime = "image/webp";
-    else throw new Error("这张截图使用了手机端暂不支持的格式");
-    return { name: basename(path), image: `data:${mime};base64,${data.toString("base64")}` };
+    const info = await file.stat({ bigint: true });
+    const revision = imageRevision(info);
+    const bytes = Number(info.size);
+    if (!sameEntry(initial, info) || imageRevision(initial) !== revision) throw new Error("截图正在更新，请稍后再试");
+    const legacy = method === "remote/image/read";
+    if (bytes < 12) throw new Error("截图文件不完整");
+    if (bytes > (legacy ? legacyImageLimit : imageLimit)) {
+      throw new Error(legacy ? "当前预览支持 420 KB 以内的图片，更新手机端可查看大图" : "预览支持 2 MiB 以内的图片");
+    }
+    if (chunk && (params.offset >= bytes || params.revision !== revision)) {
+      throw new Error("截图已更新或偏移无效，请重新打开预览");
+    }
+    const mime = imageMime(await readImageBytes(file, 12, 0));
+    const name = basename(path);
+    let result = { name, mime, bytes, revision, chunkBytes: imageChunkBytes };
+    if (legacy) {
+      const data = await readImageBytes(file, bytes, 0);
+      result = { name, image: `data:${mime};base64,${data.toString("base64")}` };
+    } else if (chunk) {
+      const data = await readImageBytes(file, Math.min(imageChunkBytes, bytes - params.offset), params.offset);
+      result = { offset: params.offset, data: data.toString("base64") };
+    }
+    // Use the opened file identity as well as the canonical root and source so a
+    // renamed directory, symlink swap, or edited screenshot cannot mix chunks.
+    const [after, rootNow, pathNow, entryNow] = await Promise.all([
+      file.stat({ bigint: true }),
+      lstat(root.path, { bigint: true }).catch(() => null),
+      realpath(source).catch(() => null),
+      lstat(path, { bigint: true }).catch(() => null),
+    ]);
+    if (!sameEntry(root.info, rootNow) || !sameEntry(info, entryNow) || pathNow !== path
+        || imageRevision(after) !== revision) throw new Error("截图正在更新，请稍后再试");
+    return result;
   } finally { await file.close(); }
 }
 
@@ -554,7 +628,7 @@ export async function execute(method, raw, commandId, rpc, uploads) {
   if (method === "thread/queue/update") {
     return rpc(method, { ...select(raw, queueItem, ["threadId", "queuedSubmissionId"]), input: input(raw.input).items });
   }
-  if (method === "remote/image/read") return workspaceImage(raw, rpc);
+  if (imageMethods.includes(method)) return workspaceImage(method, raw, rpc);
   if (method === "review/start") {
     const args = select(raw, { ...thread, delivery: either("inline", "detached") }, ["threadId"]);
     if (!object(raw.target)) throw invalid("target");

@@ -152,7 +152,8 @@ try {
   }
   assert(healthy, "configured test relay should report healthy");
   const env = { ...process.env, PATH: dirname(process.execPath) + delimiter + process.env.PATH,
-    CODEX_HOME: folder, CODEX_REMOTE_DESKTOP_CONFIG: config, CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop" };
+    CODEX_HOME: folder, CODEX_REMOTE_DESKTOP_CONFIG: config, CODEX_REMOTE_LOG_DIR: folder,
+    CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop" };
   delete env.OPENAI_API_KEY;
   const bundle = dirname(fileURLToPath(import.meta.url));
   child = spawn(join(bundle, "codex-remote-launcher.exe"), ["app-server"], { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });

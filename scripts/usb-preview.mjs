@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, realpath, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as reservePort } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,13 +20,16 @@ const emulatorLan = process.argv.includes("--emulator-lan");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
 }
-const directory = await mkdtemp(join(tmpdir(), "codex-remote-usb-"));
-const sandboxProject = join(directory, "PreviewProject");
-const extraProject = join(directory, "SecondProject");
+const directory = await realpath(await mkdtemp(join(tmpdir(), "codex-remote-usb-")));
+const workspaces = join(directory, "Workspaces");
+const sandboxProject = join(workspaces, "PreviewProject");
+const extraProject = join(workspaces, "SecondProject");
 const home = join(directory, "codex-home");
 const desktopPairing = join(home, "desktop-pairing.json");
 const phonePairing = join(directory, "phone-pairing.json");
-for (const folder of [sandboxProject, extraProject, home]) await mkdir(folder);
+for (const folder of [workspaces, sandboxProject, extraProject, home]) await mkdir(folder);
+const image = process.env.CODEX_REMOTE_PREVIEW_IMAGE ? join(sandboxProject, "large-preview.png") : "";
+if (image) await copyFile(process.env.CODEX_REMOTE_PREVIEW_IMAGE, image);
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -35,14 +38,36 @@ function listen(server) {
   });
 }
 
-function respond(req, res) {
-  req.resume();
+async function respond(req, res) {
+  if (!image) req.resume();
   if (!req.url.endsWith("/responses")) { res.writeHead(404).end(); return; }
   const id = "resp_" + randomUUID();
   const item = { id: "msg_" + randomUUID(), type: "message", role: "assistant", status: "in_progress", content: [] };
   const response = { id, object: "response", status: "in_progress", model: "preview", output: [] };
   const format = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
   const send = (type, fields) => res.write(format(type, fields));
+  if (image) {
+    const chunks = [];
+    let input;
+    try {
+      for await (const chunk of req) chunks.push(chunk);
+      input = JSON.parse(Buffer.concat(chunks).toString("utf8")).input;
+    } catch { res.writeHead(400).end(); return; }
+    const user = Array.isArray(input) ? input.findLastIndex((entry) => entry.role === "user") : -1;
+    if (user >= 0 && Array.isArray(input[user].content) && input[user].content.some((part) => part.text?.trim() === "preview-image") &&
+        !input.slice(user + 1).some((entry) => entry.name === "view_image" || entry.call_id?.startsWith("call_preview_"))) {
+      const args = JSON.stringify({ path: image });
+      const call = { id: "fc_" + randomUUID(), type: "function_call", call_id: "call_preview_" + randomUUID(),
+        name: "view_image", arguments: args, status: "completed" };
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      send("response.created", { response });
+      send("response.output_item.added", { output_index: 0, item: { ...call, status: "in_progress", arguments: "" } });
+      send("response.function_call_arguments.delta", { item_id: call.id, output_index: 0, delta: args });
+      send("response.output_item.done", { output_index: 0, item: call });
+      res.end(format("response.completed", { response: { ...response, status: "completed", output: [call] } }));
+      return;
+    }
+  }
   const content = { type: "output_text", text: "", annotations: [] };
   const chunks = [
     "USB 预览已连通。\n\n",
@@ -95,7 +120,8 @@ try {
   const key = randomBytes(32).toString("base64");
   const mode = emulatorLan ? { lanMode: true } : {};
   const phoneAddress = emulatorLan ? `10.0.2.2:${port}` : address;
-  await writeFile(desktopPairing, JSON.stringify({ relayUrl: `ws://${address}`, token: desktopToken, key, ...mode }));
+  await writeFile(desktopPairing, JSON.stringify({ relayUrl: `ws://${address}`, token: desktopToken, key,
+    workspaceRoots: [workspaces], ...mode }));
   await writeFile(phonePairing, JSON.stringify({ url: `ws://${phoneAddress}`, token: phoneToken, key, ...mode }));
 
   model = createServer(respond);
@@ -123,7 +149,7 @@ stream_max_retries = 0
   }
   if (!healthy) throw new Error("本机中转没有启动");
 
-  const env = { ...process.env, CODEX_HOME: home, CODEX_REMOTE_DESKTOP_CONFIG: desktopPairing,
+  const env = { ...process.env, CODEX_HOME: home, CODEX_REMOTE_DESKTOP_CONFIG: desktopPairing, CODEX_REMOTE_LOG_DIR: home,
     CODEX_APP_SERVER_EXIT_ON_STDIN_CLOSE: "true", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_work_desktop",
     CODEX_REMOTE_PROJECT_FOLDER_HINT: extraProject };
   delete env.OPENAI_API_KEY;
@@ -169,7 +195,8 @@ stream_max_retries = 0
   }
   console.log(`${emulatorLan ? "模拟器局域网" : "USB"}预览已就绪 · ${phoneAddress}`);
   console.log(`测试配对文件  ${phonePairing}`);
-  console.log(`新建项目测试目录  ${extraProject}`);
+  console.log(`手机端可浏览 Workspaces，并选取 SecondProject 或新建子文件夹。`);
+  console.log(`桌面选择器测试目录  ${extraProject}`);
   console.log("打开 Android 远程工作台，扫描配对码或导入测试配对文件。结束时输入 q 或按 Ctrl+C。");
   input = createInterface({ input: process.stdin });
   input.on("line", (line) => { if (line.trim().toLowerCase() === "q") stop(); });

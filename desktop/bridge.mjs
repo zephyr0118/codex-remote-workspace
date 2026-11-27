@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSyn
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
 import { createController } from "./controller.mjs";
 import { connectRelay } from "./protocol.mjs";
 
@@ -25,10 +26,85 @@ export function officialCodex() {
   return resolve(executable);
 }
 
-function chooseProjectFolder(name, signal) {
-  const script = `
+export function chooseProjectFolder(name, signal) {
+  const script = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CodexProjectFolderPicker {
+    private const uint PickFolders = 0x20;
+    private const uint ForceFileSystem = 0x40;
+    private const uint DontAddToRecent = 0x02000000;
+    private const uint FileSystemPath = 0x80058000;
+    private const int UserCancelled = unchecked((int)0x800704C7);
+
+    // Preserve the Windows SDK vtable order, including the inherited Show slot.
+    [ComImport, Guid("42F85136-DB7E-439C-85F1-E4075D135FC8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog {
+        [PreserveSig] int Show(IntPtr owner);
+        void SetFileTypes(uint count, IntPtr filters);
+        void SetFileTypeIndex(uint index);
+        void GetFileTypeIndex(out uint index);
+        void Advise(IntPtr events, out uint cookie);
+        void Unadvise(uint cookie);
+        void SetOptions(uint options);
+        void GetOptions(out uint options);
+        void SetDefaultFolder(IShellItem item);
+        void SetFolder(IShellItem item);
+        void GetFolder(out IShellItem item);
+        void GetCurrentSelection(out IShellItem item);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetFileName(out IntPtr name);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+        void GetResult(out IShellItem item);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr bindContext, ref Guid handler, ref Guid iid, out IntPtr target);
+        void GetParent(out IShellItem parent);
+        void GetDisplayName(uint kind, out IntPtr name);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHCreateItemFromParsingName(string path, IntPtr bindContext, ref Guid iid, out IShellItem item);
+
+    public static string Choose(IntPtr owner, string title, string hint) {
+        var implementation = Type.GetTypeFromCLSID(new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"));
+        var dialog = (IFileDialog)Activator.CreateInstance(implementation);
+        IShellItem folder = null;
+        IShellItem selected = null;
+        IntPtr path = IntPtr.Zero;
+        try {
+            uint options;
+            dialog.GetOptions(out options);
+            dialog.SetOptions(options | PickFolders | ForceFileSystem | DontAddToRecent);
+            dialog.SetTitle(title);
+            if (!String.IsNullOrEmpty(hint)) {
+                var iid = typeof(IShellItem).GUID;
+                if (SHCreateItemFromParsingName(hint, IntPtr.Zero, ref iid, out folder) >= 0)
+                    dialog.SetFolder(folder);
+            }
+            var result = dialog.Show(owner);
+            if (result == UserCancelled) return null;
+            Marshal.ThrowExceptionForHR(result);
+            dialog.GetResult(out selected);
+            selected.GetDisplayName(FileSystemPath, out path);
+            return Marshal.PtrToStringUni(path);
+        } finally {
+            if (path != IntPtr.Zero) Marshal.FreeCoTaskMem(path);
+            if (selected != null) Marshal.ReleaseComObject(selected);
+            if (folder != null) Marshal.ReleaseComObject(folder);
+            Marshal.ReleaseComObject(dialog);
+        }
+    }
+}
+'@
 $owner = New-Object Windows.Forms.Form
 $owner.Text = '远程工作台 · 新增项目'
 $owner.ShowInTaskbar = $true
@@ -43,29 +119,28 @@ $notice.Text = '请在文件夹选择窗口完成选择。'
 $notice.AutoSize = $true
 $notice.Location = New-Object Drawing.Point(18, 24)
 $owner.Controls.Add($notice)
-$dialog = New-Object Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Codex Remote 要在电脑上添加项目“' + $env:CODEX_REMOTE_PROJECT_NAME + '”。请选择文件夹，或新建文件夹。'
-$dialog.ShowNewFolderButton = $true
+$title = '远程工作台 · 为“' + $env:CODEX_REMOTE_PROJECT_NAME + '”选择文件夹'
 $hint = $env:CODEX_REMOTE_PROJECT_FOLDER_HINT
-if ($hint -and (Test-Path -LiteralPath $hint -PathType Container)) { $dialog.SelectedPath = $hint }
+if (!$hint -or !(Test-Path -LiteralPath $hint -PathType Container)) { $hint = '' }
 try {
   $owner.Show()
   $owner.Activate()
-  if ($dialog.ShowDialog($owner) -eq 'OK') {
-    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath))
+  $selected = [CodexProjectFolderPicker]::Choose($owner.Handle, $title, $hint)
+  if ($selected) {
+    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($selected))
   }
 } finally {
-  $dialog.Dispose()
   $owner.Dispose()
 }
 `;
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   return new Promise((resolve, reject) => {
     execFile(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded], {
-      encoding: "utf8", timeout: 120_000, windowsHide: false, maxBuffer: 32_768, signal,
+      encoding: "utf8", timeout: 120_000, windowsHide: true, maxBuffer: 32_768, signal,
       env: { ...process.env, CODEX_REMOTE_PROJECT_NAME: name },
     }, (error, stdout) => {
       if (error) {
+        if (error.name === "AbortError") { resolve(null); return; }
         reject(new Error(error.killed ? "电脑端目录选择已超时" : "无法打开电脑端目录选择窗口"));
         return;
       }
@@ -146,7 +221,7 @@ function acquire(folder) {
   }
 }
 
-export function wireDesktop(child, { config, lockFolder, streams = process }) {
+export function wireDesktop(child, { config, lockFolder, streams = process, logger }) {
   const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
   let relay;
@@ -157,19 +232,21 @@ export function wireDesktop(child, { config, lockFolder, streams = process }) {
   let isolatedDiff = false;
   let codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   let finished = false;
+  let peerOnline = false;
   const additions = [];
 
   function flush() {
     if (!atBoundary() || child.stdin.destroyed || finished) return;
     for (const pending of additions.splice(0)) {
       clearTimeout(pending.timer);
-      if (pending.guard && !pending.guard()) pending.reject(new Error("这项请求已在电脑端处理"));
-      else child.stdin.write(JSON.stringify(pending.frame) + "\n", (error) => error ? pending.reject(error) : pending.resolve());
+      if (pending.guard && !pending.guard()) {
+        pending.reject(new Error(pending.frame.method === "project/create" ? "项目目录已经变更，请重新选择" : "这项请求已在电脑端处理"));
+      } else child.stdin.write(JSON.stringify(pending.frame) + "\n", (error) => error ? pending.reject(error) : pending.resolve());
     }
   }
 
   function send(frame, guard) {
-    if (trace && frame.method) streams.stderr.write(`App Server ← ${frame.method}\n`);
+    if (trace && frame.method) streams.stderr.write(`App Server ← ${diagnosticMethod(frame.method)}\n`);
     if (finished || child.stdin.destroyed) return Promise.reject(new Error("Codex 桌面连接已关闭"));
     return new Promise((resolve, reject) => {
       const task = { frame, guard, resolve, reject };
@@ -193,20 +270,27 @@ export function wireDesktop(child, { config, lockFolder, streams = process }) {
       }
       controller = createController({
         send, deliver: (message) => relay?.deliver(message), experimental: desktopExperimental, sidebarHome: codexHome,
+        workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
       });
       relay = connectRelay(config, (command) => {
         if (trace && typeof command?.method === "string") {
-          streams.stderr.write(`手机 → ${JSON.stringify(command.method.slice(0, 100))}\n`);
+          streams.stderr.write(`手机 → ${diagnosticMethod(command.method)}\n`);
         }
         controller.receive(command);
-      }, controller.peerChanged);
+      }, (online) => {
+        if (online !== peerOnline) logger?.recordBridge(online ? "peer_online" : "peer_offline");
+        peerOnline = online;
+        controller.peerChanged(online);
+      }, logger?.recordRelay);
+      logger?.recordBridge("bridge_enabled");
     } catch {
       controller?.close();
       controller = undefined;
       release?.();
       release = undefined;
+      logger?.recordBridge("bridge_enable_failed");
       streams.stderr.write("Codex Remote bridge could not enable the relay. Check pairing settings.\n");
     }
   }
@@ -249,7 +333,10 @@ export function wireDesktop(child, { config, lockFolder, streams = process }) {
     finished = true;
     controller?.close();
     relay?.close();
-    release?.();
+    if (logger) {
+      logger.recordBridge("bridge_closed");
+      void logger.flush().finally(() => release?.());
+    } else release?.();
     for (const item of additions.splice(0)) {
       clearTimeout(item.timer);
       item.reject(new Error("Codex 桌面连接已关闭"));
@@ -272,7 +359,9 @@ function main() {
   delete env.CODEX_CLI_PATH;
   const capture = config && args.includes("app-server") && !args.some((arg) => /^(?:ws|wss|unix):\/\//u.test(arg));
   const child = spawn(chained ? previous : real, args, { env, windowsHide: true, stdio: capture ? ["pipe", "pipe", "inherit"] : "inherit" });
-  const cleanup = capture ? wireDesktop(child, { config, lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")) }) : () => {};
+  const logDir = process.env.CODEX_REMOTE_LOG_DIR;
+  const logger = capture ? createBridgeLogger({ file: logDir && isAbsolute(logDir) ? join(logDir, "bridge.log") : undefined }) : undefined;
+  const cleanup = capture ? wireDesktop(child, { config, logger, lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")) }) : () => {};
   if (capture) process.stdout.on("error", () => { cleanup(); child.kill(); });
   child.once("error", (error) => {
     process.stderr.write(`Codex Remote bridge could not start Codex (${error.code ?? "unknown"}).\n`);

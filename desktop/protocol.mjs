@@ -67,7 +67,7 @@ export function serviceUrl(value) {
   return url;
 }
 
-export function connectRelay(config, receive, onPeer = () => {}) {
+export function connectRelay(config, receive, onPeer = () => {}, onConnection = () => {}) {
   const url = serviceUrl(config.relayUrl);
   const key = decodeKey(config.key);
   if (typeof config.token !== "string" || config.token.length < 24 || config.token.length > 256 || /\s/u.test(config.token)) throw new Error("中转连接凭据格式无效");
@@ -77,13 +77,19 @@ export function connectRelay(config, receive, onPeer = () => {}) {
   let reconnect;
   let stopped = false;
   let delay = 250;
+  let attempts = 0;
 
-  function retire(attempt, code, reason) {
+  function report(phase, code) {
+    try { onConnection({ phase, reconnects: attempts - 1, code }); } catch {}
+  }
+
+  function retire(attempt, code, reason, observedCode = code) {
     if (active !== attempt) return;
     active = undefined;
     clearTimeout(attempt.handshake);
     clearInterval(attempt.watchdog);
     if (code !== undefined) attempt.socket?.close(code, reason);
+    report("closed", observedCode);
     if (stopped) return;
     onPeer(false);
     reconnect = setTimeout(start, delay + Math.floor(Math.random() * 180));
@@ -141,6 +147,7 @@ export function connectRelay(config, receive, onPeer = () => {}) {
             clearTimeout(attempt.handshake);
             attempt.watchdog = setInterval(() => watchdog(attempt), watchdogCadence);
             attempt.watchdog.unref();
+            report("ready");
           }
           return;
         }
@@ -154,11 +161,13 @@ export function connectRelay(config, receive, onPeer = () => {}) {
       } catch {}
     });
     socket.addEventListener("error", () => retire(attempt, 4000, "Relay transport failed"));
-    socket.addEventListener("close", () => retire(attempt));
+    socket.addEventListener("close", (event) => retire(attempt, undefined, undefined, event.code));
   }
 
   function start() {
     if (stopped) return;
+    attempts += 1;
+    report("connecting");
     const attempt = { authenticated: !lan, ready: false, peer: false, resumeDeadline: 0 };
     active = attempt;
     attempt.handshake = setTimeout(() => retire(attempt, 4000, "Relay handshake expired"), handshakeTimeout);

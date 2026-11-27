@@ -36,7 +36,7 @@ $node25 = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\OpenJS.NodeJS_M
 
 1. 手机打开「Codex 远程工作台」并扫描电脑显示的配对码。也可使用「连接电脑 → 从文件导入」选择终端打印的测试配对文件。
 2. 顶部显示电脑在线后，打开「USB 示例项目」的样例会话，发送一条测试消息。隔离环境使用固定的本地流式回复。
-3. 从首页的导航点「新增项目」。回到 Windows，在目录选择器中选中终端打印的 `SecondProject` 路径并确认。项目同步到手机后，打开项目并点「新建会话」。从现有会话发起的新增项目流程会保留原会话位置，可从导航进入新项目。
+3. 从首页的导航点「新增项目」。在手机打开 `Workspaces`，选 `SecondProject`，或者点「新建子文件夹」。项目同步后打开项目并点「新建会话」。要验证 Windows 选择器，可以点「在电脑选择」，再到 Windows 选中终端打印的目录。从现有会话发起的新增项目流程会保留原会话位置，可从导航进入新项目。
 4. 输入几句话，返回列表，再进入原会话，检查草稿。结束预览时，在终端输入 `q` 或按 Ctrl+C。
 
 USB 预览使用包名为 `local.codex.remote.debug` 的 Android 应用，转发指向本机回环的临时中转。App Server 使用临时的 Codex 工作目录和本地测试模型。导入预览会切换当前 Android 安装实例的配对。已经在手机上使用正式连接时，可以在模拟器单独导入预览配对。生产发布及正式配对步骤见 [使用手册](user-guide.md)。
@@ -51,6 +51,8 @@ node .\scripts\usb-preview.mjs --emulator-lan --no-qr
 ```
 
 在另一个 PowerShell 窗口用 `adb -s emulator-5554 push <终端打印的测试配对文件> /sdcard/Download/pairing-phone.json` 把测试配对文件放到模拟器。用应用的「从文件导入」选择文件，接着按上面步骤读原会话、发送消息和上传附件。验证网络切换时先关掉模拟器的可用网络，再恢复网络并回到应用。
+
+要测试分块图片预览，启动脚本前把 `CODEX_REMOTE_PREVIEW_IMAGE` 设为一个本地 PNG 的绝对路径，建议用 420 KB 到 2 MiB 的测试图片。进入脚本创建的样例会话，发送 `preview-image`。本机 App Server 会读取工作区中的测试图片，在安卓的「执行过程」中点「查看截图」。
 
 ## 本机验收
 
@@ -68,3 +70,10 @@ node .\scripts\usb-preview.mjs --emulator-lan --no-qr
 - 模拟器进入飞行模式并停用网络后显示「正在重连」。恢复网络操作开始后 1.58 秒，界面恢复显示「电脑在线」。
 - Go 验证真实 WebSocket 慢读端接收 300 帧，并验证生产关闭路径能在 1 秒内向双方发出关闭帧。桌面 33 项测试通过，包含模拟 Windows 从休眠恢复。真实 Windows 启动器到本机 App Server 的集成测试通过了原有认证和局域网挑战认证两个路径。
 - Android Debug 构建、Release 构建和 5 项局域网单元测试通过。
+
+## Phase 2 Windows 工作区与附件验收
+
+- 从 Android 模拟器导入测试配对。依次选择已有的 `SecondProject` 和新建子文件夹，两个项目都通过本机 App Server 创建并在安卓端打开。新建目录同步出现在 Windows 工作区。
+- 在模拟器打开 Windows 工作区中 1,172,893 字节的 PNG。桥接记录一次元数据请求和三次读取分片，Android 正确绘出图片。随后通过「上传文件」发送 Kotlin 源码，送达原会话工作区的 SHA-256 与原文件一致。
+- `Check-Status.ps1` 在隔离环境识别出配对、健康中转、运行中的桥接和本机 Codex。日志记录项目和图片相关 RPC 的方法名、耗时及结果。已对照本次测试的项目名、文件名和消息内容验证脱敏。
+- Windows 启动器构建与 45 项桌面测试通过。Android 7 项单元测试、Debug 与 Release 构建通过。

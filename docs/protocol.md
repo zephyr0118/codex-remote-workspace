@@ -16,9 +16,15 @@
 
 若 `remote/status` 宣布 `remote/project/create`，手机可以给该方法传入 `{name}`。Windows 目录选择器打开后，桥接返回 `{pending:true, requestId}`。通过同一个 `requestId` 关联后续 `remote/project/create/result` 事件，其参数包含 `ok`，并在成功时带回 `project`，取消时包含 `cancelled`，失败时附带 `error`。只有 Windows 用户选择的目录会提交给 App Server。项目列表更新仍走目录修订号和同步流程。
 
+当 Windows 配对文件设置了 `workspaceRoots`，手机还可以使用 `remote/status.methods` 宣布的目录浏览接口。调用 `remote/fs/list` 传入 `{}`，读取 `roots`，每项包含 `id` 和 `name`。传入 `{rootId,relativePath}` 读取当前目录的 `entries`，每项包含 `name` 和 `relativePath`，从根目录开始时 `relativePath` 为空字符串。若响应含有 `nextCursor`，下页请求带上 `cursor`。
+
+使用当前目录可调用 `remote/project/createFromPath`，参数为 `{rootId,relativePath,name}`。若同时新建一个子目录，添加 `folderName`。成功时返回 `{project}`，目录树继续通过侧边栏修订号同步。所有目录在桥接端重新解析并校验是否位于配置的真实工作区根目录内。
+
 支持大附件的桥接会在 `remote/status.features.documentAttachments` 声明 `uploadMaxBytes`、`uploadMaxTotalBytes` 和 `uploadChunkBytes`。旧版的 `maxBytes` 仍用于内联文档。
 
 1. 调用 `remote/attachment/start`，传入 `{threadId,name,bytes}`，获取 `uploadId`。
 2. 从偏移量 0 开始，依次调用 `remote/attachment/chunk`，传入 `{uploadId,offset,data}`。每块原始数据最多 256 KiB，`data` 为标准 Base64。用响应中的 `received` 核对进度。
 3. 传完后，在原会话的 `turn/start` 或 `turn/steer` 输入里引用 `{type:"file",name,uploadId}`。桥接核对完整大小、会话和工作区，再把文档交给原会话。
 4. 放弃发送时调用 `remote/attachment/cancel`。桥接也会清理未完成的暂存文件。
+
+支持分块图片预览时，`remote/status.methods` 声明 `remote/image/info` 和 `remote/image/chunk`。先用 `{threadId,turnId,itemId}` 调用 `remote/image/info`，读取 `name`、`mime`、`bytes`、`revision` 和 `chunkBytes`。再逐块传入同一组 ID、`revision` 和 `offset` 调用 `remote/image/chunk`，按返回的 `offset` 和 Base64 `data` 组装图片。上限为 2 MiB，文件变化后需要重新获取元数据。仍使用 `remote/image/read` 的客户端继续使用原有的单次预览接口。

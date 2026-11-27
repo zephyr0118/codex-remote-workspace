@@ -69,6 +69,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 
@@ -153,6 +154,9 @@ final class ChatScreen {
     private Preparation preparingAttachments;
     private AttachmentTransfer attachmentTransfer;
     private boolean previewDecoding;
+    private DesktopImageDownload desktopImageDownload;
+    private String previewingImage;
+    private int imagePreviewPercent = -1;
     private boolean closed;
     private boolean draftEdited;
     private boolean restoringDraft;
@@ -409,6 +413,7 @@ final class ChatScreen {
         flushCache();
         closed = true;
         cancelAttachmentWork();
+        if (desktopImageDownload != null) desktopImageDownload.cancel();
         discardSnapshots(attachments);
         app.main.removeCallbacks(draw);
         app.main.removeCallbacks(delayedReload);
@@ -2126,33 +2131,90 @@ final class ChatScreen {
     }
 
     private void preview(Timeline.Item item) {
+        if (closed || previewDecoding) return;
+        if (previewingImage != null) {
+            if (item.id.equals(previewingImage) && desktopImageDownload != null) {
+                desktopImageDownload.cancel();
+                desktopImageDownload = null;
+                updateImagePreview(null, -1);
+            }
+            return;
+        }
+        updateImagePreview(item.id, -1);
+        if (canDownloadDesktopImage()) {
+            String epoch = app.eventEpoch();
+            AttachmentTransfer.Call sameDesktop = (method, params, callback) -> {
+                if (epoch.equals(app.eventEpoch())) app.call(method, params, callback);
+                else callback.done(null, "桌面连接已更新，请重新打开预览。");
+            };
+            desktopImageDownload = new DesktopImageDownload(app.main, sameDesktop, threadId, item.turn, item.id,
+                new DesktopImageDownload.Listener() {
+                    @Override public void progress(int percent) {
+                        updateImagePreview(item.id, percent);
+                    }
+
+                    @Override public void done(DesktopImageDownload.Preview image, String error) {
+                        desktopImageDownload = null;
+                        updateImagePreview(null, -1);
+                        if (error != null) failure(error);
+                        else decodeImagePreview(image.name(), image.mime(), image::bytes);
+                    }
+                });
+            desktopImageDownload.start();
+            return;
+        }
         app.call("remote/image/read", Json.of("threadId", threadId, "turnId", item.turn, "itemId", item.id),
             (result, error) -> {
                 if (closed) return;
+                updateImagePreview(null, -1);
                 if (error != null) { failure(error); return; }
                 openImagePreview(Json.first(Json.string(result, "name"), "截图"), Json.string(result, "image"));
             });
     }
 
+    private boolean canDownloadDesktopImage() {
+        return app.supports(DesktopImageDownload.INFO) && app.supports(DesktopImageDownload.CHUNK);
+    }
+
+    private void updateImagePreview(String itemId, int percent) {
+        if (previewingImage != null) dirty.add(previewingImage);
+        previewingImage = itemId;
+        imagePreviewPercent = percent;
+        if (itemId != null) dirty.add(itemId);
+        schedule();
+    }
+
     private void openImagePreview(String name, String image) {
-        if (previewDecoding) return;
         int separator = image.indexOf(',');
-        if (image.length() > 600_000 || separator < 0 || !image.startsWith("data:image/")) {
+        if (image.length() > 600_000 || separator < 12 || !image.startsWith("data:image/")
+            || !image.substring(0, separator).endsWith(";base64")) {
             app.toast("图片无法预览。");
             return;
         }
+        String mime = image.substring(5, separator - 7);
+        decodeImagePreview(name, mime, () -> Base64.decode(image.substring(separator + 1), Base64.NO_WRAP));
+    }
+
+    private void decodeImagePreview(String name, String mime, Supplier<byte[]> source) {
+        if (closed || previewDecoding || previewingImage != null) return;
         previewDecoding = true;
         new Thread(() -> {
             Bitmap decoded = null;
             try {
-                byte[] encoded = Base64.decode(image.substring(separator + 1), Base64.NO_WRAP);
+                byte[] encoded = source.get();
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(encoded, 0, encoded.length, bounds);
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = imageSample(bounds, 1800);
-                decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
-            } catch (IllegalArgumentException invalid) {
+                if (DesktopImageDownload.supportedMime(mime) && encoded.length >= 12
+                    && encoded.length <= DesktopImageDownload.MAX_IMAGE_BYTES) {
+                    BitmapFactory.decodeByteArray(encoded, 0, encoded.length, bounds);
+                }
+                if (mime.equals(bounds.outMimeType) && bounds.outWidth > 0 && bounds.outHeight > 0
+                    && bounds.outWidth <= 32_768 && bounds.outHeight <= 32_768) {
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inSampleSize = imageSample(bounds, 1800);
+                    decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
+                }
+            } catch (IllegalArgumentException | OutOfMemoryError invalid) {
                 // Show the same unavailable state for malformed image data.
             }
             Bitmap result = decoded;
@@ -2309,7 +2371,16 @@ final class ChatScreen {
                 checkPreparation();
                 Uri uri = uris.get(i);
                 String type = imagesOnly ? "image/*" : app.getContentResolver().getType(uri);
-                if (type != null && type.startsWith("image/")) images++;
+                // The document picker keeps negotiated image files as originals. The photo picker
+                // still prepares an inline preview, with the same fallback for older bridges.
+                boolean inlineImage = switch (type == null ? "" : type) {
+                    case "image/png" -> !extensions.contains("png");
+                    case "image/jpeg" -> !extensions.contains("jpg") && !extensions.contains("jpeg");
+                    case "image/webp" -> !extensions.contains("webp");
+                    case "image/svg+xml" -> false;
+                    default -> type != null && type.startsWith("image/");
+                };
+                if (inlineImage) images++;
                 else {
                     boolean staged = uploadLimit > 0;
                     int max = staged ? Math.min(uploadLimit, totalRemaining)
@@ -2382,11 +2453,14 @@ final class ChatScreen {
             || name.codePoints().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException("此文档的文件名无效。");
         }
-        int dot = name.lastIndexOf('.');
-        if (dot <= 0 || !extensions.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        String extension = lower.equals("env.example") || lower.endsWith(".env.example")
+            ? "env.example" : dot > 0 ? lower.substring(dot + 1) : "";
+        if (!extensions.contains(extension)) {
             throw new IllegalArgumentException("支持的文档格式为 " + TextUtils.join("、", extensions) + "。");
         }
-        String label = name.substring(dot + 1).toUpperCase(Locale.ROOT);
+        String label = extension.toUpperCase(Locale.ROOT);
         if (staged) return snapshotDocument(uri, name, label, max);
         ByteArrayOutputStream content = new ByteArrayOutputStream(Math.min(32_768, max));
         try (InputStream source = app.getContentResolver().openInputStream(uri)) {
@@ -2806,8 +2880,15 @@ final class ChatScreen {
             holder.messageTools.setVisibility(reply && item.settled && (!value.isEmpty() || structured) ? View.VISIBLE : View.GONE);
             bindQuestions(holder, item);
             bindMedia(holder.media, sent);
-            boolean canOpen = item.type.equals("imageView") && !item.turn.isEmpty() && app.supports("remote/image/read");
+            boolean canOpen = item.type.equals("imageView") && !item.turn.isEmpty()
+                && (canDownloadDesktopImage() || app.supports("remote/image/read"));
             holder.image.setVisibility(canOpen ? View.VISIBLE : View.GONE);
+            if (canOpen) {
+                boolean downloading = item.id.equals(previewingImage);
+                String label = imagePreviewPercent < 0 ? "正在读取截图…" : "正在读取截图 " + imagePreviewPercent + "%";
+                if (downloading && desktopImageDownload != null) label += " · 取消";
+                setLabel(holder.image, downloading ? label : "查看截图");
+            }
             boolean expandable = !collapsed && (item.outputDeferred || content.length() > limit);
             holder.more.setVisibility(expandable ? View.VISIBLE : View.GONE);
             if (expandable) setLabel(holder.more, item.outputDeferred ? "从电脑读取完整输出"

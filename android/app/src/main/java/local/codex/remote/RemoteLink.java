@@ -305,7 +305,12 @@ final class RemoteLink {
         byte[] key = config.key;
         Pending operation = new Pending(complete, expiry);
         pending.put(id, operation);
-        main.postDelayed(expiry, 18_000);
+        // The bridge grants bulk reads 25 seconds. Leave time for the encrypted round trip as well.
+        long timeout = switch (method) {
+            case "thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get" -> 32_000;
+            default -> 18_000;
+        };
+        main.postDelayed(expiry, timeout);
         encryption.execute(() -> {
             try {
                 String encrypted = seal(plain, key);

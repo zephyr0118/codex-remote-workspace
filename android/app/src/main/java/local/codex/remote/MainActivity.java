@@ -423,7 +423,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         if (extensions == null) return;
         for (int i = 0; i < extensions.length(); i++) {
             String suffix = extensions.optString(i).toLowerCase(Locale.ROOT);
-            if (suffix.matches("[a-z0-9]{1,8}")) documentExtensions.add(suffix);
+            if (suffix.equals("env.example") || suffix.matches("[a-z0-9]{1,8}")) documentExtensions.add(suffix);
         }
     }
 
@@ -852,7 +852,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                     chat == null && homeView == HomeView.ARCHIVE, () -> navigate(HomeView.ARCHIVE, "")));
             }
             rows.add(ProjectNavigation.Entry.heading("projects", "电脑项目"));
-            if (supports(CREATE_PROJECT)) {
+            if (canCreateProject()) {
                 rows.add(new ProjectNavigation.Entry("new-project", "新增项目", "", HomeIcon.Kind.PLUS, false, () -> {
                     closeNavigation();
                     createProject();
@@ -870,7 +870,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 () -> navigate(HomeView.PROJECT, id)));
             matching++;
         }
-        if (!search && matching == 0 && !supports(CREATE_PROJECT)) {
+        if (!search && matching == 0 && !canCreateProject()) {
             rows.add(ProjectNavigation.Entry.heading("no-projects", ready() ? "暂无可用的电脑项目" : "连接电脑后显示项目"));
         }
         List<HomeRow> recent = flatRows(navigationQuery, "", search ? 45 : 6, false, pendingCounts());
@@ -1539,7 +1539,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         List<JSONObject> options = projectChoices();
         if (!catalogsLoaded && options.isEmpty()) refreshHome();
         ProjectNavigation.pick(this, options, lastProject, this::startThread,
-            supports(CREATE_PROJECT) ? this::createProject : null);
+            canCreateProject() ? this::createProject : null);
     }
 
     private void startThread(String projectId) {
@@ -1587,16 +1587,30 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
         queueHome();
     };
 
+    private boolean canCreateProject() {
+        return supports(CREATE_PROJECT) || supports(RemoteProjectPicker.LIST) && supports(RemoteProjectPicker.CREATE);
+    }
+
     private void createProject() {
         if (!ensureOnline("电脑上线后即可新增项目。")) return;
-        if (!supports(CREATE_PROJECT)) {
-            toast("请更新电脑桥接后新增项目。");
-            return;
-        }
         if (requestingProject) {
             toast("请在电脑弹出的窗口中选择文件夹。");
             return;
         }
+        if (supports(RemoteProjectPicker.LIST) && supports(RemoteProjectPicker.CREATE)) {
+            LinearLayout source = screen;
+            new RemoteProjectPicker(this, supports(CREATE_PROJECT) ? this::createProjectOnDesktop : null, project -> {
+                String id = rememberNewProject(project);
+                if (!id.isEmpty() && chat == null && source == screen) navigate(HomeView.PROJECT, id);
+                toast("项目已添加到电脑。");
+                queueHome();
+            }).show();
+        } else if (supports(CREATE_PROJECT)) createProjectOnDesktop();
+        else toast("请更新电脑桥接后新增项目。");
+    }
+
+    private void createProjectOnDesktop() {
+        if (!ensureOnline("电脑上线后即可新增项目。")) return;
         ProjectNavigation.projectName(this, true, "", name -> {
             requestingProject = true;
             projectRequestScreen = screen;
@@ -1639,11 +1653,7 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
             main.removeCallbacks(projectTimeout);
         }
         if (result.optBoolean("ok")) {
-            JSONObject project = result.optJSONObject("project");
-            String id = Json.string(project, "id");
-            if (!id.isEmpty()) projects.put(id, project);
-            catalogsLoaded = false;
-            scheduleHomeRefresh();
+            String id = rememberNewProject(result.optJSONObject("project"));
             if (ownRequest) {
                 if (!id.isEmpty() && openProject) navigate(HomeView.PROJECT, id);
                 toast("项目已添加到电脑。");
@@ -1653,6 +1663,14 @@ public final class MainActivity extends Activity implements RemoteLink.Listener 
                 Json.first(Json.string(result, "error"), "未能添加项目。"));
         }
         queueHome();
+    }
+
+    private String rememberNewProject(JSONObject project) {
+        String id = Json.string(project, "id");
+        if (!id.isEmpty()) projects.put(id, project);
+        catalogsLoaded = false;
+        scheduleHomeRefresh();
+        return id;
     }
 
     private void releaseProjectResults() {
