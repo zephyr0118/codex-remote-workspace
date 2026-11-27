@@ -1,0 +1,218 @@
+package local.codex.remote;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.AtomicFile;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+final class EncryptedCache {
+    private static final String ROOT = "codex-remote-cache-v1";
+    private static final String ALIAS = "codex-remote-cache-key-v1";
+    private static final String AES = "AES/GCM/NoPadding";
+    private static final int MAX_RECORD_BYTES = 2_000_000;
+    private static final int MAX_CHAT_BYTES = 10_000_000;
+    private static final int MAX_CHATS = 12;
+    private static final int NONCE_BYTES = 12;
+    private static final int TAG_BYTES = 16;
+    private static final int VERSION = 1;
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "codex-local-cache");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    private final File directory;
+    private final String partition;
+    private final AtomicBoolean enabled = new AtomicBoolean(true);
+
+    private EncryptedCache(File directory, String partition) {
+        this.directory = directory;
+        this.partition = partition;
+    }
+
+    static EncryptedCache forPairing(Context context, ConnectionConfig config) {
+        if (config == null) return null;
+        MessageDigest identity = digest();
+        identity.update(config.key);
+        identity.update(config.endpoint.getBytes(StandardCharsets.UTF_8));
+        identity.update((byte) 0);
+        String partition = hex(identity.digest(config.token.getBytes(StandardCharsets.UTF_8)));
+        File base = new File(context.getApplicationContext().getNoBackupFilesDir(), ROOT);
+        return new EncryptedCache(new File(base, partition), partition);
+    }
+
+    boolean samePairing(EncryptedCache other) {
+        return other != null && partition.equals(other.partition);
+    }
+
+    void read(String record, Consumer<JSONObject> ready) {
+        AtomicFile entry = entry(record);
+        if (entry == null || !enabled.get()) {
+            MAIN.post(() -> ready.accept(null));
+            return;
+        }
+        IO.execute(() -> {
+            JSONObject loaded = enabled.get() ? decrypt(entry, record) : null;
+            if (loaded != null) entry.getBaseFile().setLastModified(System.currentTimeMillis());
+            MAIN.post(() -> ready.accept(enabled.get() ? loaded : null));
+        });
+    }
+
+    void write(String record, JSONObject value) {
+        write(record, () -> value);
+    }
+
+    void write(String record, Supplier<JSONObject> snapshot) {
+        AtomicFile entry = entry(record);
+        if (entry == null || snapshot == null || !enabled.get()) return;
+        IO.execute(() -> {
+            if (!enabled.get()) return;
+            JSONObject value;
+            try { value = snapshot.get(); }
+            catch (RuntimeException unavailable) { return; }
+            if (value != null && encrypt(entry, record, value) && record.startsWith("chat-")) pruneChats();
+        });
+    }
+
+    void remove(String record) {
+        AtomicFile entry = entry(record);
+        if (entry != null && enabled.get()) IO.execute(entry::delete);
+    }
+
+    void clear() {
+        if (!enabled.getAndSet(false)) return;
+        IO.execute(() -> {
+            File[] records = directory.listFiles();
+            if (records != null) for (File record : records) {
+                if (record.isFile() && record.getName().matches("(?:chat|sidebar)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
+                    record.delete();
+                }
+            }
+            directory.delete();
+        });
+    }
+
+    private AtomicFile entry(String record) {
+        if (record == null || !record.matches("sidebar-v1|chat-[a-fA-F0-9-]{36}")) return null;
+        String safeName = (record.startsWith("chat-") ? "chat-" : "sidebar-")
+            + hex(digest().digest(record.getBytes(StandardCharsets.UTF_8)));
+        return new AtomicFile(new File(directory, safeName + ".bin"));
+    }
+
+    private JSONObject decrypt(AtomicFile entry, String record) {
+        try (FileInputStream start = entry.openRead()) {
+            ByteArrayOutputStream storage = new ByteArrayOutputStream();
+            byte[] buffer = new byte[16_384];
+            int length;
+            while ((length = start.read(buffer)) >= 0) {
+                if (storage.size() + length > MAX_RECORD_BYTES + NONCE_BYTES + TAG_BYTES + 1) return null;
+                storage.write(buffer, 0, length);
+            }
+            byte[] bytes = storage.toByteArray();
+            if (bytes.length <= NONCE_BYTES + TAG_BYTES + 1 || bytes[0] != VERSION) return null;
+            Cipher cipher = Cipher.getInstance(AES);
+            cipher.init(Cipher.DECRYPT_MODE, localKey(), new GCMParameterSpec(128, bytes, 1, NONCE_BYTES));
+            cipher.updateAAD(aad(record));
+            byte[] plain = cipher.doFinal(bytes, 1 + NONCE_BYTES, bytes.length - NONCE_BYTES - 1);
+            return new JSONObject(new String(plain, StandardCharsets.UTF_8));
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    private boolean encrypt(AtomicFile entry, String record, JSONObject value) {
+        FileOutputStream stage = null;
+        try {
+            byte[] plain = value.toString().getBytes(StandardCharsets.UTF_8);
+            if (plain.length == 0 || plain.length > MAX_RECORD_BYTES) return false;
+            Cipher cipher = Cipher.getInstance(AES);
+            cipher.init(Cipher.ENCRYPT_MODE, localKey());
+            byte[] nonce = cipher.getIV();
+            if (nonce.length != NONCE_BYTES) return false;
+            cipher.updateAAD(aad(record));
+            byte[] encrypted = cipher.doFinal(plain);
+            if (!enabled.get()) return false;
+            stage = entry.startWrite();
+            stage.write(VERSION);
+            stage.write(nonce);
+            stage.write(encrypted);
+            entry.finishWrite(stage);
+            return true;
+        } catch (Exception unavailable) {
+            if (stage != null) entry.failWrite(stage);
+            return false;
+        }
+    }
+
+    private byte[] aad(String record) {
+        return (ROOT + "/" + partition + "/" + record).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void pruneChats() {
+        File[] records = directory.listFiles((parent, name) -> name.startsWith("chat-") && name.endsWith(".bin"));
+        if (records == null) return;
+        Arrays.sort(records, Comparator.comparingLong(File::lastModified).reversed());
+        long keptBytes = 0;
+        int kept = 0;
+        for (File record : records) {
+            long bytes = record.length();
+            if (kept >= MAX_CHATS || keptBytes + bytes > MAX_CHAT_BYTES) new AtomicFile(record).delete();
+            else {
+                kept++;
+                keptBytes += bytes;
+            }
+        }
+    }
+
+    private static SecretKey localKey() throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        SecretKey current = (SecretKey) store.getKey(ALIAS, null);
+        if (current != null) return current;
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+        return generator.generateKey();
+    }
+
+    private static MessageDigest digest() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException unavailable) { throw new IllegalStateException("SHA-256 unavailable", unavailable); }
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            result.append(Character.forDigit((value & 0xff) >>> 4, 16));
+            result.append(Character.forDigit(value & 0x0f, 16));
+        }
+        return result.toString();
+    }
+}

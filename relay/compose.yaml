@@ -1,0 +1,34 @@
+services:
+  relay:
+    build:
+      context: .
+    image: codex-remote-relay:1
+    restart: unless-stopped
+    env_file:
+      - ${RELAY_ENV_FILE:-.env.relay}
+    environment:
+      RELAY_LISTEN: 0.0.0.0:8080
+      RELAY_ARTIFACT_DIR: /artifacts
+      GOMEMLIMIT: 128MiB
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 192m
+    cpus: 1.0
+    ports:
+      - "${RELAY_BIND_IP:-127.0.0.1}:${RELAY_PORT:-18765}:8080"
+    volumes:
+      - type: bind
+        source: ./artifacts
+        target: /artifacts
+        read_only: true
+    healthcheck:
+      test: ["CMD", "/codex-remote-relay", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+      start_period: 5s

@@ -1,0 +1,71 @@
+# 远程工作台
+
+远程工作台连接 Android 手机与 Windows 上的 Codex。手机打开电脑上的原项目和原会话，可继续发送消息，查看流式回复、命令、文件变更及待处理请求。
+
+## 组件
+
+- [Android 应用](android/) 提供目录增量同步、离线缓存、富文本和照片、文档上传。
+- [Windows 桥接](desktop/README.md) 连接本机 Codex App Server，沿用用户当前项目和访问权限。
+- [WebSocket 中转](relay/README.md) 传递加密消息，支持 Docker Compose 与现有 HTTPS 代理。
+
+首次部署和配对见[使用手册](docs/user-guide.md)，端到端加密与增量同步见[传输协议](docs/protocol.md)。
+
+## 从源码部署
+
+克隆本仓库，在 Windows 上用 PowerShell 7 进入仓库根目录。准备 Go 1.26、Node.js 22 或更高版本、Microsoft Store 版 Codex，以及一个有有效 HTTPS 证书的中转地址。下方的 `remote.example.com` 请替换为自己的域名。
+
+### 1. 生成配对资料并安装 Windows 桥接
+
+```powershell
+$pairing = .\scripts\New-Pairing.ps1 -RelayUrl 'https://remote.example.com'
+.\desktop\build.ps1
+.\desktop\install.ps1 -ConfigFile (Join-Path $pairing 'pairing-desktop.json')
+```
+
+首次配置时会在当前用户的 `%LOCALAPPDATA%\CodexRemotePairing` 生成资料。已有配对时直接沿用原目录。安装后完整退出一次 Codex，再从原来的 Windows 快捷方式打开。
+
+### 2. 生成手机扫码快捷方式
+
+安装带 Tcl/Tk 的 Windows Python，将 `python.exe` 加入 `PATH`，然后执行以下命令。
+
+```powershell
+python -m pip install opencv-python-headless Pillow
+.\scripts\New-Shortcuts.ps1
+```
+
+仓库根目录会生成「手机扫码配对.lnk」。需要放在桌面时，可传入 `-Destination ([Environment]::GetFolderPath('Desktop'))`。有多个 Python 环境时，可以用 `-PythonwPath` 指定已安装上述依赖的环境中的 `pythonw.exe`。移动仓库后重新运行脚本即可更新快捷方式。
+
+### 3. 构建并签名 Android APK
+
+准备 JDK 23、Gradle 9.4.1，以及 Android SDK 的 `platforms;android-37.0` 和 `build-tools;37.0.0`。设置 `JAVA_HOME` 与 `ANDROID_HOME`，将 Gradle 的 `bin` 目录加入 `PATH`。首轮构建需要联网下载 Gradle 依赖。
+
+```powershell
+.\android\build-release.ps1 -Online
+```
+
+也可用 `-GradleLauncher` 指定 `gradle.bat` 的完整路径。脚本会在当前 Windows 用户目录创建或加载签名密钥，验证 APK 对齐、签名及包名后，将安装包写入 `android/artifacts/codex-remote-android.apk`。后续覆盖升级要沿用同一发行签名。
+
+### 4. 启动中转并连接手机
+
+在服务器上检出同一份源码。把第 1 步生成的 `relay.env` 通过可信渠道放到服务器的 `relay/.env.relay`。进入服务器上的 `relay` 目录，创建 `artifacts`，放入签名 APK，文件名保持 `codex-remote-android.apk`。
+
+```sh
+chmod 600 .env.relay
+cp ../docs/user-guide.md artifacts/user-guide.md
+(cd artifacts && sha256sum codex-remote-android.apk > sha256.txt)
+docker compose -p codex-remote-relay up -d --build
+curl --fail http://127.0.0.1:18765/healthz
+```
+
+将 [Nginx 路径示例](relay/nginx-codex-remote.locations.conf) 加到自己的 HTTPS 站点配置中，或在其他代理上转发同样的 WebSocket、健康检查和下载路径。手机可以通过 HTTPS 下载 APK，用配对目录 `download.txt` 里的账号登录下载页面。安装后在手机点「连接 → 扫码连接」，扫描电脑快捷方式显示的配对码。 [中转部署说明](relay/README.md)
+
+安装包和快捷方式可从源码重建。中转配置、配对文件、下载凭据和签名密钥保存在部署主机或配对设备上。
+
+## 开发验证
+
+```powershell
+node --test desktop/desktop.test.mjs
+python -m unittest discover -s tests -p 'test_*.py'
+```
+
+在 `relay` 目录运行 `go test ./...` 验证中转。Windows 端到端测试和临时配对方法见 [Windows 桥接开发验证](desktop/README.md#开发验证)。

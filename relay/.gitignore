@@ -1,0 +1,6 @@
+.env
+.env.*
+artifacts/*
+!artifacts/.gitkeep
+dist/
+/relay.exe

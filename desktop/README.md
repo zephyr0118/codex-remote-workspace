@@ -1,0 +1,39 @@
+# Codex Remote Windows 桥接器
+
+桥接器与 Windows 上的官方 Codex 共用当前 App Server。手机操作会落到原项目和原会话，回复增量、命令输出、任务状态、文件差异及支持的审批通过同一个连接推送。运行期间发生短时断线，可从电脑端补收近期事件。
+
+## 安装与启用
+
+需要 Windows 版官方 Codex 和 Node.js 22 或更新版本。解压 Windows 发行包，将单独提供的桌面配对文件放在 Windows 用户目录中。从解压目录执行以下命令，将 `desktop-pairing.json` 改成其完整路径。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConfigFile "C:\Users\你的用户名\desktop-pairing.json"
+```
+
+安装后把当前 Codex 完整退出，再从原来的 Windows 快捷方式打开。Windows 端配置留在 `%LOCALAPPDATA%\CodexRemoteBridge`。如有旧的启动扩展，安装会记录其设置，便于恢复。需要同时运行且已验证旧扩展能正常工作时，可用 `-ChainPrevious` 链接原扩展。
+
+联网配对需要可用的 `wss://` 中转地址。电脑配对文件含 `relayUrl`、`token` 和 `key`，用于该电脑连接，保持在自己的设备上。
+
+## 使用与更新
+
+手机通过中转服务连接电脑后可打开原会话、在电脑的现有项目中新建会话、发消息、改方向、排队、停止当前轮和处理受支持的审批。开始或改变当前轮方向时，可以混合发送最多 6 张图片和文档，附件合计最多 400 KiB，单份文档最多 380 KiB。电脑把文档副本放入原会话工作区的 `.codex-remote-attachments` 目录。打开界面里的截图需要 Codex 产生可读的工作区截图项目，单图预览上限为 420 KB。对话内容由手机和电脑加密，中转服务仅传递密文。审批遵守 Codex 原有权限要求，手机授予权限的作用域限当前轮。
+
+每次启动桥接器时，Windows 会查询最新版已登记的 `OpenAI.Codex`。Codex 可按原方式更新，更新时沿用配对文件。其公开 App Server 接口可能按版本逐步提供，手机可查询当前连接支持的操作。若未来版本改变 Windows 启动覆盖方式或发生不兼容的接口变化，相关功能仍需要重新适配。
+
+手机目录读取当前账号能访问的本机 Codex 会话，并使用桌面端保存的项目、分组、置顶、排序和展开状态。桌面端合并的 ChatGPT 云端项目和混合分组超出本机 App Server 的读取范围。遇到此类合并目录或桌面存储格式暂不兼容时，手机显示可核对的本机目录并提示原布局读取范围。
+
+已置顶的项目按桌面顺序出现在置顶区，其他项目在会话区。手机保留最近一次成功的目录版本。电脑端检测到原会话或本机布局变化后发送通知，手机再请求变化的节点。已有版本未变化时，桥接器只回送版本确认。已过期的版本可以通过完整目录恢复。
+
+桥接器也可读取同一 Windows 用户目录里的 `renderer-sidebar.json`，将最近一次从桌面读取的自定义项目分组叠加到实时本机会话。它只匹配当前可读取的原项目和原会话。更改该分组文件后手机会刷新。此文件保存在用户目录，更新 Windows 包时继续保留。
+
+## 还原设置
+
+从当前 Windows 用户运行以下命令。确认下次从原来的 Windows 快捷方式完整重启 Codex。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\CodexRemoteBridge\uninstall.ps1"
+```
+
+## 开发验证
+
+`build.ps1` 编译 Windows 启动器并运行协议测试。`official-smoke.mjs` 接收本机编译的中转服务可执行文件路径。它用临时 Codex 目录和本地模型事件数据验证真实 App Server 连接、流式增量、重连补收、文档上传及会话操作。测试预发布 WSS 中转时，在 PowerShell 中把 `CODEX_REMOTE_SMOKE_PAIRING_DIR` 指向测试用配对目录，再运行 `node .\official-smoke.mjs`。请使用独立测试令牌，连接会占用相应的两个角色。

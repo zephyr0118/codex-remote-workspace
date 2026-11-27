@@ -1,0 +1,51 @@
+# Codex Remote 中转服务
+
+Windows 与 Android 分别通过 WebSocket 主动连接。服务转发双方已加密的消息。整个进程只知道两个设备是否在线，运行日志只记录监听地址和启动错误。每个角色同时接受一个连接。新连接会替代同角色的旧连接，手机可在重连后向 Windows 请求最新会话状态。
+
+## Docker Compose 部署
+
+在新的服务目录内执行。默认只监听主机的 `127.0.0.1:18765`。用独立的 Compose 项目名启动，停用时只操作该项目。
+
+```sh
+sh ./init-local.sh
+docker compose -p codex-remote-relay config --quiet
+docker compose -p codex-remote-relay up -d --build
+curl --fail --silent --show-error http://127.0.0.1:18765/healthz
+```
+
+已有 HTTPS 代理可把专用域名上的 `/v1/`、`/healthz` 和 `/downloads/` 转给该回环端口。WebSocket 路径需透传 HTTP 1.1 Upgrade，并允许超过 75 秒的连接空闲时间。Windows 和安卓均填同一个 HTTPS 域名对应的 `wss://` 地址。更换本机端口时设置 `RELAY_PORT`。部署前可以用 `ss -ltn` 检查端口占用。
+
+`init-local.sh` 会创建只向当前管理员开放的 `.env.relay`。也可以用下列变量填入由独立高熵角色令牌计算出的 64 位小写十六进制 SHA-256 摘要。Windows 和手机仍使用原令牌，端到端加密密钥留在两台设备。
+
+| 配置 | 作用 |
+| --- | --- |
+| `DESKTOP_TOKEN_SHA256` 或 `RELAY_DESKTOP_TOKEN` | Windows 连接令牌 |
+| `PHONE_TOKEN_SHA256` 或 `RELAY_PHONE_TOKEN` | 安卓连接令牌 |
+| `DOWNLOAD_TOKEN_SHA256` 或 `RELAY_DOWNLOAD_TOKEN` | 独立的下载口令，可选 |
+| `RELAY_LISTEN` | 进程监听地址，原生启动默认 `127.0.0.1:8080` |
+| `RELAY_ARTIFACT_DIR` | 安装包和手册目录，可选 |
+
+裸令牌也可通过对应的 `_FILE` 变量读取。每个角色只需一种配置，三种令牌必须各不相同。启用容器后可执行 `docker compose -p codex-remote-relay ps` 查看健康状态。
+
+## Android 安装包和说明书
+
+将签名安装包保存为 `artifacts/codex-remote-android.apk`，手册保存为 `artifacts/user-guide.md`，校验值可保存为 `artifacts/sha256.txt`。使用下载令牌作为密码和用户名 `download`，在浏览器经 HTTPS 访问 `/downloads/codex-remote-android.apk` 或 `/downloads/user-guide.md`。下载支持 Range 请求，可继续中断的下载。服务容器仅以只读方式挂载该目录。
+
+## Linux ARM64 本机检查
+
+用 Go 1.26 构建独立二进制，在 Oracle ARM64 主机用普通用户验证回环服务。测试复用上节的密钥配置，在测试完成后退出进程。
+
+```sh
+go test ./...
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o codex-remote-relay-linux-arm64 ./cmd/relay
+set -a
+. ./.env.relay
+set +a
+RELAY_LISTEN=127.0.0.1:18765 RELAY_ARTIFACT_DIR="$PWD/artifacts" ./codex-remote-relay-linux-arm64
+```
+
+在另一终端运行 `./codex-remote-relay-linux-arm64 -healthcheck http://127.0.0.1:18765/healthz`。服务测试包含真实 WebSocket 双向转发、重连、离线通知、凭据隔离、尺寸限制和安装包断点下载。
+
+## WebSocket 协议
+
+桌面连接 `/v1/desktop`，手机连接 `/v1/phone`。首次消息是 JSON `{"token":"…"}`，收到 `{"type":"ready"}` 后开始发送应用消息。连接的另一端变化时会收到 `{"type":"peer","online":true}` 或 `false`。应用消息是 `{"sealed":"…"}`，Base64 顺序为 12 字节随机 nonce、AES-GCM 密文和 16 字节认证标签。服务按原字节顺序转发，单消息上限为 8 MiB。离线时发件侧会收到 `peer_offline`，收件队列拥塞时发件侧会收到 `peer_busy`，收件侧重连后重新同步。服务不会缓存在两端断线期间发送的消息。
