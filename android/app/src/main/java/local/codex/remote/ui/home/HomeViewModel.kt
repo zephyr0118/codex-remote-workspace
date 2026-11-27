@@ -227,16 +227,16 @@ internal fun normalize(
     pending: List<PendingRequestUiState>, fetchedArchive: List<ThreadUiState>? = null,
 ): NormalizedHomeCatalog {
     val projectLabels = LinkedHashMap<String, String>()
+    sidebar?.projects()?.let(projectLabels::putAll)
     nativeProjects.forEach { project ->
         val id = Json.string(project, "id")
         if (id.isNotEmpty()) projectLabels[id] = Json.string(project, "name").ifEmpty { "项目" }
     }
-    sidebar?.projects()?.let(projectLabels::putAll)
     val pendingCount = pending.groupingBy { it.threadId }.eachCount()
     val fallbacks = active.mapNotNull { fromNative(it, projectLabels, archived = false) }.associateBy { it.id }
     val pins = sidebar?.roots()?.filterIsInstance<DesktopSidebar.Folder>()?.firstOrNull { it.key() == "pinned" }
         ?.children()?.filterIsInstance<DesktopSidebar.Thread>()?.map { it.threadId() }?.toSet().orEmpty()
-    val rows = if (sidebar == null) fallbacks.values.toList() else sidebar.recent().map { native ->
+    val desktopRows = sidebar?.recent().orEmpty().map { native ->
         val metadata = fallbacks[native.threadId()]
         val projectId = native.projectId().ifEmpty { metadata?.projectId.orEmpty() }
         ThreadUiState(native.threadId(), native.label().ifEmpty { metadata?.title ?: "未命名会话" }, projectId,
@@ -244,9 +244,12 @@ internal fun normalize(
             native.status().ifEmpty { metadata?.status.orEmpty() }, native.updatedAt().takeIf { it > 0 } ?: metadata?.updatedAt ?: 0,
             native.threadId() in pins)
     }
+    val desktopIds = desktopRows.mapTo(HashSet()) { it.id }
+    val archiveRows = fetchedArchive ?: archived.mapNotNull { fromNative(it, projectLabels, archived = true) }
+    val archivedIds = archiveRows.mapTo(HashSet()) { it.id }
+    val rows = (fallbacks.values.filterNot { it.id in desktopIds } + desktopRows).filterNot { it.id in archivedIds }
     val counts = rows.groupingBy { it.projectId }.eachCount()
     val projects = projectLabels.map { (id, label) -> ProjectUiState(id, label, counts[id] ?: 0) }
-    val archiveRows = fetchedArchive ?: archived.mapNotNull { fromNative(it, projectLabels, archived = true) }
     return NormalizedHomeCatalog(rows.map { it.copy(pendingCount = pendingCount[it.id] ?: 0) }, archiveRows, projects,
         sidebar?.roots().orEmpty(), pending)
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import local.codex.remote.Json
 import local.codex.remote.data.remote.RemoteRepository
 import org.json.JSONObject
 
@@ -117,19 +118,16 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
             .put("sortKey", "updated_at").put("sortDirection", "desc")
         if (cursor != null) params.put("cursor", cursor)
         val result = repository.call("thread/search", params)
-        val data = result.optJSONArray("data")
-        val rows = buildList {
-            for (index in 0 until (data?.length() ?: 0)) {
-                val entry = data?.optJSONObject(index) ?: continue
-                val thread = entry.optJSONObject("thread") ?: continue
-                val id = thread.optString("id")
-                if (id.isBlank()) continue
-                val title = thread.optString("name").ifBlank { thread.optString("preview").ifBlank { "未命名会话" } }
-                add(SearchMatch(id, title, thread.optString("projectId"), thread.optString("cwd"),
-                    entry.optString("snippet"), thread.optLong("updatedAt"), archived))
-            }
-        }
-        val next = result.optString("nextCursor").takeUnless { it.isBlank() || it == cursor || result.isNull("nextCursor") }
+        val rows = Json.rows(result.optJSONArray("data")).mapNotNull { parseSearchMatch(it, archived) }
+        val next = Json.string(result, "nextCursor").takeUnless { it.isBlank() || it == cursor }
         return Page(rows, next)
     }
+}
+
+internal fun parseSearchMatch(entry: JSONObject, archived: Boolean): SearchMatch? {
+    val thread = entry.optJSONObject("thread") ?: return null
+    val id = Json.string(thread, "id").ifBlank { return null }
+    val title = Json.first(Json.string(thread, "name"), Json.first(Json.string(thread, "preview"), "未命名会话"))
+    return SearchMatch(id, title, Json.string(thread, "projectId"), Json.string(thread, "cwd"),
+        Json.string(entry, "snippet"), thread.optLong("updatedAt"), archived)
 }

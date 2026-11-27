@@ -1473,6 +1473,12 @@ final class ChatScreen {
         });
     }
 
+    void showPendingRequest() {
+        List<JSONObject> requests = app.pending(threadId);
+        if (requests.size() == 1) pendingDialog(requests.get(0));
+        else pendingList();
+    }
+
     private void pendingList() {
         List<JSONObject> records = app.pending(threadId);
         ArrayList<String> labels = new ArrayList<>();

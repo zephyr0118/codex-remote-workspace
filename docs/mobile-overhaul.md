@@ -88,3 +88,12 @@ node .\scripts\usb-preview.mjs --emulator-lan --no-qr
 Android Gradle Plugin 9.2.1 使用内置 Kotlin 2.2.10，并配套 Kotlin Compose 编译插件 2.2.10。Compose BOM 固定为 2026.06.00，Activity Compose 为 1.10.0，Lifecycle Compose 为 2.9.4，Navigation Compose 为 2.8.4，Coroutines 为 1.9.0。
 
 Debug、Release 和 21 项 Android 单元测试均通过，原有 `TimelineSmoke`、`DesktopSidebarSmoke` 通过。模拟器调整系统主题触发 Activity 重建时，安卓进程与中转连接继续运行。在重建后的页面继续发送测试消息，原 Codex 会话记录了消息并返回流式回复。
+
+## Phase 4 Android 首页、配对、搜索与项目
+
+- Compose 首页、手势抽屉、配对页、搜索页和项目选择面板已接入真实桌面桥接。已移除原来的首页列表、导航、配对弹窗和全局搜索弹窗。会话页沿用原有的交互和缓存，等待第五阶段迁移。
+- 在 Pixel 8 模拟器的首次启动流程中，从剪贴板导入配对资料并保存，连接隔离的本机 Codex App Server。切换并检查深浅主题，确认进行中、桌面目录和已归档入口正常打开。
+- 全局搜索自动聚焦并弹出软键盘。匹配历史正文后打开对应会话，搜索结果和会话页标题与手机目录中的桌面标题一致。新增单元测试覆盖桌面返回空标题的情况。
+- 左滑真实测试会话显示操作按钮。在「全部」中归档，随后从「已归档」恢复并确认回到「全部」。
+- 从手机端的文件夹面板进入 Windows 授权目录，直接新建项目，确认实际目录与项目创建成功。
+- Debug、Release 构建通过，24 项 Android 单元测试通过。模拟器验收使用手动输入或导入，真机扫码保留为独立验收项。

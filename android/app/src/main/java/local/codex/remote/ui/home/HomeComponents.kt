@@ -1,0 +1,73 @@
+package local.codex.remote.ui.home
+
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import local.codex.remote.RemoteLink
+import local.codex.remote.data.model.HomeFilter
+import local.codex.remote.data.model.HomeUiState
+import local.codex.remote.ui.theme.CodexTheme
+import java.net.URI
+
+internal val HomeFilter.label: String
+    get() = when (this) {
+        HomeFilter.ALL -> "全部"
+        HomeFilter.RUNNING -> "进行中"
+        HomeFilter.DESKTOP -> "桌面目录"
+        HomeFilter.ARCHIVED -> "已归档"
+    }
+
+internal data class ConnectionBadge(val label: String, val color: Color, val pulsating: Boolean = false)
+
+@Composable
+internal fun connectionBadge(state: HomeUiState): ConnectionBadge {
+    val colors = CodexTheme.colors
+    return when (state.connection.state) {
+        RemoteLink.State.ONLINE -> if (state.synchronization.ready) {
+            val label = if (state.connection.lanMode) "局域网 · 在线" else "电脑在线"
+            ConnectionBadge(label, colors.statusOnline, pulsating = true)
+        } else ConnectionBadge("正在同步", colors.statusRunning, pulsating = true)
+        RemoteLink.State.CONNECTING -> ConnectionBadge("正在连接", colors.statusPending)
+        RemoteLink.State.PEER_OFFLINE -> ConnectionBadge("等待电脑", colors.statusPending)
+        RemoteLink.State.RETRYING -> ConnectionBadge("点击重连", colors.statusPending)
+        RemoteLink.State.REJECTED -> ConnectionBadge("检查配对", colors.statusDanger)
+        RemoteLink.State.UNPAIRED -> ConnectionBadge("连接电脑", colors.statusDanger)
+    }
+}
+
+internal fun HomeUiState.supportsAction(method: String) = synchronization.ready && method in methods
+
+internal fun HomeUiState.canCreateProject() =
+    (supportsAction("remote/fs/list") && supportsAction("remote/project/createFromPath")) ||
+        supportsAction("remote/project/create")
+
+internal fun String?.relayAddressLabel(): String {
+    val uri = this?.let { runCatching { URI.create(it) }.getOrNull() } ?: return "未设置中转"
+    val host = uri.host?.takeIf(String::isNotBlank) ?: return "未设置中转"
+    return if (uri.port > 0) "$host:" + uri.port else host
+}
+
+@Composable
+internal fun StatusDot(color: Color, pulsating: Boolean, size: Dp = 7.dp) {
+    val alpha = if (pulsating) {
+        rememberInfiniteTransition(label = "连接状态").animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+            label = "状态指示灯",
+        ).value
+    } else 1f
+    Box(Modifier.size(size).background(color.copy(alpha = alpha), CircleShape))
+}

@@ -17,6 +17,8 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
 public final class ConnectionConfig {
+    public enum EndpointMode { TLS, LAN, PREVIEW }
+
     private static final String QR_PREFIX = "codex-remote-pairing:";
     private static final String KEY_ALIAS = "remote-pairing-v1";
     private static final String PREF = "paired-desktop";
@@ -32,7 +34,7 @@ public final class ConnectionConfig {
         this(address, token, key, false);
     }
 
-    ConnectionConfig(String address, String token, String key, boolean requireLanAuth) {
+    public ConnectionConfig(String address, String token, String key, boolean requireLanAuth) {
         this.target = RelayEndpoint.parse(address, BuildConfig.DEBUG, requireLanAuth);
         this.endpoint = target.uri().toString();
         this.token = token.trim();
@@ -45,6 +47,14 @@ public final class ConnectionConfig {
 
     public String endpoint() {
         return endpoint;
+    }
+
+    public static EndpointMode inspectEndpoint(String address, boolean requireLanAuth) {
+        return switch (RelayEndpoint.parse(address, BuildConfig.DEBUG, requireLanAuth).mode()) {
+            case TLS -> EndpointMode.TLS;
+            case LAN -> EndpointMode.LAN;
+            case DEBUG_PREVIEW -> EndpointMode.PREVIEW;
+        };
     }
 
     public boolean isLanEndpoint() {
