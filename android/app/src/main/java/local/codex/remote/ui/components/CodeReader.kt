@@ -46,7 +46,9 @@ import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
 
 @Composable
-fun CodeBlockCard(code: String, language: String?, modifier: Modifier = Modifier, streaming: Boolean = false) {
+fun CodeBlockCard(
+    code: String, language: String?, modifier: Modifier = Modifier, streaming: Boolean = false, firstLine: Int = 1,
+) {
     val colors = CodexTheme.colors
     val syntax = remember { CodeSyntax() }
     val highlighted by produceState(emptyList(), code, language) {
@@ -72,7 +74,7 @@ fun CodeBlockCard(code: String, language: String?, modifier: Modifier = Modifier
                 IconButton(onClick = { fullscreen = true }) { Icon(Icons.Rounded.Fullscreen, "全屏阅读代码") }
                 CopyCodeButton(code)
             }
-            CodeLines(shown, wrap, lastIsLive = streaming && !folded, modifier = Modifier.heightIn(min = 28.dp, max = 520.dp))
+            CodeLines(shown, wrap, firstLine = firstLine, lastIsLive = streaming && !folded, modifier = Modifier.heightIn(min = 28.dp, max = 520.dp))
             if (highlighted.size > 28) {
                 TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().background(colors.codeHeaderBg)) {
                     Text(if (folded) "展开全部 ${highlighted.size} 行" else "收起代码")
@@ -80,7 +82,7 @@ fun CodeBlockCard(code: String, language: String?, modifier: Modifier = Modifier
             }
         }
     }
-    if (fullscreen) CodeReader(name, code, highlighted, wrap, onWrap = { wrap = !wrap }, onClose = { fullscreen = false })
+    if (fullscreen) CodeReader(name, code, highlighted, wrap, firstLine, onWrap = { wrap = !wrap }, onClose = { fullscreen = false })
 }
 
 @Composable
@@ -109,7 +111,7 @@ private fun CopyCodeButton(code: String) {
 }
 
 @Composable
-private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: Boolean, onWrap: () -> Unit, onClose: () -> Unit) {
+private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: Boolean, firstLine: Int, onWrap: () -> Unit, onClose: () -> Unit) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -152,7 +154,7 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
                     }
                 }
                 SelectionContainer(Modifier.weight(1f)) {
-                    CodeLines(lines, wrap, scale = scale, query = query, list = list, modifier = Modifier.fillMaxSize())
+                    CodeLines(lines, wrap, scale = scale, query = query, list = list, firstLine = firstLine, modifier = Modifier.fillMaxSize())
                 }
             }
         }
@@ -167,11 +169,12 @@ private fun CodeLines(
     scale: Float = 1f,
     query: String = "",
     lastIsLive: Boolean = false,
+    firstLine: Int = 1,
     list: LazyListState = rememberLazyListState(),
 ) {
     val colors = CodexTheme.colors
     val style = CodexTypography.codeBlock.let { it.copy(fontSize = it.fontSize * scale, lineHeight = it.lineHeight * scale) }
-    val gutterWidth = (lines.size.toString().length * 9 + 22).dp * scale
+    val gutterWidth = ((firstLine + lines.size).toString().length * 9 + 22).dp * scale
     val longest = remember(lines) { (lines.maxOfOrNull { it.text.length } ?: 0).coerceAtMost(1400) }
     val sideways = rememberScrollState()
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -183,7 +186,7 @@ private fun CodeLines(
                     val colored = remember(line, query, colors, live) { styleCodeLine(line, query, live, colors) }
                     Row(Modifier.fillMaxWidth().padding(end = CodexSpacing.small)) {
                         DisableSelection {
-                            Text("${index + 1}", Modifier.width(gutterWidth).padding(end = CodexSpacing.small),
+                            Text("${index + firstLine}", Modifier.width(gutterWidth).padding(end = CodexSpacing.small),
                                 style = style, color = colors.textSecondary, textAlign = TextAlign.End)
                         }
                         Text(colored, Modifier.weight(1f), style = style, color = colors.textPrimary, softWrap = wrap)

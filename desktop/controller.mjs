@@ -3,7 +3,7 @@ import { relative } from "node:path";
 import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
-import { createWorkspaceBrowser, workspaceList, workspaceProject } from "./workspace.mjs";
+import { createWorkspaceBrowser, inspectProject, projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
 
 const eventsAllowed = new Set([
   "project/changed", "thread/started", "thread/status/changed", "thread/closed", "thread/name/updated",
@@ -24,7 +24,7 @@ const readOnly = new Set([
   "remote/status", "remote/sync", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
   "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
-  "remote/image/chunk", "remote/sidebar/get", workspaceList,
+  "remote/image/chunk", "remote/sidebar/get", workspaceList, ...projectFileMethods,
 ]);
 
 const sidebarEvents = new Set([
@@ -33,7 +33,7 @@ const sidebarEvents = new Set([
 ]);
 const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
 const projectCreate = "remote/project/create";
-const remoteMethods = [...methods, workspaceList, workspaceProject];
+const remoteMethods = [...methods, workspaceList, workspaceProject, ...projectFileMethods];
 const heavyRead = new Set(["thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get"]);
 const readTimeout = 25_000;
 const defaultTimeout = 10_000;
@@ -408,6 +408,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === "remote/pending/respond") return answer(params);
     if (method === projectCreate) return requestProjectSelection(params, id);
     if (method === workspaceList) return workspace.list(params);
+    if (projectFileMethods.includes(method)) return inspectProject(method, params, rpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (method === "remote/attachment/start") return uploads.start(params, rpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);

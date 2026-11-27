@@ -30,6 +30,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image as ImageIcon
@@ -68,6 +70,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.ResponseSpeed
@@ -88,6 +91,8 @@ data class ChatComposerActions(
     val onQueue: () -> Unit,
     val onSend: (SendMode) -> Unit,
     val onStop: () -> Unit,
+    val onVoice: () -> Unit = {},
+    val onTemplates: () -> Unit = {},
 )
 
 private const val maxDraftCharacters = 24_000
@@ -107,6 +112,10 @@ internal fun ChatComposer(
     actions: ChatComposerActions,
     modifier: Modifier = Modifier,
     dismissKeyboardAfterSend: Boolean = true,
+    availableCommands: Set<SlashCommand> = emptySet(),
+    promptTemplates: List<PromptTemplate> = emptyList(),
+    onSlash: (SlashCommand) -> Unit = {},
+    onUseTemplate: (PromptTemplate) -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val busy = composer.sending || composer.preparing || composer.upload != null
@@ -140,6 +149,10 @@ internal fun ChatComposer(
         border = BorderStroke(CodexSpacing.hairline, border), shadowElevation = 2.dp,
     ) {
         Column {
+            val slash = slashQuery(composer.text)
+            AnimatedVisibility(slash != null && !busy) {
+                if (slash != null) SlashPromptPanel(slash, availableCommands, promptTemplates, onSlash, onUseTemplate)
+            }
             ComposerTools(composer, ready, methods, modelDisplayName, actions)
             AnimatedVisibility(composer.quote.isNotBlank()) {
                 Row(
@@ -220,6 +233,9 @@ internal fun ChatComposer(
                         Icon(Icons.Rounded.Stop, "停止当前执行", Modifier.size(22.dp))
                     }
                 }
+                if (composer.text.isBlank() && !busy) {
+                    IconButton(onClick = actions.onVoice) { Icon(Icons.Rounded.Mic, "语音输入", Modifier.size(21.dp)) }
+                }
                 if (running && canSend) {
                     if (canSteer) QuickSend("插队", emphasized = true) { send(SendMode.STEER) }
                     if (canQueue) QuickSend("排队", emphasized = !canSteer) { send(SendMode.QUEUE) }
@@ -288,6 +304,9 @@ private fun ComposerTools(
                     .padding(horizontal = 8.dp, vertical = CodexSpacing.grid),
                 style = CodexTypography.captionMeta, color = colors.accentPrimary, maxLines = 1,
             )
+        }
+        IconButton(onClick = actions.onTemplates, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Rounded.Bolt, "常用模板", Modifier.size(19.dp), tint = colors.textSecondary)
         }
     }
 }

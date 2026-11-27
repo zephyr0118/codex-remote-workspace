@@ -48,7 +48,7 @@ import local.codex.remote.ui.theme.CodexTypography
 enum class ChatActionKind {
     REFRESH, SEARCH, QUEUE, REVIEW, LOAD_EARLIER, MODEL, STOP, COPY_DIFF,
     RENAME, PIN, MOVE_PROJECT, MOVE_SECTION, GOAL, FORK,
-    COMPACT, ARCHIVE, RESTORE, REVERT,
+    COMPACT, ARCHIVE, RESTORE, REVERT, WORKSPACE, EXPORT,
 }
 
 data class ChatAction(
@@ -119,6 +119,8 @@ private val ChatActionKind.destructive: Boolean
 
 private val ChatActionKind.icon: ImageVector
     get() = when (this) {
+        ChatActionKind.WORKSPACE -> Icons.Rounded.FolderOpen
+        ChatActionKind.EXPORT -> Icons.Rounded.ContentCopy
         ChatActionKind.REFRESH -> Icons.Rounded.Refresh
         ChatActionKind.SEARCH -> Icons.Rounded.Search
         ChatActionKind.QUEUE -> Icons.Rounded.PendingActions

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
 
 export const workspaceList = "remote/fs/list";
 export const workspaceProject = "remote/project/createFromPath";
@@ -141,4 +143,274 @@ export function createWorkspaceBrowser(configuredRoots) {
   }
 
   return { enabled: roots.size > 0, list, select };
+}
+
+export const projectFileMethods = Object.freeze([
+  "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",
+]);
+const projectFileLimit = 256 * 1024;
+const projectPageLimit = 120;
+const projectReplyLimit = 190_000;
+const hiddenSegments = new Set([".git", ".hg", ".svn", ".gradle", ".idea", ".vs", ".ssh", ".aws", ".azure", ".codex",
+  ".venv", ".next", ".cache", "node_modules", "build", "dist", "target", "out", "__pycache__", "coverage", "vendor"]);
+const hiddenFiles = new Set([".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials.json", "desktop-pairing.json", "phone-pairing.json"]);
+const hiddenSuffix = /(?:\.(?:pem|pfx|key|p12|jks|kdbx)$|^(?:id_rsa|id_ed25519|id_ecdsa|secrets?)[._-]?)/iu;
+const envSamples = new Set([".env.example", ".env.template", ".env.sample"]);
+const shellGit = promisify(execFile);
+const noHooks = process.platform === "win32" ? "NUL" : "/dev/null";
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function visibleProjectPart(name) {
+  const key = name.toLowerCase();
+  return validName(name) && !hiddenSegments.has(key) && !hiddenFiles.has(key) && !hiddenSuffix.test(key) &&
+    (!/^\.env(?:[._-]|$)/u.test(key) || envSamples.has(key));
+}
+
+function projectParts(relativePath) {
+  const parts = components(relativePath);
+  if (!parts.every(visibleProjectPart)) throw new Error("这个路径未开放远程浏览");
+  return parts;
+}
+
+function fileSignature(path) {
+  const info = lstatSync(path, { bigint: true });
+  if (!info.isFile() || info.nlink !== 1n || !info.ino || relative(path, realpathSync.native(path))) {
+    throw new Error("远程文件必须位于项目内，且是普通文件");
+  }
+  return info;
+}
+
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs;
+}
+
+async function readProjectText(root, parts) {
+  if (!parts.length) throw new Error("请选择项目文件");
+  const parent = checkedSelection(root, parts.slice(0, -1));
+  const filename = join(parent.path, parts.at(-1));
+  const expected = fileSignature(filename);
+  if (expected.size > BigInt(projectFileLimit)) throw new Error("此文件超过 256 KiB，只读浏览暂不支持");
+  if (!parent.verify()) throw new Error("项目目录已经变更，请重新打开");
+  const handle = await open(filename, "r");
+  try {
+    if (!sameFile(expected, await handle.stat({ bigint: true }))) throw new Error("文件已经变更，请重新打开");
+    const bytes = Buffer.alloc(Number(expected.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== bytes.length || !parent.verify() || !sameFile(expected, fileSignature(filename))) {
+      throw new Error("文件已经变更，请重新打开");
+    }
+    let content;
+    try { content = decoder.decode(bytes); }
+    catch { throw new Error("此文件不是 UTF-8 文本"); }
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(content)) throw new Error("此文件包含二进制数据");
+    return content.replace(/\r\n/g, "\n");
+  } finally { await handle.close(); }
+}
+
+async function listProjectFiles(root, parts, { cursor, query }) {
+  if (cursor !== undefined && !visibleProjectPart(cursor)) throw new Error("目录分页位置无效");
+  if (query !== undefined && (typeof query !== "string" || query.length > 120)) throw new Error("文件筛选无效");
+  const selection = checkedSelection(root, parts);
+  const children = await readdir(selection.path, { withFileTypes: true });
+  if (!selection.verify()) throw new Error("项目目录已经变更，请重新打开");
+  const needle = query?.trim().toLowerCase() ?? "";
+  const sorted = children.filter(({ name }) => visibleProjectPart(name) && name.toLowerCase().includes(needle) &&
+      (cursor === undefined || name > cursor)).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const entries = [];
+  let nextCursor;
+  for (const child of sorted) {
+    const absolute = join(selection.path, child.name);
+    let info;
+    try {
+      if (child.isDirectory()) info = inspectDirectory(absolute);
+      else if (child.isFile()) info = fileSignature(absolute);
+      else continue;
+    } catch { continue; }
+    if (entries.length === projectPageLimit) {
+      nextCursor = entries.at(-1).name;
+      break;
+    }
+    entries.push({
+      name: child.name, relativePath: [...parts, child.name].join("/"), type: child.isDirectory() ? "directory" : "file",
+      size: child.isDirectory() ? 0 : Number(info.size), modifiedAt: Number(info.mtimeMs),
+    });
+  }
+  if (!selection.verify()) throw new Error("项目目录已经变更，请重新打开");
+  return { entries, nextCursor };
+}
+
+async function gitRead(root, args, overrides = []) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: noHooks, GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1", LC_ALL: "C" });
+  return (await shellGit("git", ["--no-pager", "-C", root, "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=" + noHooks, "-c", "core.untrackedCache=false",
+    "-c", "color.ui=false", ...overrides, ...args], { timeout: 5_000, maxBuffer: 512 * 1024, windowsHide: true, env })).stdout;
+}
+
+async function gitWithoutFilters(root) {
+  let fields;
+  try { fields = await gitRead(root, ["config", "--name-only", "-z", "--get-regexp", "^filter\\."]); }
+  catch (error) {
+    if (error.code === 1) return [];
+    throw new Error("无法读取项目的 Git 筛选器设置");
+  }
+  const filters = new Set();
+  for (const key of fields.split("\0").filter(Boolean)) {
+    const match = /^filter\.(.{1,100})\.(?:clean|smudge|process|required)$/iu.exec(key);
+    if (match) filters.add(match[1]);
+  }
+  if (filters.size > 64 || [...filters].some((name) => /[\x00-\x1f=]/u.test(name))) {
+    throw new Error("此项目的 Git 筛选器设置超出安全读取范围");
+  }
+  return [...filters].flatMap((name) => ["clean=", "smudge=", "process=", "required=false"]
+    .flatMap((value) => ["-c", "filter." + name + "." + value]));
+}
+
+async function gitRoot(root) {
+  try {
+    const top = (await gitRead(root, ["rev-parse", "--show-toplevel"])).trim();
+    return isAbsolute(top) && relative(root, resolve(top)) === "";
+  } catch (error) {
+    if (error.code === "ENOENT" || (error.code === 128 && /not a git repository/iu.test(error.stderr ?? ""))) return false;
+    throw new Error("无法确认项目的 Git 状态");
+  }
+}
+
+export function parseProjectGitStatus(raw) {
+  const result = { branch: "", upstream: "", ahead: 0, behind: 0, changed: [] };
+  const records = raw.split("\0");
+  for (let index = 0; index < records.length; index++) {
+    const row = records[index];
+    if (row.startsWith("# branch.head ")) result.branch = row.slice(14).slice(0, 160);
+    else if (row.startsWith("# branch.upstream ")) result.upstream = row.slice(18).slice(0, 160);
+    else if (row.startsWith("# branch.ab ")) {
+      const counts = /^\+(\d+) -(\d+)$/u.exec(row.slice(12));
+      if (counts) [result.ahead, result.behind] = counts.slice(1).map(Number);
+    } else {
+      const fields = row.split(" ");
+      const kind = fields[0];
+      const skip = { "1": 8, "2": 9, "u": 10, "?": 1 }[kind];
+      if (!skip) continue;
+      const relativePath = fields.slice(skip).join(" ");
+      const sourcePath = kind === "2" ? records[++index] : undefined;
+      try {
+        if (!projectParts(relativePath).length || (sourcePath !== undefined && !projectParts(sourcePath).length)) continue;
+      } catch { continue; }
+      const status = kind === "?" ? "??" : fields[1];
+      if (result.changed.length < 250) result.changed.push({ relativePath, sourcePath,
+        indexStatus: status?.[0] ?? ".", worktreeStatus: status?.[1] ?? "." });
+      else result.truncated = true;
+    }
+  }
+  return result;
+}
+
+async function projectGitStatus(root) {
+  const selection = checkedSelection(root, []);
+  if (!(await gitRoot(root))) return { isGitRepo: false };
+  const overrides = await gitWithoutFilters(root);
+  const [raw, log] = await Promise.all([
+    gitRead(root, ["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=all", "-z"], overrides),
+    gitRead(root, ["log", "-10", "--no-show-signature", "--format=%h%x1f%s", "-z"])
+      .catch((error) => {
+        if (error.code === 128 && /does not have any commits yet|bad revision|unknown revision/iu.test(error.stderr ?? "")) return "";
+        throw error;
+      }),
+  ]);
+  if (!selection.verify()) throw new Error("项目目录已经变更，请重新打开");
+  const commits = log.split("\0").flatMap((line) => {
+    const [sha, subject] = line.split("\x1f");
+    return /^[a-f\d]{4,64}$/iu.test(sha) ? [{ sha, subject: (subject ?? "").replace(/[\x00-\x1f]/gu, " ").slice(0, 320) }] : [];
+  });
+  const result = parseProjectGitStatus(raw);
+  while (Buffer.byteLength(JSON.stringify(result)) > projectReplyLimit && result.changed.length) {
+    result.changed.pop();
+    result.truncated = true;
+  }
+  return { isGitRepo: true, ...result, commits };
+}
+
+async function projectGitDiff(root, parts) {
+  if (!parts.length) throw new Error("请选择变更文件");
+  const selection = checkedSelection(root, []);
+  if (!(await gitRoot(root))) return { patch: "" };
+  let parent;
+  for (let depth = parts.length - 1; depth >= 0; depth--) {
+    try { parent = capture(root, parts.slice(0, depth)); break; }
+    catch (error) { if (error.code !== "ENOENT") throw new Error("补丁路径不在项目范围内"); }
+  }
+  if (!parent) throw new Error("项目目录不可用");
+  try { fileSignature(join(root, ...parts)); }
+  catch (error) { if (error.code !== "ENOENT") throw new Error("补丁路径不在项目范围内"); }
+  const file = parts.join("/");
+  const options = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
+  const overrides = await gitWithoutFilters(root);
+  let patch;
+  try { patch = await gitRead(root, [...options, "HEAD", "--", file], overrides); }
+  catch (error) {
+    if (error.code !== 128 || !/bad revision|unknown revision|ambiguous argument/iu.test(error.stderr ?? "")) throw error;
+    patch = (await gitRead(root, [...options, "--cached", "--", file], overrides)) ||
+      (await gitRead(root, [...options, "--", file], overrides));
+  }
+  if (!patch.trim()) {
+    const status = parseProjectGitStatus(await gitRead(root,
+      ["status", "--porcelain=v2", "--untracked-files=all", "-z", "--", file], overrides));
+    const untracked = status.changed.some((change) => change.relativePath === file && change.indexStatus === "?");
+    if (untracked) {
+      const content = await readProjectText(root, parts);
+      const lines = content.replace(/\n$/u, "").split("\n");
+      patch = ["--- /dev/null", "+++ b/" + file, "@@ -0,0 +1," + lines.length + " @@", ...lines.map((line) => "+" + line)].join("\n");
+    }
+  }
+  if (!selection.verify() || !parent.verify()) throw new Error("项目目录已经变更，请重新打开");
+  if (Buffer.byteLength(JSON.stringify(patch)) > projectReplyLimit) throw new Error("此文件的补丁过大");
+  return { patch };
+}
+
+export async function inspectProject(method, params, rpc) {
+  const { projectId, rootIndex = 0, relativePath } = params;
+  if (typeof projectId !== "string" || projectId.length < 1 || projectId.length > 128 ||
+      !/^[a-zA-Z0-9._:-]+$/u.test(projectId) || !Number.isInteger(rootIndex) || rootIndex < 0) {
+    throw new Error("请选择有效的桌面项目");
+  }
+  const data = await rpc("project/read", { projectId });
+  const roots = validateWorkspaceRoots((data?.project?.roots ?? []).map((entry) => entry.path));
+  const root = roots[rootIndex];
+  if (!root) throw new Error("该项目没有可读取的目录");
+  const parts = projectParts(relativePath);
+  const path = parts.join("/");
+  switch (method) {
+    case "remote/project/files":
+      return { roots: roots.map((directory, index) => ({ index, name: basename(directory) || "根目录" })),
+        relativePath: path, ...(await listProjectFiles(root, parts, params)) };
+    case "remote/project/file/read": {
+      const { startLine = 1, lineCount = 200 } = params;
+      if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isInteger(lineCount) || lineCount < 1 || lineCount > 500) {
+        throw new Error("文件行号范围无效");
+      }
+      const lines = (await readProjectText(root, parts)).split("\n");
+      const first = Math.min(startLine, lines.length);
+      const page = [];
+      let size = 0;
+      for (const line of lines.slice(first - 1, first - 1 + lineCount)) {
+        size += Buffer.byteLength(JSON.stringify(line)) + 2;
+        if (size > projectReplyLimit) {
+          if (!page.length) throw new Error("单行文本过长，无法在手机完整显示");
+          break;
+        }
+        page.push(line);
+      }
+      const endLine = first + page.length - 1;
+      return { relativePath: path, startLine: first, endLine, totalLines: lines.length, text: page.join("\n") };
+    }
+    case "remote/project/git/status": return projectGitStatus(root);
+    case "remote/project/git/diff": return projectGitDiff(root, parts);
+    default: throw new Error("未知的项目浏览操作");
+  }
 }

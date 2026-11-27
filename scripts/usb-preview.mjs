@@ -36,6 +36,9 @@ if (chatShowcase) {
   git("init", "--quiet");
   git("add", "--", "src/Demo.kt");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "--quiet", "-m", "Seed emulator fixture");
+  if (process.argv.includes("--inspector-showcase")) {
+    await writeFile(join(sandboxProject, "src", "Demo.kt"), 'val mode = "modern"\n');
+  }
 }
 const image = process.env.CODEX_REMOTE_PREVIEW_IMAGE ? join(sandboxProject, "large-preview.png") : "";
 if (image) await copyFile(process.env.CODEX_REMOTE_PREVIEW_IMAGE, image);

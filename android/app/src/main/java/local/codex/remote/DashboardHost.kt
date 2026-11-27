@@ -88,6 +88,10 @@ import local.codex.remote.ui.theme.AppearanceSheet
 import local.codex.remote.ui.theme.CodexRemoteTheme
 import local.codex.remote.ui.theme.CodexTypography
 import local.codex.remote.ui.theme.LocalCodexColors
+import local.codex.remote.ui.workspace.InspectorPage
+import local.codex.remote.ui.workspace.InspectorRequest
+import local.codex.remote.ui.workspace.WorkspaceInspectorScreen
+import local.codex.remote.ui.workspace.projectFilesMethod
 import org.json.JSONObject
 
 internal class DashboardHost(
@@ -151,6 +155,7 @@ internal class DashboardHost(
 
     private sealed interface Sheet {
         data object Appearance : Sheet
+        data class Inspect(val request: InspectorRequest) : Sheet
         data object ChooseProject : Sheet
         data class ChooseFolder(val canPickOnPhone: Boolean, val canPickOnDesktop: Boolean) : Sheet
         data class ManageProject(val id: String) : Sheet
@@ -290,7 +295,23 @@ internal class DashboardHost(
         if (project.isEmpty()) sheet.value = Sheet.ChooseProject else startThread(project)
     }
 
-    private fun startThread(projectId: String) {
+    private fun openInspector(projectId: String, page: InspectorPage = InspectorPage.FILES, path: String = "", line: Int? = null) {
+        if (projectId.isBlank() || !workspace.supports(projectFilesMethod)) return
+        if (!ensureReady("电脑上线后即可浏览代码。")) return
+        val project = home.uiState.value.projects.firstOrNull { it.id == projectId }?.title.orEmpty()
+        sheet.value = Sheet.Inspect(InspectorRequest(projectId, project, page, path, line))
+    }
+
+    private fun useFileReference(projectId: String, reference: String) {
+        sheet.value = null
+        val chat = navigation.chat.value
+        if (chat != null && Json.string(chat.record, "projectId") == projectId) {
+            chat.viewModel.appendDraft(reference)
+            chat.viewModel.selectTab(local.codex.remote.data.model.SessionTab.CONVERSATION)
+        } else startThread(projectId, reference + " ")
+    }
+
+    private fun startThread(projectId: String, initialDraft: String = "") {
         if (!ensureReady("电脑上线后即可新建会话。") || startingThread) return
         if (!workspace.supports("thread/start")) {
             notify("这台电脑的桥接暂不支持新建会话。")
@@ -303,6 +324,8 @@ internal class DashboardHost(
                 val result = repository.call("thread/start", Json.of("projectId", projectId))
                 val thread = requireNotNull(result.optJSONObject("thread")) { "电脑未返回新会话。" }
                 workspace.appendThread(thread)
+                val id = Json.string(thread, "id")
+                if (id.isNotEmpty() && initialDraft.isNotEmpty()) workspace.rememberDraft(id, initialDraft)
                 if (navigation.revision == source) showChat(thread)
                 else notify("会话已创建，可在项目中打开。")
             } catch (cancelled: CancellationException) {
@@ -434,6 +457,7 @@ internal class DashboardHost(
         onPending = { showThread(it, pending = true) },
         onLoadOlderArchive = { home.loadArchive(earlier = true) },
         onDrawerQuery = home::editQuery,
+        onInspector = { openInspector(it) },
         onManageProject = {
             setDrawer(false)
             sheet.value = Sheet.ManageProject(it)
@@ -585,6 +609,10 @@ internal class DashboardHost(
                     }
                 }
                 when (val current = modal) {
+                    is Sheet.Inspect -> WorkspaceInspectorScreen(current.request, repository,
+                        canUseReference = state.synchronization.ready &&
+                            (Json.string(activeChat?.record, "projectId") == current.request.projectId || "thread/start" in state.methods),
+                        onUseReference = { useFileReference(current.request.projectId, it) }, onClose = { sheet.value = null })
                     Sheet.Appearance -> AppearanceSheet(appearance, dark, preferences::setAppearance) { sheet.value = null }
                     Sheet.ChooseProject -> ProjectSelectionSheet(
                         projects = state.projects,
@@ -623,6 +651,7 @@ internal class DashboardHost(
     @Composable
     private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences) {
         val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
+        val projectId = Json.string(opened.record, "projectId")
         ChatScreen(
             viewModel = opened.viewModel,
             operations = operations,
@@ -636,6 +665,8 @@ internal class DashboardHost(
             onDocuments = { device.documents(opened.viewModel.threadId) },
             showBack = showBack,
             dismissKeyboardAfterSend = appearance.dismissKeyboardAfterSend,
+            projectId = projectId,
+            onOpenInspector = { tab, file, line -> openInspector(projectId, tab, file, line) },
         )
     }
 

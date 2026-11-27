@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createController } from "./controller.mjs";
-import { createWorkspaceBrowser, validateWorkspaceRoots, workspaceList, workspaceProject } from "./workspace.mjs";
+import { createWorkspaceBrowser, inspectProject, parseProjectGitStatus, validateWorkspaceRoots, workspaceList, workspaceProject } from "./workspace.mjs";
 
 async function fixture(t) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), "codex-workspace-"));
@@ -14,6 +15,59 @@ async function fixture(t) {
   const outside = await realpath(await mkdir(join(directory, "其他目录"), { recursive: true }));
   return { root, outside };
 }
+
+test("selected project roots enforce path boundaries and page UTF-8 text", async (t) => {
+  const { root, outside } = await fixture(t);
+  await mkdir(join(root, "src"));
+  await mkdir(join(root, "node_modules"));
+  await writeFile(join(root, "src", "配置.txt"), "第一行\r\n第二行\n第三行");
+  await writeFile(join(root, ".env"), "fixture secret");
+  await writeFile(join(root, ".env.example"), "fixture sample");
+  await writeFile(join(root, "invalid.txt"), Buffer.from([0xff, 0, 0xff]));
+  await writeFile(join(root, "oversize.txt"), Buffer.alloc(262_145, 97));
+  await writeFile(join(outside, "private.txt"), "outside project");
+  await symlink(outside, join(root, "redirect"), process.platform === "win32" ? "junction" : "dir");
+  const rpc = async () => ({ project: { roots: [{ path: root }] } });
+  const call = (method, params = {}) => inspectProject(method, { projectId: "sample", ...params }, rpc);
+  const directory = await call("remote/project/files");
+  assert.deepEqual(directory.entries.map((entry) => entry.name), [".env.example", "invalid.txt", "oversize.txt", "src"]);
+  assert.equal(directory.entries.find((entry) => entry.name === "src").type, "directory");
+  assert.deepEqual(await call("remote/project/file/read", { relativePath: "src/配置.txt", startLine: 2, lineCount: 1 }), {
+    relativePath: "src/配置.txt", startLine: 2, endLine: 2, totalLines: 3, text: "第二行",
+  });
+  for (const relativePath of [".env", "../其他目录/private.txt", "redirect/private.txt", "src\\配置.txt", "invalid.txt", "oversize.txt"]) {
+    await assert.rejects(call("remote/project/file/read", { relativePath }));
+  }
+  await assert.rejects(call("remote/project/files", { rootIndex: 1 }));
+});
+
+test("git status separates index and worktree and exposes a bounded local diff", async (t) => {
+  const { root, outside } = await fixture(t);
+  const git = (...args) => execFileSync("git", ["-C", root, ...args], { stdio: "ignore" });
+  git("init", "--quiet", "--initial-branch=main");
+  await writeFile(join(root, "example.txt"), "before\n");
+  git("add", "--", "example.txt");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "Seed project");
+  await writeFile(join(root, "example.txt"), "staged\n");
+  git("add", "--", "example.txt");
+  await writeFile(join(root, "example.txt"), "after\n");
+  await writeFile(join(root, "new file.txt"), "a new file\n");
+  const rpc = async () => ({ project: { roots: [{ path: root }, { path: outside }] } });
+  const call = (method, params = {}) => inspectProject(method, { projectId: "sample", ...params }, rpc);
+  const status = await call("remote/project/git/status");
+  assert.equal(status.isGitRepo, true);
+  assert.equal(status.branch, "main");
+  assert.deepEqual(status.changed.map(({ relativePath, indexStatus, worktreeStatus }) =>
+    [relativePath, indexStatus, worktreeStatus]), [["example.txt", "M", "M"], ["new file.txt", "?", "?"]]);
+  assert.equal(status.commits[0].subject, "Seed project");
+  assert.deepEqual(await call("remote/project/git/status", { rootIndex: 1 }), { isGitRepo: false });
+  assert.match((await call("remote/project/git/diff", { relativePath: "example.txt" })).patch, /-before\r?\n\+after/u);
+  assert.match((await call("remote/project/git/diff", { relativePath: "new file.txt" })).patch, /\+a new file/u);
+  await assert.rejects(call("remote/project/git/diff", { relativePath: "../other.txt" }));
+  assert.deepEqual(parseProjectGitStatus("# branch.head demo\0# branch.upstream origin/demo\0# branch.ab +2 -3\0"), {
+    branch: "demo", upstream: "origin/demo", ahead: 2, behind: 3, changed: [],
+  });
+});
 
 test("workspace browser reports configured roots and lists real child folders", async (t) => {
   const { root, outside } = await fixture(t);

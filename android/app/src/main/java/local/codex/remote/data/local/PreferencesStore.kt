@@ -30,6 +30,8 @@ class PreferencesStore private constructor(context: Context) {
         keepScreenWhileRunning = settings.getBoolean("keep-screen-running", false),
     ))
     val appearance: StateFlow<AppearancePreferences> = selectedAppearance.asStateFlow()
+    private val templates = MutableStateFlow(decodePromptTemplates(settings.getString("custom-prompts-v1", "[]").orEmpty()))
+    val customPrompts: StateFlow<List<PromptTemplate>> = templates.asStateFlow()
     private val keepConnection = MutableStateFlow(settings.getBoolean(BACKGROUND_CONNECTION, false))
     val backgroundConnection: StateFlow<Boolean> = keepConnection.asStateFlow()
 
@@ -45,6 +47,13 @@ class PreferencesStore private constructor(context: Context) {
             .putBoolean("dismiss-keyboard-after-send", value.dismissKeyboardAfterSend)
             .putBoolean("keep-screen-running", value.keepScreenWhileRunning).apply()
         selectedAppearance.value = value
+    }
+
+    fun setCustomPrompts(value: List<PromptTemplate>) {
+        val next = value.take(40).toList()
+        if (templates.value == next) return
+        settings.edit().putString("custom-prompts-v1", encodePromptTemplates(next)).apply()
+        templates.value = next
     }
 
     fun setBackgroundConnection(enabled: Boolean) {

@@ -20,6 +20,15 @@
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
         <provider
+            android:name=".ui.chat.SessionExportProvider"
+            android:authorities="${applicationId}.session-export"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/session_export_paths" />
+        </provider>
+        <provider
             android:name=".CameraCapture$ImageFileProvider"
             android:authorities="${applicationId}.camera-capture"
             android:exported="false"

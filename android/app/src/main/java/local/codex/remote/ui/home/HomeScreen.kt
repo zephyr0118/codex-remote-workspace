@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -107,6 +108,7 @@ data class HomeActions(
     val onLoadOlderArchive: () -> Unit,
     val onDrawerQuery: (String) -> Unit,
     val onManageProject: (String) -> Unit,
+    val onInspector: (String) -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -261,6 +263,11 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions) {
             ) {
                 StatusDot(badge.color, badge.pulsating, size = 6.dp)
                 Text(badge.label, color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1)
+            }
+        }
+        if (project != null && state.supportsAction("remote/project/files")) {
+            IconButton(onClick = { actions.onInspector(project.id) }) {
+                Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
             }
         }
         IconButton(onClick = actions.onSearch) {

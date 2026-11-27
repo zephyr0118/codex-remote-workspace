@@ -1,5 +1,12 @@
 package local.codex.remote.ui.chat
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -59,6 +67,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import local.codex.remote.RemoteLink
 import local.codex.remote.SessionThreadActions
+import local.codex.remote.data.local.PreferencesStore
+import local.codex.remote.data.local.PromptTemplate
+import local.codex.remote.data.local.builtInPrompts
 import local.codex.remote.data.model.SessionTab
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.home.StatusDot
@@ -68,12 +79,17 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
+import local.codex.remote.ui.workspace.InspectorPage
+import local.codex.remote.ui.workspace.projectFilesMethod
+import local.codex.remote.ui.workspace.projectGitStatusMethod
 import org.json.JSONObject
 
 private sealed interface ChatOverlay {
     data object More : ChatOverlay
     data object Attach : ChatOverlay
     data object Models : ChatOverlay
+    data object Templates : ChatOverlay
+    data object Export : ChatOverlay
     data object Queue : ChatOverlay
     data object Pending : ChatOverlay
     data object Search : ChatOverlay
@@ -100,21 +116,30 @@ internal fun ChatScreen(
     onDocuments: () -> Unit,
     showBack: Boolean = true,
     dismissKeyboardAfterSend: Boolean = true,
+    projectId: String = "",
+    onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = CodexTheme.colors
     val snackbar = remember { SnackbarHostState() }
     val focus = LocalFocusManager.current
+    val context = LocalContext.current
+    val preferences = remember(context) { PreferencesStore.get(context) }
+    val customPrompts by preferences.customPrompts.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<ChatOverlay?>(null) }
     var revealRow by remember { mutableStateOf<String?>(null) }
     var revealFile by remember { mutableStateOf<String?>(null) }
     val diffPaths = remember(state.diffDocument) { state.diffDocument.files.map { it.path }.toSet() }
-    val fileLinks = remember(diffPaths, viewModel) {
-        MarkdownFileLinks(diffPaths::contains) { file ->
-            revealFile = file.path
+    val canInspect = state.ready && projectId.isNotBlank() && projectFilesMethod in state.methods
+    val canUseGit = canInspect && projectGitStatusMethod in state.methods
+    val fileLinks = remember(diffPaths, viewModel, canInspect, onOpenInspector) {
+        MarkdownFileLinks({ path -> path in diffPaths || canInspect }) { file ->
             viewModel.dismissOutput()
-            viewModel.selectTab(SessionTab.DIFF)
+            if (file.path in diffPaths) {
+                revealFile = file.path
+                viewModel.selectTab(SessionTab.DIFF)
+            } else if (canInspect) onOpenInspector(InspectorPage.FILES, file.path, file.line)
         }
     }
     var focusComposer by remember { mutableStateOf(false) }
@@ -123,6 +148,32 @@ internal fun ChatScreen(
     val handleComposerFocus = remember { { focusComposer = false } }
     val changedFiles = state.diffDocument.files.size
     val running = state.activeTurn.isNotEmpty() || state.latestStatus in setOf("active", "inProgress", "in_progress", "running")
+
+    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val speech = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+            if (speech.isNotBlank()) {
+                viewModel.appendDraft(speech)
+                focusComposer = true
+            }
+        }
+    }
+    fun startVoice() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "说出要发给 Codex 的消息")
+        }
+        try { voice.launch(intent) }
+        catch (_: ActivityNotFoundException) { scope.launch { snackbar.showSnackbar("此设备没有可用的系统语音识别。") } }
+    }
+    fun useTemplate(template: PromptTemplate) {
+        sheet = null
+        if (slashQuery(viewModel.uiState.value.composer.text) != null) viewModel.editDraft(template.prompt)
+        else viewModel.appendDraft(template.prompt)
+        focusComposer = true
+    }
 
     fun openSheet(next: ChatOverlay) {
         focus.clearFocus()
@@ -192,7 +243,7 @@ internal fun ChatScreen(
             onRetryHistory = viewModel::refresh,
         )
     }
-    val composer = remember(viewModel, focus) {
+    val composer = remember(viewModel, focus, voice) {
         ChatComposerActions(
             onTextChange = viewModel::editDraft,
             onClearQuote = { viewModel.quote("") },
@@ -209,10 +260,39 @@ internal fun ChatScreen(
                 openSheet(ChatOverlay.Queue)
             },
             onSend = viewModel::send,
+            onVoice = ::startVoice,
+            onTemplates = { openSheet(ChatOverlay.Templates) },
             onStop = {
                 openSheet(ChatOverlay.Confirm("停止这一轮", "Codex 当前正在桌面上执行。", "停止", viewModel::stopCurrentTurn))
             },
         )
+    }
+
+    fun openCompact() {
+        openSheet(ChatOverlay.Confirm("整理上下文", "Codex 会压缩原会话的上下文。", "开始整理", operations::compact))
+    }
+
+    val slashActions = buildSet {
+        add(SlashCommand.DIFF)
+        if (canInspect) add(SlashCommand.FILES)
+        if (canUseGit) add(SlashCommand.GIT)
+        if (state.ready && "model/list" in state.methods) add(SlashCommand.MODEL)
+        if (state.ready && "thread/queue/list" in state.methods) add(SlashCommand.QUEUE)
+        if (state.ready && !running && "review/start" in state.methods) add(SlashCommand.REVIEW)
+        if (state.ready && !running && "thread/compact/start" in state.methods) add(SlashCommand.COMPACT)
+    }
+    fun runSlash(command: SlashCommand) {
+        if (command !in slashActions) return
+        viewModel.editDraft("")
+        when (command) {
+            SlashCommand.REVIEW -> openSheet(ChatOverlay.Review)
+            SlashCommand.COMPACT -> openCompact()
+            SlashCommand.DIFF -> { focus.clearFocus(); viewModel.selectTab(SessionTab.DIFF) }
+            SlashCommand.FILES -> { focus.clearFocus(); onOpenInspector(InspectorPage.FILES, "", null) }
+            SlashCommand.GIT -> { focus.clearFocus(); onOpenInspector(InspectorPage.GIT, "", null) }
+            SlashCommand.QUEUE -> composer.onQueue()
+            SlashCommand.MODEL -> composer.onChooseModel()
+        }
     }
 
     Column(
@@ -253,6 +333,8 @@ internal fun ChatScreen(
                 modelDisplayName = state.models.items.firstOrNull { it.id == state.composer.model }?.title,
                 focusRequested = focusComposer, onFocusHandled = handleComposerFocus, actions = composer,
                 dismissKeyboardAfterSend = dismissKeyboardAfterSend,
+                availableCommands = slashActions, promptTemplates = customPrompts + builtInPrompts,
+                onSlash = ::runSlash, onUseTemplate = ::useTemplate,
             )
         }
     }
@@ -267,6 +349,12 @@ internal fun ChatScreen(
             val available = listOf(
                 action(ChatActionKind.REFRESH, "刷新会话") { closeSheet(); viewModel.refresh() },
                 action(ChatActionKind.SEARCH, "查找会话内容") { openSheet(ChatOverlay.Search) },
+                ChatAction(ChatActionKind.EXPORT, "导出为 Markdown", { openSheet(ChatOverlay.Export) },
+                    enabled = state.history.loaded && state.rows.isNotEmpty()),
+                ChatAction(ChatActionKind.WORKSPACE, "代码与 Git", {
+                    closeSheet()
+                    onOpenInspector(InspectorPage.FILES, "", null)
+                }, enabled = canInspect),
                 action(ChatActionKind.QUEUE, "待发送队列", "thread/queue/list", run = composer.onQueue),
                 action(ChatActionKind.REVIEW, "代码审查", "review/start", idle = true) { openSheet(ChatOverlay.Review) },
                 action(ChatActionKind.RENAME, "重命名会话", "thread/name/set") { openSheet(ChatOverlay.Rename) },
@@ -281,9 +369,7 @@ internal fun ChatScreen(
                     closeSheet()
                     runAction { onOpenThread(operations.fork()) }
                 },
-                action(ChatActionKind.COMPACT, "整理上下文", "thread/compact/start", idle = true) {
-                    openSheet(ChatOverlay.Confirm("整理上下文", "Codex 会压缩原会话的上下文。", "开始整理", operations::compact))
-                },
+                action(ChatActionKind.COMPACT, "整理上下文", "thread/compact/start", idle = true, run = ::openCompact),
                 action(if (archived) ChatActionKind.RESTORE else ChatActionKind.ARCHIVE,
                     if (archived) "恢复会话" else "归档会话", if (archived) "thread/unarchive" else "thread/archive", idle = true) {
                     val verb = if (archived) "恢复" else "归档"
@@ -293,10 +379,12 @@ internal fun ChatScreen(
                     })
                 },
             )
-            ChatActionsSheet(available, ::closeSheet)
+            ChatActionsSheet(available.filter { it.kind != ChatActionKind.WORKSPACE || projectId.isNotBlank() && projectFilesMethod in state.methods }, ::closeSheet)
         }
         ChatOverlay.Attach -> ChatAttachmentSheet(state, ::closeSheet,
             { closeSheet(); onCamera() }, { closeSheet(); onGallery() }, { closeSheet(); onDocuments() })
+        ChatOverlay.Templates -> PromptTemplatesSheet(customPrompts, preferences::setCustomPrompts, ::useTemplate, ::closeSheet)
+        ChatOverlay.Export -> ChatExportDialog(context, viewModel::exportSource, ::closeSheet)
         ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort, speed ->
             viewModel.selectModel(model, effort, speed)
             closeSheet()

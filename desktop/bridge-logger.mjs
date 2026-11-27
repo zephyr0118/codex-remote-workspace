@@ -1,10 +1,10 @@
 import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { methods } from "./operations.mjs";
-import { workspaceList, workspaceProject } from "./workspace.mjs";
+import { projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
 
 const fileLimit = 2 * 1024 * 1024;
-const methodsAllowed = new Set([...methods, workspaceList, workspaceProject, "thread/resume"]);
+const methodsAllowed = new Set([...methods, ...projectFileMethods, workspaceList, workspaceProject, "thread/resume"]);
 const phaseNames = { connecting: "relay_connecting", ready: "relay_online", closed: "relay_offline" };
 const bridgeEvents = new Set(["bridge_enabled", "bridge_enable_failed", "bridge_closed", "peer_online", "peer_offline"]);
 const errorCodes = new Set(["TIMEOUT", "RPC_ERROR", "RELAY_SEND_FAILED", "BRIDGE_CLOSED", "REQUEST_FAILED", "UNAVAILABLE"]);

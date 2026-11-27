@@ -159,10 +159,33 @@ class ChatViewModel(
 
     fun selectTab(tab: SessionTab) { mutableState.update { it.copy(tab = tab) } }
 
+    internal suspend fun exportSource(): ExportSource {
+        val current = uiState.value
+        if (!current.ready || !current.history.canLoadEarlier) {
+            return ExportSource(current.title, current.rows, current.diff, !current.ready || !current.history.loaded, current.latestTurn)
+        }
+        val syncEpoch = repository.synchronization.value.epoch
+        val transcript = Timeline()
+        val reader = SessionHistory(threadId, transcript, ::supports) { method, args ->
+            if (repository.synchronization.value.epoch != syncEpoch) throw RemoteException("电脑连接已变化，请重新导出。")
+            repository.call(method, args)
+        }
+        reader.refresh()
+        var pages = 0
+        while (reader.canLoadEarlier && pages++ < 80) reader.loadEarlier()
+        return ExportSource(current.title, transcript.view().rows().ifEmpty { current.rows }, current.diff, reader.canLoadEarlier, current.latestTurn)
+    }
+
     fun editDraft(text: String) {
         draftEdited = true
         editComposer { it.copy(text = text) }
         persistDraft(text)
+    }
+
+    fun appendDraft(text: String) {
+        val existing = uiState.value.composer.text
+        if (text.isNotBlank()) editDraft((existing + if (existing.isBlank() || existing.last().isWhitespace()) "" else "\n")
+            .plus(text).take(24_000))
     }
 
     fun restoreDraft(text: String) {
