@@ -473,6 +473,7 @@ public final class Timeline {
             return;
         }
         Item item = new Item(userId, activeTurn, "userMessage", "你");
+        item.startedAtMs = System.currentTimeMillis();
         item.put(body);
         item.bridgeAttachmentOffsets = Collections.emptyList();
         if (!media.isEmpty()) {
@@ -521,9 +522,11 @@ public final class Timeline {
             Item read = read(params.optJSONObject("item"), turnId, method.equals("item/completed"));
             if (read == null) return null;
             Item old = items.get(read.id);
+            read.startedAtMs = params.optLong("startedAtMs");
+            if (read.startedAtMs <= 0 && old != null) read.startedAtMs = old.startedAtMs;
+            if (read.startedAtMs <= 0 && method.equals("item/started")) read.startedAtMs = System.currentTimeMillis();
             if (old != null) {
                 read.nativeSeen = old.nativeSeen;
-                read.startedAtMs = old.startedAtMs;
                 if (read.text.length() == 0) read.append(old.text.toString());
                 inheritMedia(read, old);
             }

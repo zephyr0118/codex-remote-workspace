@@ -5,18 +5,36 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -25,6 +43,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -37,9 +58,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.data.local.PreferencesStore
+import local.codex.remote.data.local.AppearancePreferences
 import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
@@ -60,7 +84,9 @@ import local.codex.remote.ui.search.GlobalSearchActions
 import local.codex.remote.ui.search.GlobalSearchScreen
 import local.codex.remote.ui.search.GlobalSearchViewModel
 import local.codex.remote.ui.search.SearchFilter
+import local.codex.remote.ui.theme.AppearanceSheet
 import local.codex.remote.ui.theme.CodexRemoteTheme
+import local.codex.remote.ui.theme.CodexTypography
 import local.codex.remote.ui.theme.LocalCodexColors
 import org.json.JSONObject
 
@@ -124,6 +150,7 @@ internal class DashboardHost(
     }
 
     private sealed interface Sheet {
+        data object Appearance : Sheet
         data object ChooseProject : Sheet
         data class ChooseFolder(val canPickOnPhone: Boolean, val canPickOnDesktop: Boolean) : Sheet
         data class ManageProject(val id: String) : Sheet
@@ -234,13 +261,6 @@ internal class DashboardHost(
         home.editQuery("")
     }
 
-    private fun cycleTheme() = preferences.setThemeMode(
-        when (preferences.themeMode.value) {
-            ThemeMode.SYSTEM -> ThemeMode.DARK
-            ThemeMode.DARK -> ThemeMode.LIGHT
-            ThemeMode.LIGHT -> ThemeMode.SYSTEM
-        },
-    )
 
     private fun notify(message: String) {
         if (!activity.isDestroyed) Toast.makeText(activity, message.take(220), Toast.LENGTH_SHORT).show()
@@ -383,7 +403,10 @@ internal class DashboardHost(
 
     private val homeActions = HomeActions(
         onDrawerChange = ::setDrawer,
-        onCycleTheme = ::cycleTheme,
+        onAppearance = {
+            setDrawer(false)
+            sheet.value = Sheet.Appearance
+        },
         onPairing = ::showPairing,
         onReconnect = ::reconnect,
         onSearch = ::openSearch,
@@ -454,7 +477,8 @@ internal class DashboardHost(
 
     @Composable
     fun Content() {
-        val mode by preferences.themeMode.collectAsStateWithLifecycle()
+        val appearance by preferences.appearance.collectAsStateWithLifecycle()
+        val mode = appearance.theme
         val state by home.uiState.collectAsStateWithLifecycle()
         val activeChat by navigation.chat.collectAsStateWithLifecycle()
         val showChat = activeChat != null
@@ -463,7 +487,7 @@ internal class DashboardHost(
         LaunchedEffect(state.drawerOpen) { if (state.drawerOpen) focus.clearFocus() }
         val dark = when (mode) {
             ThemeMode.SYSTEM -> isSystemInDarkTheme()
-            ThemeMode.DARK -> true
+            ThemeMode.DARK, ThemeMode.OLED -> true
             ThemeMode.LIGHT -> false
         }
         val homeState = rememberSaveableStateHolder()
@@ -472,7 +496,15 @@ internal class DashboardHost(
                 "thread/list" in state.methods && state.archivedThreads.isEmpty()) home.loadArchive()
         }
         val backToHome = !showChat && (state.filter != HomeFilter.ALL || state.selectedProject.isNotEmpty())
-        BackHandler(modal != null || state.drawerOpen || state.destination != HomeDestination.HOME || showChat || backToHome) {
+        val shouldHandleBack = modal != null || state.drawerOpen || state.destination != HomeDestination.HOME || showChat || backToHome
+        var backProgress by remember { mutableFloatStateOf(0f) }
+        val backScale by animateFloatAsState(1f - backProgress * .035f, tween(120), label = "返回预览")
+        PredictiveBackHandler(enabled = shouldHandleBack) { events ->
+            try {
+                events.collect { backProgress = it.progress }
+            } finally {
+                backProgress = 0f
+            }
             when {
                 modal != null -> sheet.value = null
                 state.drawerOpen -> setDrawer(false)
@@ -482,9 +514,31 @@ internal class DashboardHost(
                 else -> home.selectFilter(HomeFilter.ALL)
             }
         }
-        CodexRemoteTheme(darkTheme = dark) {
+        val activeRunning = if (appearance.keepScreenWhileRunning) activeChat?.let { opened ->
+            val running = remember(opened.viewModel) {
+                opened.viewModel.uiState.map { it.activeTurn.isNotEmpty() }.distinctUntilChanged()
+            }
+            running.collectAsStateWithLifecycle(initialValue = false).value
+        } ?: false else false
+        val keepScreen = appearance.keepScreenWhileRunning && (activeRunning || state.threads.any { it.running })
+        DisposableEffect(keepScreen) {
+            val window = activity.window
+            if (keepScreen) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            onDispose { if (keepScreen) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        }
+        CodexRemoteTheme(darkTheme = dark, appearance = appearance) {
             Box(Modifier.fillMaxSize().background(LocalCodexColors.current.bgCanvas)) {
-                when (state.destination) {
+                AnimatedContent(state.destination, modifier = Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = backScale
+                    scaleY = backScale
+                }, transitionSpec = {
+                    val direction = if (targetState == HomeDestination.HOME) -1 else 1
+                    if (targetState == HomeDestination.PAIRING || initialState == HomeDestination.PAIRING) {
+                        (fadeIn(tween(180)) + slideInVertically(tween(220)) { it * direction / 12 })
+                            .togetherWith(fadeOut(tween(120)) + slideOutVertically(tween(180)) { -it * direction / 12 })
+                    } else paneTransition(direction)
+                }, label = "工作台页面") { destination ->
+                    when (destination) {
                     HomeDestination.PAIRING -> {
                         val fields by pairing.collectAsStateWithLifecycle()
                         val error by pairingError.collectAsStateWithLifecycle()
@@ -506,30 +560,32 @@ internal class DashboardHost(
                         GlobalSearchScreen(visibleResults, names, searchActions)
                     }
                     HomeDestination.HOME -> WorkspaceNavigationDrawer(state, mode, homeActions) {
-                        val opened = activeChat
-                        if (opened != null) {
-                            key(opened.viewModel.threadId) {
-                                val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
-                                ChatScreen(
-                                    viewModel = opened.viewModel,
-                                    operations = operations,
-                                    openRequest = opened.openRequest,
-                                    onConsumeRequest = { navigation.consumeRequest(opened.openRequest) },
-                                    onBack = ::showHome,
-                                    onNewThread = ::createThread,
-                                    onOpenThread = { thread ->
-                                        workspace.appendThread(thread)
-                                        showChat(thread)
-                                    },
-                                    onCamera = { device.photo(opened.viewModel.threadId) },
-                                    onGallery = { device.gallery(opened.viewModel.threadId) },
-                                    onDocuments = { device.documents(opened.viewModel.threadId) },
-                                )
+                        BoxWithConstraints(Modifier.fillMaxSize()) {
+                            if (maxWidth >= 840.dp) {
+                                Row(Modifier.fillMaxSize()) {
+                                    homeState.SaveableStateProvider("home") {
+                                        HomeScreen(state, homeActions, Modifier.width(340.dp).fillMaxHeight(), activeChat?.viewModel?.threadId)
+                                    }
+                                    VerticalDivider()
+                                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                                        ChatPaneTransition(activeChat) { opened ->
+                                            if (opened != null) ChatPane(opened, false, appearance)
+                                            else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else ChatPaneTransition(activeChat) { opened ->
+                                if (opened != null) ChatPane(opened, true, appearance)
+                                else homeState.SaveableStateProvider("home") { HomeScreen(state, homeActions) }
                             }
-                        } else homeState.SaveableStateProvider("home") { HomeScreen(state, homeActions) }
+                        }
+                    }
                     }
                 }
                 when (val current = modal) {
+                    Sheet.Appearance -> AppearanceSheet(appearance, dark, preferences::setAppearance) { sheet.value = null }
                     Sheet.ChooseProject -> ProjectSelectionSheet(
                         projects = state.projects,
                         onChoose = { id ->
@@ -551,6 +607,36 @@ internal class DashboardHost(
                 }
             }
         }
+    }
+
+    @Composable
+    private fun ChatPaneTransition(
+        chat: WorkspaceNavigation.Chat?,
+        content: @Composable (WorkspaceNavigation.Chat?) -> Unit,
+    ) {
+        AnimatedContent(chat, contentKey = { it?.viewModel?.threadId.orEmpty() }, modifier = Modifier.fillMaxSize(),
+            transitionSpec = { paneTransition(if (targetState == null) -1 else 1) }, label = "会话切换") { opened ->
+            content(opened)
+        }
+    }
+
+    @Composable
+    private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences) {
+        val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
+        ChatScreen(
+            viewModel = opened.viewModel,
+            operations = operations,
+            openRequest = opened.openRequest,
+            onConsumeRequest = { navigation.consumeRequest(opened.viewModel.threadId, opened.openRequest) },
+            onBack = ::showHome,
+            onNewThread = ::createThread,
+            onOpenThread = { thread -> workspace.appendThread(thread); showChat(thread) },
+            onCamera = { device.photo(opened.viewModel.threadId) },
+            onGallery = { device.gallery(opened.viewModel.threadId) },
+            onDocuments = { device.documents(opened.viewModel.threadId) },
+            showBack = showBack,
+            dismissKeyboardAfterSend = appearance.dismissKeyboardAfterSend,
+        )
     }
 
     @Composable
@@ -601,9 +687,9 @@ internal class WorkspaceNavigation : ViewModel() {
         chat.value = Chat(record, model, if (pending) 1 else 0)
     }
 
-    fun consumeRequest(request: Int) {
+    fun consumeRequest(threadId: String, request: Int) {
         val opened = chat.value ?: return
-        if (opened.openRequest == request) chat.value = opened.copy(openRequest = 0)
+        if (opened.viewModel.threadId == threadId && opened.openRequest == request) chat.value = opened.copy(openRequest = 0)
     }
 
     fun closeChat() {
@@ -615,6 +701,10 @@ internal class WorkspaceNavigation : ViewModel() {
 
     override fun onCleared() { session.clear() }
 }
+
+private fun paneTransition(direction: Int) =
+    (fadeIn(tween(165)) + slideInHorizontally(tween(220)) { it * direction / 10 })
+        .togetherWith(fadeOut(tween(120)) + slideOutHorizontally(tween(180)) { -it * direction / 10 })
 
 private fun ConnectionConfig?.toValues() = if (this == null) PairingValues()
 else PairingValues(endpoint, token, encodedKey(), isLanEndpoint)

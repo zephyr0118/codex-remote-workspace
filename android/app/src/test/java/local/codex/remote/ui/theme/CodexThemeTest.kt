@@ -70,10 +70,10 @@ class CodexThemeTest {
             assertTypography(displayTitle, 22f, 28, FontWeight.SemiBold, -0.3f)
             assertTypography(screenTitle, 17f, 22, FontWeight.SemiBold, -0.2f)
             assertTypography(sectionLabel, 12f, 16, FontWeight.SemiBold, 0.4f)
-            assertTypography(bodyChat, 15.5f, 24, FontWeight.Normal, 0f)
-            assertTypography(bodyDefault, 14.5f, 21, FontWeight.Normal, 0f)
+            assertTypography(baseChat, 15.5f, 24, FontWeight.Normal, 0f)
+            assertTypography(baseBody, 14.5f, 21, FontWeight.Normal, 0f)
             assertTypography(captionMeta, 12f, 16, FontWeight.Medium, 0.1f)
-            assertTypography(codeBlock, 12.5f, 19, FontWeight.Normal, 0f)
+            assertTypography(baseCode, 12.5f, 19, FontWeight.Normal, 0f)
             assertEquals(FontFamily.Monospace, codeBlockFallback.fontFamily)
         }
         with(CodexSpacing) {
@@ -86,6 +86,20 @@ class CodexThemeTest {
             val size = Size(100f, 100f)
             assertEquals(4f, userBubble.bottomEnd.toPx(size, Density(1f)))
             assertEquals(0f, sheet.bottomEnd.toPx(size, Density(1f)))
+        }
+    }
+
+    @Test
+    fun pureBlackPaletteAndAccentChoicesRemainReadable() {
+        assertEquals(Color.Black, MidnightOled.bgCanvas)
+        assertEquals(Color(0xFF0C0E12), MidnightOled.surfaceBase)
+        assertEquals(Color(0xFF141820), MidnightOled.surfaceElevated)
+        assertEquals(Color(0xFF07090C), MidnightOled.codeBg)
+        for ((base, dark) in listOf(WarmAlabaster to false, ObsidianDark to true, MidnightOled to true)) {
+            for (choice in local.codex.remote.data.local.AccentMode.entries) {
+                val palette = base.withAccent(choice, dark)
+                assertTrue(contrast(palette.accentPrimary, palette.surfaceBase) >= 4.5f)
+            }
         }
     }
 

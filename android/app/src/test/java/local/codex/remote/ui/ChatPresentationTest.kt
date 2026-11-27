@@ -12,6 +12,7 @@ import local.codex.remote.ui.chat.ReplyMarkdownCache
 import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
+import local.codex.remote.ui.chat.shouldDisplayDateMarker
 import local.codex.remote.data.model.parseDiff
 import local.codex.remote.data.model.changedWords
 import local.codex.remote.data.model.DiffStatus
@@ -120,6 +121,17 @@ class ChatPresentationTest {
         assertSame((started.first() as ConversationListItem.Block).value, (finished.first() as ConversationListItem.Block).value)
         assertTrue(finished.filterIsInstance<ConversationListItem.Block>().none { it.partial })
         assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
+    }
+
+    @Test fun `timestamp markers separate dates and a fifteen minute pause`() {
+        val zone = java.time.ZoneOffset.UTC
+        val before = java.time.Instant.parse("2026-11-27T23:57:00Z").toEpochMilli()
+        assertTrue(shouldDisplayDateMarker(0, before, zone))
+        assertFalse(shouldDisplayDateMarker(before, before + 60_000, zone))
+        assertTrue(shouldDisplayDateMarker(before, before + 180_000, zone))
+        val later = before + 3_600_000
+        assertFalse(shouldDisplayDateMarker(later, later + 899_999, zone))
+        assertTrue(shouldDisplayDateMarker(later, later + 900_000, zone))
     }
 
     @Test fun `ordinary replies keep all parsed paragraphs in one selectable item`() {

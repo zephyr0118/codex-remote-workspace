@@ -1,5 +1,10 @@
 package local.codex.remote.ui.home
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -33,12 +38,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
@@ -90,6 +97,7 @@ internal fun HomeSessionRow(
     state: HomeUiState,
     actions: HomeActions,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
 ) {
     val colors = CodexTheme.colors
     val pendingKind = remember(state.pending, thread.id) { state.pending.firstOrNull { it.threadId == thread.id }?.kind }
@@ -115,9 +123,9 @@ internal fun HomeSessionRow(
         }
     }
     if (available.isEmpty()) {
-        SessionCard(thread, now, pendingKind, open, modifier)
+        SessionCard(thread, now, pendingKind, open, modifier, selected)
     } else {
-        SwipeSessionCard(thread, now, pendingKind, available, open, modifier)
+        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected)
     }
 }
 
@@ -130,6 +138,7 @@ private fun SwipeSessionCard(
     actions: List<SessionAction>,
     onOpen: () -> Unit,
     modifier: Modifier,
+    selected: Boolean,
 ) {
     val density = LocalDensity.current
     val width = with(density) { (swipeActionWidth * actions.size).toPx() }
@@ -184,6 +193,7 @@ private fun SwipeSessionCard(
             thread, now, pendingKind,
             onOpen = { if (exposed) close() else onOpen() },
             modifier = Modifier.offset { IntOffset(drag.offset.takeIf(Float::isFinite)?.roundToInt() ?: 0, 0) }.then(semantics),
+            selected = selected,
         )
     }
 }
@@ -195,64 +205,83 @@ private fun SessionCard(
     pendingKind: PendingRequestKind?,
     onOpen: () -> Unit,
     modifier: Modifier,
+    selected: Boolean,
 ) {
     val colors = CodexTheme.colors
     val time = remember(thread.updatedAt, now) { relativeTime(thread.updatedAt, now) }
     Surface(
         onClick = onOpen, modifier = modifier.fillMaxWidth().heightIn(min = 68.dp),
-        color = colors.surfaceBase, shape = sessionShape,
-        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+        color = if (selected) colors.accentSoftBg else colors.surfaceBase, shape = sessionShape,
+        border = BorderStroke(CodexSpacing.hairline, if (selected) colors.accentPrimary.copy(alpha = .45f) else colors.borderSubtle),
     ) {
-        Column(
-            Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
-            verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterVertically),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+        Box {
+            if (thread.running) RunningStripe(Modifier.matchParentSize())
+            Column(
+                Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterVertically),
             ) {
-                if (thread.pinned) Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
-                Text(
-                    thread.title, Modifier.weight(1f), color = colors.textPrimary,
-                    style = CodexTypography.bodyDefault.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                if (time.isNotEmpty()) Text(time, color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1)
-            }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                val project = thread.projectName.ifEmpty {
-                    thread.workingDirectory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                Row(
+                    Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                ) {
+                    if (thread.pinned) Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
+                    Text(
+                        thread.title, Modifier.weight(1f), color = colors.textPrimary,
+                        style = CodexTypography.bodyDefault.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (time.isNotEmpty()) Text(time, color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1)
                 }
-                Box(Modifier.weight(1f)) {
-                    if (project.isNotBlank()) {
-                        Row(
-                            Modifier.background(colors.surfaceElevated, CodexShapes.pill).padding(horizontal = 7.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.Folder, null, Modifier.size(13.dp), tint = colors.textSecondary)
-                            Text(project, color = colors.textSecondary, style = CodexTypography.captionMeta,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (thread.preview.isNotBlank() && thread.preview != thread.title) {
+                    Text(thread.preview, color = colors.textSecondary, style = CodexTypography.captionMeta,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val project = thread.projectName.ifEmpty {
+                        thread.workingDirectory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                    }
+                    Box(Modifier.weight(1f)) {
+                        if (project.isNotBlank()) {
+                            Row(
+                                Modifier.background(colors.surfaceElevated, CodexShapes.pill).padding(horizontal = 7.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.Folder, null, Modifier.size(13.dp), tint = colors.textSecondary)
+                                Text(project, color = colors.textSecondary, style = CodexTypography.captionMeta,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
-                }
-                if (pendingKind != null || thread.pendingCount > 0) {
-                    Spacer(Modifier.width(CodexSpacing.small))
-                    Text(
-                        if (pendingKind == PendingRequestKind.QUESTION) "待回答" else "待审批",
-                        Modifier.background(colors.statusPendingBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
-                        color = colors.statusPending, style = CodexTypography.captionMeta,
-                    )
-                } else if (thread.running) {
-                    Spacer(Modifier.width(CodexSpacing.small))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
-                        Text("执行中", color = colors.statusRunning, style = CodexTypography.captionMeta)
+                    if (pendingKind != null || thread.pendingCount > 0) {
+                        Spacer(Modifier.width(CodexSpacing.small))
+                        Text(
+                            if (pendingKind == PendingRequestKind.QUESTION) "待回答" else "待审批",
+                            Modifier.background(colors.statusPendingBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
+                            color = colors.statusPending, style = CodexTypography.captionMeta,
+                        )
+                    } else if (thread.running) {
+                        Spacer(Modifier.width(CodexSpacing.small))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
+                            Text("执行中", color = colors.statusRunning, style = CodexTypography.captionMeta)
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RunningStripe(modifier: Modifier) {
+    val color = CodexTheme.colors.statusRunning
+    val alpha by rememberInfiniteTransition(label = "运行中").animateFloat(.46f, 1f,
+        infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "会话状态")
+    Box(modifier) {
+        Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(3.dp)
+            .graphicsLayer { this.alpha = alpha }.background(color))
     }
 }
 

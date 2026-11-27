@@ -36,6 +36,18 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var archiveJob: Job? = null
     private var refreshJob: Job? = null
 
+    private val latestPreview = linkedMapOf<String, String>()
+
+    private fun rememberPreview(threadId: String, preview: String) {
+        if (threadId.isEmpty() || preview.isBlank()) return
+        latestPreview.remove(threadId)
+        latestPreview[threadId] = preview
+        if (latestPreview.size > 1_000) latestPreview.remove(latestPreview.keys.first())
+        mutableState.update { state ->
+            state.copy(threads = state.threads.map { if (it.id == threadId) it.copy(preview = preview) else it })
+        }
+    }
+
     init {
         viewModelScope.launch {
             val synchronization = repository.synchronization.map { it.copy(sequence = 0) }.distinctUntilChanged()
@@ -49,6 +61,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     sidebar = null
                     catalogSnapshot = null
                     fetchedArchive = null
+                    latestPreview.clear()
                     archiveCursor = ""
                     archiveJob?.cancel()
                     refreshJob?.cancel()
@@ -72,7 +85,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 Pair(catalog, normalized)
             }.collect { (catalog, normalized) ->
                 mutableState.update { state ->
-                    state.copy(threads = normalized.active, archivedThreads = normalized.archived,
+                    state.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, archivedThreads = normalized.archived,
                         desktopFolders = normalized.folders, projects = normalized.projects, pending = normalized.pending,
                         loading = catalog.loading, verifiedCatalog = catalog.verified, warning = sidebar?.warning().orEmpty(),
                         catalogError = catalog.error.orEmpty())
@@ -84,6 +97,19 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 if (event !is ControlEvent) return@collect
                 val params = event.params()
                 val threadId = Json.string(params, "threadId")
+                if (event.method == "item/started" || event.method == "item/completed") {
+                    val item = params.optJSONObject("item")
+                    if (item != null) {
+                        val excerpt = when (Json.string(item, "type")) {
+                            "agentMessage" -> if (event.method == "item/completed") Json.string(item, "text") else ""
+                            "commandExecution" -> if (event.method == "item/started") Json.string(item, "command") else ""
+                            "userMessage" -> Json.rows(item.optJSONArray("content")).firstOrNull { Json.string(it, "type") == "text" }
+                                ?.let { Json.string(it, "text") }.orEmpty()
+                            else -> ""
+                        }
+                        rememberPreview(threadId, previewLine(excerpt))
+                    }
+                }
                 val status = when (event.method) {
                     "thread/status/changed" -> Json.string(params.optJSONObject("status"), "type")
                     "turn/started" -> "inProgress"
@@ -134,7 +160,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val catalog = repository.catalog.value
                 val normalized = normalize(current, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
                     catalog.projects.map { it.toJson() }, uiState.value.pending, fetchedArchive)
-                mutableState.update { it.copy(threads = normalized.active, desktopFolders = normalized.folders,
+                mutableState.update { it.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, desktopFolders = normalized.folders,
                     projects = normalized.projects, verifiedCatalog = true, warning = current.warning()) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { fail(failure, "无法刷新桌面目录。") }
@@ -244,7 +270,7 @@ internal fun normalize(
         ThreadUiState(native.threadId(), native.label().ifEmpty { metadata?.title ?: "未命名会话" }, projectId,
             projectLabels[projectId].orEmpty(), metadata?.workingDirectory.orEmpty(),
             native.status().ifEmpty { metadata?.status.orEmpty() }, native.updatedAt().takeIf { it > 0 } ?: metadata?.updatedAt ?: 0,
-            native.threadId() in pins)
+            native.threadId() in pins, preview = metadata?.preview.orEmpty())
     }
     val desktopIds = desktopRows.mapTo(HashSet()) { it.id }
     val archiveRows = fetchedArchive ?: archived.mapNotNull { fromNative(it, projectLabels, archived = true) }
@@ -264,5 +290,10 @@ private fun fromNative(thread: JSONObject, labels: Map<String, String>, archived
     val rawUpdatedAt = thread.optLong("recencyAt", thread.optLong("updatedAt", thread.optLong("createdAt"))).coerceAtLeast(0)
     val updatedAt = if (rawUpdatedAt < 100_000_000_000L) rawUpdatedAt * 1000 else rawUpdatedAt
     return ThreadUiState(id, title, projectId, labels[projectId].orEmpty(), Json.string(thread, "cwd"), status, updatedAt,
-        pinned = thread.optBoolean("pinned"), archived = archived)
+        pinned = thread.optBoolean("pinned"), archived = archived,
+        preview = previewLine(Json.string(thread, "lastMessagePreview").ifBlank { Json.string(thread, "preview") }))
 }
+
+
+private val previewWhitespace = Regex("\\s+")
+internal fun previewLine(value: String): String = value.take(1_000).trim().replace(previewWhitespace, " ").take(160)

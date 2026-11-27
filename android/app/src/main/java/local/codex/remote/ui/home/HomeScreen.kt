@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -90,7 +91,7 @@ import local.codex.remote.ui.theme.CodexTypography
 @Immutable
 data class HomeActions(
     val onDrawerChange: (Boolean) -> Unit,
-    val onCycleTheme: () -> Unit,
+    val onAppearance: () -> Unit,
     val onPairing: () -> Unit,
     val onReconnect: () -> Unit,
     val onSearch: () -> Unit,
@@ -110,7 +111,7 @@ data class HomeActions(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Modifier) {
+fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Modifier, activeThread: String? = null) {
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
     val visible = state.visibleThreads
@@ -141,6 +142,9 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
             }
         }
         HomeFilters(state, actions)
+        if (state.filter in setOf(HomeFilter.ALL, HomeFilter.RUNNING) && state.projects.isNotEmpty()) {
+            RecentProjects(state, actions)
+        }
         PullToRefreshBox(
             isRefreshing = state.refreshing || (loading && (threads.isNotEmpty() || directoryRows.isNotEmpty())),
             onRefresh = {
@@ -185,7 +189,7 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
                             }
                         }
                         threads.isNotEmpty() -> items(threads, key = { "thread:" + it.id }, contentType = { "session" }) { thread ->
-                            HomeSessionRow(thread, clock, state, actions)
+                            HomeSessionRow(thread, clock, state, actions, selected = thread.id == activeThread)
                         }
                         else -> item("empty", contentType = "empty") { HomeEmpty(state, actions) }
                     }
@@ -200,6 +204,25 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
+    val projects = remember(state.projects, state.threads, state.selectedProject) {
+        val recent = state.threads.groupBy { it.projectId }.mapValues { (_, threads) -> threads.maxOf { it.updatedAt } }
+        state.projects.sortedWith(compareByDescending<local.codex.remote.data.model.ProjectUiState> { it.id == state.selectedProject }
+            .thenByDescending { recent[it.id] ?: 0L }).take(8)
+    }
+    LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
+        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+        item("all-projects") {
+            FilterChip(selected = state.selectedProject.isEmpty(), onClick = { actions.onProject("") }, label = { Text("全部项目") })
+        }
+        items(projects, key = { it.id }) { project ->
+            FilterChip(selected = state.selectedProject == project.id, onClick = { actions.onProject(project.id) },
+                label = { Text(project.title, maxLines = 1, overflow = TextOverflow.Ellipsis) })
         }
     }
 }

@@ -2,6 +2,7 @@ package local.codex.remote.ui.chat
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,7 +27,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -67,7 +69,6 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 import org.json.JSONObject
-import java.text.NumberFormat
 
 private sealed interface ChatOverlay {
     data object More : ChatOverlay
@@ -97,6 +98,8 @@ internal fun ChatScreen(
     onCamera: () -> Unit,
     onGallery: () -> Unit,
     onDocuments: () -> Unit,
+    showBack: Boolean = true,
+    dismissKeyboardAfterSend: Boolean = true,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = CodexTheme.colors
@@ -115,6 +118,7 @@ internal fun ChatScreen(
         }
     }
     var focusComposer by remember { mutableStateOf(false) }
+    var headerScroll by remember { mutableStateOf(0) }
     val openThread by rememberUpdatedState(onOpenThread)
     val handleComposerFocus = remember { { focusComposer = false } }
     val changedFiles = state.diffDocument.files.size
@@ -173,6 +177,10 @@ internal fun ChatScreen(
                 viewModel.quote(it)
                 focusComposer = true
             },
+            onEdit = {
+                viewModel.editDraft(it)
+                focusComposer = true
+            },
             onBranch = onFork,
             onRevert = onRevert,
             onAnswer = viewModel::answerMessage,
@@ -212,12 +220,16 @@ internal fun ChatScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .navigationBarsPadding().imePadding(),
     ) {
-        ChatTopBar(state, running, onBack, onNewThread) { openSheet(ChatOverlay.More) }
+        ChatTopBar(state, running, onBack, onNewThread, showBack, onTitle = {
+            viewModel.selectTab(SessionTab.CONVERSATION)
+            headerScroll++
+        }) { openSheet(ChatOverlay.More) }
         ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state.tab) {
                 SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
-                    ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null })
+                    ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                        headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 })
                 }
                 SessionTab.ACTIVITY -> ChatActivityList(
                     state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
@@ -240,6 +252,7 @@ internal fun ChatScreen(
                 activeTurn = state.activeTurn, methods = state.methods, maxAttachments = state.attachmentLimits.maxCount,
                 modelDisplayName = state.models.items.firstOrNull { it.id == state.composer.model }?.title,
                 focusRequested = focusComposer, onFocusHandled = handleComposerFocus, actions = composer,
+                dismissKeyboardAfterSend = dismissKeyboardAfterSend,
             )
         }
     }
@@ -335,13 +348,17 @@ internal fun ChatScreen(
 }
 
 @Composable
-private fun ChatTopBar(state: SessionUiState, running: Boolean, onBack: () -> Unit, onNewThread: () -> Unit, onMore: () -> Unit) {
+private fun ChatTopBar(
+    state: SessionUiState, running: Boolean, onBack: () -> Unit, onNewThread: () -> Unit,
+    showBack: Boolean, onTitle: () -> Unit, onMore: () -> Unit,
+) {
     val colors = CodexTheme.colors
     val tokens = remember(state.latestRequestTokens, state.contextWindow) {
-        val format = NumberFormat.getIntegerInstance()
+        val format = android.icu.text.CompactDecimalFormat.getInstance(java.util.Locale.getDefault(),
+            android.icu.text.CompactDecimalFormat.CompactStyle.SHORT)
         if (state.latestRequestTokens <= 0) ""
         else if (state.contextWindow <= 0) format.format(state.latestRequestTokens) + " Token"
-        else format.format(state.latestRequestTokens) + " / " + format.format(state.contextWindow) + " Token"
+        else format.format(state.latestRequestTokens) + "/" + format.format(state.contextWindow) + " Token"
     }
     val status = when {
         state.ready && running -> "执行中"
@@ -352,18 +369,27 @@ private fun ChatTopBar(state: SessionUiState, running: Boolean, onBack: () -> Un
     }
     Surface(color = colors.bgCanvas) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = CodexSpacing.small),
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = CodexSpacing.small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = colors.textPrimary) }
-            Column(Modifier.weight(1f).padding(horizontal = CodexSpacing.grid)) {
+            if (showBack) IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = colors.textPrimary)
+            }
+            Column(Modifier.weight(1f).clip(CodexShapes.card).clickable(
+                onClickLabel = "滚动到会话顶部或最新消息", onClick = onTitle).padding(horizontal = CodexSpacing.small, vertical = 3.dp)) {
                 Text(state.title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val subtitle = listOf(state.projectName, status, tokens).filter(String::isNotBlank).joinToString(" · ")
-                Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                    StatusDot(if (running) colors.statusRunning else if (state.ready) colors.statusOnline else colors.textTertiary, running, 5.dp)
+                    val latency = state.connection.rttMs?.takeIf { state.ready }?.let { "${it}ms" }.orEmpty()
+                    val subtitle = listOf(state.projectName, status, latency, tokens).filter(String::isNotBlank).joinToString(" · ")
+                    Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             IconButton(onClick = onNewThread, enabled = state.ready && "thread/start" in state.methods) {
-                Icon(Icons.Rounded.Add, "新建会话")
+                Icon(Icons.Rounded.EditNote, "新建会话", tint = if (state.ready) colors.textPrimary else colors.textTertiary)
             }
             IconButton(onClick = onMore) { Icon(Icons.Rounded.MoreHoriz, "会话操作", tint = colors.textPrimary) }
         }
@@ -374,17 +400,17 @@ private fun ChatTopBar(state: SessionUiState, running: Boolean, onBack: () -> Un
 private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit) {
     val colors = CodexTheme.colors
     BoxWithConstraints(Modifier.fillMaxWidth().padding(
-        horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small,
-    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(CodexSpacing.grid)) {
+        horizontal = CodexSpacing.pageHorizontal, vertical = 4.dp,
+    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(2.dp)) {
         val segmentWidth = maxWidth / SessionTab.entries.size
         val offset by animateDpAsState(segmentWidth * active.ordinal, label = "当前会话视图")
         Box(Modifier.matchParentSize()) {
             Box(Modifier.offset(x = offset).width(segmentWidth).fillMaxHeight()
-                .clip(CodexShapes.pill).background(colors.accentSoftBg))
+                .shadow(1.dp, CodexShapes.pill).clip(CodexShapes.pill).background(colors.surfaceBase))
         }
         Row(Modifier.selectableGroup().fillMaxWidth()) {
             SessionTab.entries.forEach { tab ->
-                Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CodexShapes.pill)
+                Row(Modifier.weight(1f).heightIn(min = 34.dp).clip(CodexShapes.pill)
                     .selectable(selected = tab == active, onClick = { onSelect(tab) }, role = Role.Tab)
                     .padding(horizontal = CodexSpacing.grid),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
@@ -397,7 +423,8 @@ private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect:
                     }
                     Text(title, style = CodexTypography.captionMeta, color = if (tab == active) colors.accentPrimary else colors.textSecondary)
                     if (tab == SessionTab.DIFF && files > 0) {
-                        Text(files.toString(), style = CodexTypography.captionMeta, color = colors.accentPrimary)
+                        Text(files.toString(), Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp),
+                            style = CodexTypography.captionMeta, color = colors.accentPrimary)
                     }
                 }
             }

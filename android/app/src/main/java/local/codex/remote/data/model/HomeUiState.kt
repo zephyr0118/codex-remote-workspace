@@ -21,6 +21,7 @@ data class ThreadUiState(
     val pinned: Boolean = false,
     val archived: Boolean = false,
     val pendingCount: Int = 0,
+    val preview: String = "",
 ) {
     val running: Boolean get() = when (status) {
         "active", "inProgress", "in_progress", "running" -> true

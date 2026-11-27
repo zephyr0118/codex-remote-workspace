@@ -73,6 +73,7 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
 
 @Composable
@@ -240,6 +241,7 @@ internal fun LoadedChatSearchSheet(rows: List<Timeline.RenderRow>, onDismiss: ()
 internal fun ChatOutputDialog(output: OutputUiState, onDismiss: () -> Unit) {
     if (output.markdown) {
         Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            FullScreenDialogBars()
             val colors = CodexTheme.colors
             Column(Modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {

@@ -42,6 +42,7 @@ import local.codex.remote.ui.theme.CodexColors
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
 
 @Composable
@@ -125,6 +126,7 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
         matches.firstOrNull()?.let { list.scrollToItem(it) }
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        FullScreenDialogBars()
         Surface(Modifier.fillMaxSize(), color = colors.codeBg) {
             Column(Modifier.safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().background(colors.codeHeaderBg).padding(horizontal = CodexSpacing.small),

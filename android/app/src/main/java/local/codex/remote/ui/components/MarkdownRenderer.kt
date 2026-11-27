@@ -73,6 +73,7 @@ import local.codex.remote.ui.theme.CodexColors
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
 
 internal data class MarkdownFileLinks(val available: (String) -> Boolean, val open: (MarkdownInline.FilePath) -> Unit)
@@ -251,6 +252,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) {
     }
     if (full) {
         Dialog(onDismissRequest = { full = false }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            FullScreenDialogBars()
             Surface(Modifier.fillMaxSize(), color = colors.surfaceBase) {
                 Column(Modifier.safeDrawingPadding()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

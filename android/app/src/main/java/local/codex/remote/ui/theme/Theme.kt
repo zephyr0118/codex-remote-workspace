@@ -10,17 +10,25 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import local.codex.remote.data.local.AppearancePreferences
+import local.codex.remote.data.local.ThemeMode
 
 object CodexTheme {
     val colors: CodexColors
         @Composable get() = LocalCodexColors.current
 }
 
-internal fun codexMaterialColors(darkTheme: Boolean): ColorScheme {
-    val (colors, inverse) = if (darkTheme) ObsidianDark to WarmAlabaster else WarmAlabaster to ObsidianDark
+internal fun codexMaterialColors(
+    darkTheme: Boolean,
+    colors: CodexColors = if (darkTheme) ObsidianDark else WarmAlabaster,
+    inverse: CodexColors = if (darkTheme) WarmAlabaster else ObsidianDark,
+): ColorScheme {
     val foregroundOnAccent = if (darkTheme) colors.bgCanvas else colors.surfaceBase
     val defaults = if (darkTheme) darkColorScheme() else lightColorScheme()
     return defaults.copy(
@@ -62,12 +70,10 @@ internal fun codexMaterialColors(darkTheme: Boolean): ColorScheme {
     )
 }
 
-private val darkMaterialColors = codexMaterialColors(true)
-private val lightMaterialColors = codexMaterialColors(false)
-
 @Composable
 fun CodexRemoteTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    appearance: AppearancePreferences = AppearancePreferences(),
     content: @Composable () -> Unit,
 ) {
     val view = LocalView.current
@@ -80,13 +86,37 @@ fun CodexRemoteTheme(
         }
     }
 
-    val colors = if (darkTheme) ObsidianDark else WarmAlabaster
-    CompositionLocalProvider(LocalCodexColors provides colors) {
+    val colors = remember(darkTheme, appearance.theme, appearance.accent) {
+        val base = when {
+            appearance.theme == ThemeMode.OLED -> MidnightOled
+            darkTheme -> ObsidianDark
+            else -> WarmAlabaster
+        }
+        base.withAccent(appearance.accent, darkTheme)
+    }
+    val palette = remember(darkTheme, colors, appearance.accent) {
+        val inverse = (if (darkTheme) WarmAlabaster else ObsidianDark).withAccent(appearance.accent, !darkTheme)
+        codexMaterialColors(darkTheme, colors, inverse)
+    }
+    val reading = remember(appearance.reading, appearance.code) { ReadingOptions(appearance.reading.scale, appearance.code.points) }
+    CompositionLocalProvider(LocalCodexColors provides colors, LocalReadingOptions provides reading) {
         MaterialTheme(
-            colorScheme = if (darkTheme) darkMaterialColors else lightMaterialColors,
-            typography = CodexMaterialTypography,
+            colorScheme = palette,
+            typography = CodexMaterialTypography.copy(bodyLarge = CodexTypography.bodyChat, bodyMedium = CodexTypography.bodyDefault),
             shapes = CodexMaterialShapes,
             content = { CompositionLocalProvider(LocalContentColor provides colors.textPrimary, content = content) },
         )
+    }
+}
+
+@Composable
+internal fun FullScreenDialogBars() {
+    val view = LocalView.current
+    val window = (view.parent as? DialogWindowProvider)?.window ?: return
+    val lightBackground = CodexTheme.colors.bgCanvas.luminance() > .5f
+    SideEffect {
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = lightBackground
+        controller.isAppearanceLightNavigationBars = lightBackground
     }
 }

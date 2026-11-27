@@ -241,7 +241,7 @@ private fun DrawerHeading(themeMode: ThemeMode, actions: HomeActions) {
     val haptics = LocalHapticFeedback.current
     val (icon, label) = when (themeMode) {
         ThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto to "跟随系统"
-        ThemeMode.DARK -> Icons.Rounded.DarkMode to "深色"
+        ThemeMode.DARK, ThemeMode.OLED -> Icons.Rounded.DarkMode to themeMode.label
         ThemeMode.LIGHT -> Icons.Rounded.LightMode to "浅色"
     }
     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -253,9 +253,9 @@ private fun DrawerHeading(themeMode: ThemeMode, actions: HomeActions) {
             color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         IconButton(onClick = {
             haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-            actions.onCycleTheme()
+            actions.onAppearance()
         }) {
-            Icon(icon, "主题：$label，点按切换", Modifier.size(21.dp), tint = colors.accentPrimary)
+            Icon(icon, "外观设置，当前主题 $label", Modifier.size(21.dp), tint = colors.accentPrimary)
         }
         IconButton(onClick = { actions.onDrawerChange(false) }) {
             Icon(Icons.Rounded.Close, "关闭导航", Modifier.size(20.dp), tint = colors.textSecondary)

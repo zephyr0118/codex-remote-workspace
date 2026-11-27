@@ -3,6 +3,7 @@ package local.codex.remote.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import local.codex.remote.data.local.AccentMode
 
 @Immutable
 data class CodexColors(
@@ -82,5 +83,24 @@ internal val WarmAlabaster = CodexColors(
     diffDelBg = Color(0xFFFEE2E2),
     diffDelText = Color(0xFF991B1B),
 )
+
+internal val MidnightOled = ObsidianDark.copy(
+    bgCanvas = Color(0xFF000000),
+    surfaceBase = Color(0xFF0C0E12),
+    surfaceElevated = Color(0xFF141820),
+    surfaceHover = Color(0xFF1D2230),
+    codeBg = Color(0xFF07090C),
+    codeHeaderBg = Color(0xFF10131A),
+)
+
+internal fun CodexColors.withAccent(accent: AccentMode, dark: Boolean): CodexColors {
+    val (primary, soft) = when (accent) {
+        AccentMode.COBALT -> return this
+        AccentMode.EMERALD -> if (dark) 0xFF52DBA5 to 0xFF122F26 else 0xFF08774E to 0xFFE2F6EC
+        AccentMode.INDIGO -> if (dark) 0xFFB2A3FF to 0xFF282145 else 0xFF5643AE to 0xFFF0EBFC
+        AccentMode.AMBER -> if (dark) 0xFFFFC56E to 0xFF362617 else 0xFF925407 to 0xFFFBF0DB
+    }
+    return copy(accentPrimary = Color(primary), accentSoftBg = Color(soft))
+}
 
 val LocalCodexColors = staticCompositionLocalOf { WarmAlabaster }

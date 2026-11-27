@@ -51,6 +51,11 @@ internal sealed interface ConversationListItem {
     val key: String
     val contentType: String
 
+    data class DateMarker(val before: String, val epochMs: Long) : ConversationListItem {
+        override val key = "date/$before"
+        override val contentType = "date"
+    }
+
     data class Original(val entry: ConversationEntry) : ConversationListItem {
         override val key = entry.key
         override val contentType = when (entry) {
@@ -87,8 +92,15 @@ internal fun conversationListItems(
     activeTurn: String,
     documents: Map<String, PreparedReply>,
 ): List<ConversationListItem> = buildList {
+    var lastTimestamp = 0L
+    val timezone = java.time.ZoneId.systemDefault()
     entries.forEach { entry ->
         val row = (entry as? ConversationEntry.Message)?.row
+        val timestamp = row?.startedAtMs() ?: 0L
+        if (timestamp > 0) {
+            if (shouldDisplayDateMarker(lastTimestamp, timestamp, timezone)) add(ConversationListItem.DateMarker(entry.key, timestamp))
+            lastTimestamp = timestamp
+        }
         if (row == null || row.type() != "agentMessage" || row.questionFallback()) {
             add(ConversationListItem.Original(entry))
             return@forEach
@@ -119,3 +131,11 @@ internal fun conversationListItems(
 
 internal fun sharedMarkdownSelection(reply: PreparedReply): Boolean =
     reply.source.length <= 6_000 || (reply.source.length <= 36_000 && reply.blocks.size <= 12)
+
+
+internal fun shouldDisplayDateMarker(previous: Long, current: Long, zone: java.time.ZoneId): Boolean {
+    if (current <= 0 || current <= previous) return false
+    if (previous <= 0 || current - previous >= 15 * 60_000L) return true
+    return java.time.Instant.ofEpochMilli(current).atZone(zone).toLocalDate() !=
+        java.time.Instant.ofEpochMilli(previous).atZone(zone).toLocalDate()
+}

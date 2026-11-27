@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -13,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +49,8 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,12 +85,15 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -117,6 +124,7 @@ data class ChatMessageActions(
     val onOpenImage: (Timeline.RenderRow) -> Unit,
     val onOpenAttachedImage: (Timeline.MessageMedia) -> Unit = {},
     val onRetryHistory: () -> Unit = onLoadEarlier,
+    val onEdit: (String) -> Unit = {},
 )
 
 internal sealed interface ConversationEntry {
@@ -150,6 +158,8 @@ fun ChatMessageList(
     modifier: Modifier = Modifier,
     focusRowId: String? = null,
     onFocusConsumed: () -> Unit = {},
+    headerScroll: Int = 0,
+    onHeaderScrollConsumed: () -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
@@ -245,6 +255,16 @@ fun ChatMessageList(
             }
         }
     }
+    LaunchedEffect(headerScroll) {
+        if (headerScroll == 0 || listItems.isEmpty()) return@LaunchedEffect
+        if (following && list.nearEnd(threshold) && list.layoutInfo.totalItemsCount > 2) {
+            following = false
+            list.scrollToItem(1)
+        } else {
+            jumpRequested = true
+        }
+        onHeaderScrollConsumed()
+    }
     LaunchedEffect(jumpRequested) {
         if (jumpRequested) {
             val tail = list.layoutInfo.totalItemsCount - 1
@@ -298,6 +318,7 @@ fun ChatMessageList(
                 }
                 items(listItems, key = { it.key }, contentType = { it.contentType }) { item ->
                     when (item) {
+                        is ConversationListItem.DateMarker -> ConversationDate(item.epochMs)
                         is ConversationListItem.Block -> SelectableMarkdownBlock(item.value, item.partial)
                         is ConversationListItem.ReplyContent -> SelectableMarkdownReply(item.value, item.partial)
                         is ConversationListItem.AwaitingReply -> {
@@ -398,11 +419,44 @@ private fun ThinkingStatus(started: Long, reasoning: String) {
 }
 
 @Composable
+private fun ConversationDate(epochMs: Long) {
+    val colors = CodexTheme.colors
+    val label = remember(epochMs) {
+        val time = java.time.Instant.ofEpochMilli(epochMs).atZone(java.time.ZoneId.systemDefault())
+        val today = java.time.LocalDate.now(time.zone)
+        val clock = time.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+        when (time.toLocalDate()) {
+            today -> "今天 $clock"
+            today.minusDays(1) -> "昨天 $clock"
+            else -> time.format(java.time.format.DateTimeFormatter.ofPattern(if (time.year == today.year) "M月d日 HH:mm" else "yyyy年M月d日 HH:mm"))
+        }
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(label, Modifier.background(colors.surfaceElevated, CodexShapes.pill)
+            .padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid),
+            style = CodexTypography.captionMeta, color = colors.textSecondary)
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
 private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
     val colors = CodexTheme.colors
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    val text = row.bodyText()
+    var menu by remember(row.id()) { mutableStateOf(false) }
+    val openMenu = {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        menu = true
+    }
+    val options = if (text.isBlank()) Modifier else Modifier.pointerInput(row.id()) {
+        detectTapGestures(onLongPress = { openMenu() })
+    }.semantics { onLongClick(label = "消息快捷操作") { openMenu(); true } }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val maximum = maxWidth * .82f
-        Surface(Modifier.align(Alignment.CenterEnd).widthIn(max = maximum), shape = CodexShapes.userBubble, color = colors.accentSoftBg,
+        Surface(Modifier.align(Alignment.CenterEnd).widthIn(max = maximum).then(options),
+            shape = CodexShapes.userBubble, color = colors.accentSoftBg,
             contentColor = colors.textPrimary) {
             Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
@@ -433,6 +487,13 @@ private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
                 if (row.clipped()) TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整消息") }
             }
         }
+        Box(Modifier.align(Alignment.TopEnd)) {
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("复制消息") }, onClick = { menu = false; clipboard.setText(AnnotatedString(text)) })
+                DropdownMenuItem(text = { Text("编辑并重发") }, onClick = { menu = false; actions.onEdit(text) })
+                DropdownMenuItem(text = { Text("引用消息") }, onClick = { menu = false; actions.onQuote(text) })
+            }
+        }
     }
 }
 
@@ -447,6 +508,7 @@ private fun MessageThumbnail(media: Timeline.MessageMedia, modifier: Modifier, o
         val decoded = thumbnail
         if (decoded != null) Image(decoded, "预览${media.name()}", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Image, media.name(), Modifier.size(20.dp)) }
+
     }
 }
 
@@ -514,7 +576,7 @@ private fun AssistantReplyFooter(
         if (row.outputDeferred() || row.clipped() || row.settled() && row.text().length > 6_000) {
             TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整回复") }
         }
-        AnimatedVisibility(row.settled() && row.text().isNotBlank(), enter = fadeIn()) {
+        AnimatedVisibility(row.settled() && row.text().isNotBlank(), enter = fadeIn() + slideInVertically { it / 4 }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
                     clipboard.setText(AnnotatedString(row.text()))
@@ -525,7 +587,7 @@ private fun AssistantReplyFooter(
                     tint = if (copied > 0) colors.statusOnline else colors.textSecondary) }
                 TextButton(onClick = { actions.onQuote(row.text()) }) {
                     Icon(Icons.AutoMirrored.Rounded.Reply, null, Modifier.size(18.dp), tint = colors.textSecondary)
-                    Text("回复", color = colors.textSecondary, modifier = Modifier.padding(start = CodexSpacing.grid))
+                    Text("引用回复", color = colors.textSecondary, modifier = Modifier.padding(start = CodexSpacing.grid))
                 }
                 if (row.turnId().isNotEmpty() && canFork) {
                     IconButton(onClick = { actions.onBranch(row.turnId()) }, enabled = ready) {
