@@ -306,7 +306,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
           for (const { link } of relays) delivered = link.deliver(message, options) || delivered;
           return delivered;
         }, experimental: desktopExperimental, sidebarHome: codexHome,
-        workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc,
+        workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc, onNativeTurn: logger?.recordNativeTurn,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
       });

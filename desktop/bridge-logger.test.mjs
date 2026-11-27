@@ -30,12 +30,14 @@ test("bridge diagnostics only persist typed metadata", async (t) => {
   logger.recordRpc({ method: "remote/fs/list", durationMs: 22.9, ok: true, key, params: { text: secret }, sealed: secret });
   logger.recordRpc({ method: secret, durationMs: 5, ok: false, code: token, error: secret });
   logger.recordRpc({ method: "thread/list", durationMs: 25_000, ok: false, code: "TIMEOUT" });
+  logger.recordNativeTurn({ serviceTier: "priority", accepted: true, text: secret });
+  logger.recordNativeTurn({ serviceTier: secret, accepted: true });
   await logger.flush();
   const text = await readFile(file, "utf8");
   for (const sample of [key, token, secret, "sealed", "params", "detail"]) assert.ok(!text.includes(sample));
   const lines = text.trim().split("\n").map((line) => JSON.parse(line));
-  assert.equal(lines.length, 6);
-  const [, connecting, offline, listing, refused, timeout] = lines;
+  assert.equal(lines.length, 7);
+  const [, connecting, offline, listing, refused, timeout, nativeTurn] = lines;
   assert.equal(connecting.event, "relay_connecting");
   assert.equal(offline.reconnects, 1);
   assert.equal(offline.code, 1006);
@@ -44,6 +46,7 @@ test("bridge diagnostics only persist typed metadata", async (t) => {
   assert.equal(refused.method, "unknown");
   assert.equal(refused.code, "RPC_ERROR");
   assert.equal(timeout.code, "TIMEOUT");
+  assert.deepEqual(nativeTurn, { time: nativeTurn.time, event: "native_turn", serviceTier: "priority", accepted: true });
 });
 
 test("bridge diagnostics rotate the complete records that precede the current file", async (t) => {

@@ -173,13 +173,14 @@ test("primary and backup relays share one bridge epoch and keep streaming if one
   } finally { close(); }
 });
 
-function fixture({ selectProjectFolder, deliverEvent, threadRoute } = {}) {
+function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn } = {}) {
   const calls = [];
   const deliveries = [];
   const replies = new Map();
   const controller = createController({
     experimental: true,
     selectProjectFolder,
+    onNativeTurn,
     send(frame, guard) {
       if (guard) assert.equal(guard(), true);
       calls.push(frame);
@@ -499,7 +500,8 @@ test("stream sequencing and replay make reconnect deterministic", async () => {
 });
 
 test("speed selection reaches native new turns without accepting arbitrary tiers", async () => {
-  const bridge = fixture();
+  const accepted = [];
+  const bridge = fixture({ onNativeTurn: (entry) => accepted.push(entry) });
   const threadId = randomUUID();
   const input = [{ type: "text", text: "speed fixture" }];
   try {
@@ -512,6 +514,7 @@ test("speed selection reaches native new turns without accepting arbitrary tiers
     assert.equal((await bridge.request("turn/start", { threadId, input }, epoch)).ok, true);
     assert.equal("serviceTier" in bridge.calls.findLast((call) => call.method === "turn/start").params, false);
     assert.equal((await bridge.request("turn/start", { threadId, input, serviceTier: "unavailable" }, epoch)).ok, false);
+    assert.deepEqual(accepted, ["default", "priority", "fast"].map((serviceTier) => ({ serviceTier, accepted: true })));
   } finally { bridge.controller.close(); }
 });
 

@@ -68,7 +68,7 @@ function removeUnpublishedDetails(value) {
 }
 
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
-  selectProjectFolder, workspaceRoots, onRpc = () => {} }) {
+  selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {} }) {
   const epoch = randomUUID();
   const unavailable = new Set();
   const waiting = new Map();
@@ -174,7 +174,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         reject(operationError("没有收到电脑回执。请先核对原会话，避免重复操作", "TIMEOUT"));
       }, heavyRead.has(method) ? readTimeout : defaultTimeout);
       timer.unref();
-      rpcCalls.set(id, { resolve, reject, timer, alias });
+      rpcCalls.set(id, { resolve, reject, timer, alias, serviceTier: method === "turn/start" ? params.serviceTier : undefined });
       Promise.resolve().then(() => send({ id, method, params }, guard)).catch((error) => {
         clearTimeout(timer);
         rpcCalls.delete(id);
@@ -246,6 +246,10 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (!call) return true;
       clearTimeout(call.timer);
       rpcCalls.delete(frame.id);
+      if (call.serviceTier !== undefined) {
+        try { onNativeTurn({ serviceTier: call.serviceTier, accepted: !frame.error }); }
+        catch { /* Diagnostics must not delay the native response. */ }
+      }
       if (!frame.error) call.resolve(frame.result ?? null);
       else {
         const message = short(frame.error.message, 500);

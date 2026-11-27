@@ -7,6 +7,7 @@ const fileLimit = 2 * 1024 * 1024;
 const methodsAllowed = new Set([...methods, ...projectFileMethods, workspaceList, workspaceProject, "thread/resume"]);
 const phaseNames = { connecting: "relay_connecting", ready: "relay_online", closed: "relay_offline" };
 const bridgeEvents = new Set(["bridge_enabled", "bridge_enable_failed", "bridge_closed", "peer_online", "peer_offline"]);
+const serviceTiers = new Set(["default", "priority", "fast"]);
 const errorCodes = new Set(["TIMEOUT", "RPC_ERROR", "RELAY_SEND_FAILED", "BRIDGE_CLOSED", "REQUEST_FAILED", "UNAVAILABLE"]);
 const integerIn = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 
@@ -87,6 +88,9 @@ export function createBridgeLogger({ file, maxBytes = fileLimit } = {}) {
         ok,
         ...(ok ? {} : { code: diagnosticCode(code) }),
       });
+    },
+    recordNativeTurn({ serviceTier, accepted } = {}) {
+      if (serviceTiers.has(serviceTier) && typeof accepted === "boolean") record("native_turn", { serviceTier, accepted });
     },
     flush,
   };
