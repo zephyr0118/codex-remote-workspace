@@ -22,6 +22,7 @@ import local.codex.remote.data.model.ProjectUiState
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.data.remote.JsonSnapshot
 import local.codex.remote.data.remote.RemoteRepository
+import local.codex.remote.data.remote.ControlEvent
 import org.json.JSONObject
 
 class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
@@ -80,6 +81,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         }
         viewModelScope.launch {
             repository.events.collect { event ->
+                if (event !is ControlEvent) return@collect
                 val params = event.params()
                 val threadId = Json.string(params, "threadId")
                 val status = when (event.method) {

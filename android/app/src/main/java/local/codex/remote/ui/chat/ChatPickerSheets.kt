@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.data.model.ResponseSpeed
 import local.codex.remote.data.model.inlinePhotoLimit
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -130,13 +131,16 @@ fun ChatModelSheet(
     state: SessionUiState,
     onDismiss: () -> Unit,
     onRefresh: () -> Unit,
-    onChoose: (String, String) -> Unit,
+    onChoose: (String, String, ResponseSpeed) -> Unit,
 ) {
     val colors = CodexTheme.colors
     val models = state.models
     var model by rememberSaveable(state.threadId) { mutableStateOf(state.composer.model) }
     var effort by rememberSaveable(state.threadId) { mutableStateOf(state.composer.effort) }
+    var speed by rememberSaveable(state.threadId) { mutableStateOf(state.composer.speed) }
     val current = models.items.firstOrNull { it.id == model }
+    val speedAvailable = state.speedControl && models.items.any { it.hasSpeedCatalog }
+    val fastTier = current?.fastTier
     val efforts = current?.efforts.orEmpty()
     val selectedEffort = efforts.firstOrNull { it.id == effort }
     LaunchedEffect(state.threadId) {
@@ -146,6 +150,9 @@ fun ChatModelSheet(
         if (model == id) return
         model = id
         effort = ""
+        if (speed == ResponseSpeed.FAST && models.items.none { it.id == id && it.fastTier != null }) {
+            speed = ResponseSpeed.DESKTOP
+        }
     }
 
     ChatSheet("模型与推理强度", onDismiss) {
@@ -190,6 +197,23 @@ fun ChatModelSheet(
                 Text(description, style = CodexTypography.captionMeta, color = colors.textSecondary)
             }
         }
+        if (speedAvailable) {
+            Text("响应速度", style = CodexTypography.sectionLabel, color = colors.textSecondary)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                ResponseSpeed.entries.forEach { option ->
+                    EffortChoice(option.label, speed == option, enabled = option != ResponseSpeed.FAST || fastTier != null) {
+                        speed = option
+                    }
+                }
+            }
+            val speedHelp = when {
+                model.isBlank() -> "选择支持 Fast 的模型后可使用 Fast。速度设置在开始新一轮时生效。"
+                speed == ResponseSpeed.FAST -> current?.fastDescription.orEmpty()
+                else -> "速度设置在开始新一轮时生效。"
+            }
+            if (speedHelp.isNotBlank()) Text(speedHelp, style = CodexTypography.captionMeta, color = colors.textSecondary)
+        }
         Row(
             Modifier.fillMaxWidth().padding(top = CodexSpacing.small),
             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
@@ -200,19 +224,20 @@ fun ChatModelSheet(
             Button(
                 onClick = {
                     onDismiss()
-                    onChoose(model, selectedEffort?.id.orEmpty())
+                    onChoose(model, selectedEffort?.id.orEmpty(), if (speedAvailable) speed else ResponseSpeed.DESKTOP)
                 },
-                enabled = state.ready && !models.loading && (model.isBlank() || current != null),
+                enabled = state.ready && !models.loading && (model.isBlank() || current != null) &&
+                    (!speedAvailable || speed != ResponseSpeed.FAST || fastTier != null),
             ) { Text("应用") }
         }
     }
 }
 
 @Composable
-private fun EffortChoice(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun EffortChoice(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = CodexTheme.colors
     FilterChip(
-        selected = selected, onClick = onClick, label = { Text(label, style = CodexTypography.captionMeta) },
+        selected = selected, onClick = onClick, enabled = enabled, label = { Text(label, style = CodexTypography.captionMeta) },
         shape = CodexShapes.pill, border = null,
         colors = FilterChipDefaults.filterChipColors(
             containerColor = colors.surfaceElevated, labelColor = colors.textSecondary,

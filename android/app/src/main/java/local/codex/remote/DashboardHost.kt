@@ -44,6 +44,7 @@ import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.ui.chat.ChatScreen
 import local.codex.remote.ui.chat.ChatViewModel
 import local.codex.remote.ui.home.HomeActions
@@ -344,7 +345,7 @@ internal class DashboardHost(
         val results = Channel<JSONObject>(8)
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
             repository.events.collect { event ->
-                if (event.method == "remote/project/create/result") results.trySend(event.params())
+                if (event is ControlEvent && event.method == "remote/project/create/result") results.trySend(event.params())
             }
         }
         try {

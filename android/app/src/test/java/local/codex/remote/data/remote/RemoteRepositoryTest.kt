@@ -4,12 +4,24 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteRepositoryTest {
+    @Test fun streamingMethodsRetainAllRoutingFields() {
+        val methods = listOf("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
+            "item/fileChange/outputDelta", "item/plan/delta")
+        val params = JSONObject().put("threadId", "thread").put("turnId", "turn").put("itemId", "item")
+            .put("summaryIndex", 2).put("delta", " A\n中 ")
+        methods.forEach { method ->
+            assertEquals(DeltaEvent(method, "current", 19, "thread", "turn", "item", " A\n中 ", 2),
+                remoteEvent(method, "current", 19, params))
+        }
+    }
+
     @Test fun repeatingReplayNeverRepublishesAnAcceptedSequence() {
         val watermark = EventWatermark()
         watermark.begin("active-bridge")

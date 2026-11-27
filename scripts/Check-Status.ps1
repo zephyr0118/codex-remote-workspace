@@ -133,12 +133,48 @@ if (Test-Path -LiteralPath $configFullPath -PathType Leaf) {
     }
 }
 
-$registeredCodex = 'registered executable missing'
+function Test-CodexExecutable($Path) {
+    return $Path -is [string] -and [IO.Path]::IsPathRooted($Path) -and
+        [IO.Path]::GetExtension($Path) -eq '.exe' -and
+        [IO.Path]::GetFileName($Path) -ne 'codex-remote-launcher.exe' -and
+        (Test-Path -LiteralPath $Path -PathType Leaf)
+}
+
+$registeredCodex = 'executable missing'
+$codexVersion = 'unavailable'
+$explicitCodex = if ($null -ne $config.codexPath -and $config.codexPath -cne '') { $config.codexPath } else { $env:CODEX_REMOTE_OFFICIAL_PATH }
 try {
-    $package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
-    if ($package.InstallLocation) {
-        $executable = Join-Path $package.InstallLocation 'app\resources\codex.exe'
-        if (Test-Path -LiteralPath $executable -PathType Leaf) { $registeredCodex = $executable }
+    $executable = $null
+    if ($null -ne $explicitCodex -and $explicitCodex -cne '') {
+        if (Test-CodexExecutable $explicitCodex) { $executable = $explicitCodex }
+        else { $registeredCodex = 'configured executable invalid' }
+    } else {
+        try {
+            $executable = Get-AppxPackage -Name 'OpenAI.Codex*' | Sort-Object Version -Descending |
+                ForEach-Object {
+                    if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app\resources\codex.exe' }
+                } | Where-Object { Test-CodexExecutable $_ } | Select-Object -First 1
+        } catch {}
+        if (!$executable) {
+            $executable = & (Join-Path $env:SystemRoot 'System32\where.exe') 'codex.exe' 2>$null |
+                Where-Object { Test-CodexExecutable $_ } | Select-Object -First 1
+        }
+    }
+    if ($executable) {
+        $registeredCodex = [IO.Path]::GetFullPath($executable)
+        $processInfo = [Diagnostics.ProcessStartInfo]::new()
+        $processInfo.FileName = $registeredCodex
+        $processInfo.Arguments = '--version'
+        $processInfo.UseShellExecute = $false
+        $processInfo.CreateNoWindow = $true
+        $processInfo.RedirectStandardOutput = $true
+        $process = [Diagnostics.Process]::Start($processInfo)
+        try {
+            $reading = $process.StandardOutput.ReadLineAsync()
+            if ($process.WaitForExit(4000) -and $reading.IsCompleted -and $process.ExitCode -eq 0 -and
+                $reading.Result -match '^codex(?:-cli)?\s+[a-zA-Z0-9.+-]{1,64}$') { $codexVersion = $reading.Result }
+            elseif (!$process.HasExited) { $process.Kill() }
+        } finally { $process.Dispose() }
     }
 } catch {}
 
@@ -148,6 +184,7 @@ Write-Output ('{0,-20}{1}' -f 'Pairing file', $pairingStatus)
 Write-Output ('{0,-20}{1}' -f 'Relay /healthz', $relayStatus)
 Write-Output ('{0,-20}{1}' -f 'Bridge owner', $lockStatus)
 Write-Output ('{0,-20}{1}' -f 'Codex executable', $registeredCodex)
+Write-Output ('{0,-20}{1}' -f 'Codex version', $codexVersion)
 Write-Output 'Recent bridge events'
 $entries = @(
     foreach ($name in 'bridge.log.1','bridge.log') {

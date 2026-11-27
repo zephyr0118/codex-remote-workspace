@@ -38,6 +38,10 @@ const heavyRead = new Set(["thread/list", "thread/items/list", "thread/turns/lis
 const readTimeout = 25_000;
 const defaultTimeout = 10_000;
 const diagnosticErrors = new Set(["TIMEOUT", "BRIDGE_CLOSED", "RPC_ERROR"]);
+const deltaMethods = new Set([
+  "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta", "item/plan/delta",
+]);
 
 const nativePrefix = "codex-remote-bridge:";
 const replyBudget = 600_000;
@@ -87,6 +91,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
   let projectSelection;
   let workspaceSession = new AbortController();
   let offlineUploadTimer;
+  let queuedDelta;
+  let deltaTimer;
   const sidebarHistory = new Map();
   const stopPreferenceWatch = sidebarHome ? watchSidebarPreferences(sidebarHome, (ownerChanged) => {
     if (ownerChanged) resetAccountViews();
@@ -177,7 +183,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     });
   }
 
-  function event(method, params) {
+  function publishEvent(method, params) {
     const message = { type: "event", method, params: removeUnpublishedDetails(params), seq: ++seq, epoch };
     const bytes = encodeSize(message);
     if (bytes > replyBudget) {
@@ -191,6 +197,33 @@ export function createController({ send, deliver, experimental = false, sidebarH
       deliver(message);
     }
     while (replayBytes > activityBudget || replay.length > eventLimit) replayBytes -= replay.shift().bytes;
+  }
+
+  function flushDelta() {
+    clearTimeout(deltaTimer);
+    deltaTimer = undefined;
+    if (!queuedDelta) return;
+    const { method, params } = queuedDelta;
+    queuedDelta = undefined;
+    publishEvent(method, params);
+  }
+
+  function event(method, params) {
+    if (!deltaMethods.has(method) || typeof params?.delta !== "string" || typeof params?.itemId !== "string") {
+      flushDelta();
+      publishEvent(method, params);
+      return;
+    }
+    const previous = queuedDelta?.params;
+    if (queuedDelta?.method === method && previous.threadId === params.threadId && previous.turnId === params.turnId &&
+        previous.itemId === params.itemId && previous.summaryIndex === params.summaryIndex &&
+        previous.delta.length + params.delta.length <= 64_000) {
+      previous.delta += params.delta;
+      return;
+    }
+    flushDelta();
+    queuedDelta = { method, params: { ...params } };
+    deltaTimer = setTimeout(flushDelta, 32).unref();
   }
 
   function resolveRequest(id, params = {}) {
@@ -284,6 +317,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function synchronize(params) {
+    flushDelta();
     const after = Number.isSafeInteger(params.after) && params.after >= 0 ? params.after : 0;
     const complete = (!params.epoch || params.epoch === epoch) && after <= seq && (!replay.length || after >= replay[0].message.seq - 1);
     const messages = [];
@@ -363,7 +397,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
         (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
         (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
-      features: { documentAttachments: { ...documentAttachments, ...attachmentUploadLimits }, sidebar: { incremental: true, threadMetadata: true } },
+      features: { serviceTiers: true, compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
+        sidebar: { incremental: true, threadMetadata: true } },
     };
     if (method === "remote/sync") return synchronize(params);
     if (method === "remote/sidebar/get") return sidebar(params);
@@ -385,6 +420,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   function receive(command) {
     if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !remoteMethods.includes(command.method)) return;
     const { id, method } = command;
+    const reply = (message) => deliver(message, { gzip: command.acceptCompression === "gzip" && message.ok === true });
     const mutate = !readOnly.has(method);
     const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
     if (mutate && command.epoch !== epoch) {
@@ -392,7 +428,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return;
     }
     const previous = settled.get(id);
-    if (previous) { deliver(previous); return; }
+    if (previous) { reply(previous); return; }
     if (waitingCommands.has(id)) return;
     if (waitingCommands.size >= 24 || (remember && usedMutationIds.size >= 64_000)) {
       deliver({ type: "result", id, ok: false, error: "电脑端忙，请稍后刷新" });
@@ -424,7 +460,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         settled.set(id, response);
         if (settled.size > 128) settled.delete(settled.keys().next().value);
       }
-      deliver(response);
+      reply(response);
     });
   }
 
@@ -445,6 +481,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
     },
     close() {
       closed = true;
+      clearTimeout(deltaTimer);
+      queuedDelta = undefined;
       projectSelection?.abort();
       workspaceSession.abort();
       uploads.close();

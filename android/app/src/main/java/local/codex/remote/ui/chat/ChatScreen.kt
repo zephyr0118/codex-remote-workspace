@@ -105,7 +105,7 @@ internal fun ChatScreen(
     var focusComposer by remember { mutableStateOf(false) }
     val openThread by rememberUpdatedState(onOpenThread)
     val handleComposerFocus = remember { { focusComposer = false } }
-    val changedFiles = changedFileCount(state)
+    val changedFiles = state.diffDocument.files.size
     val running = state.activeTurn.isNotEmpty() || state.latestStatus in setOf("active", "inProgress", "in_progress", "running")
 
     fun openSheet(next: ChatOverlay) {
@@ -272,8 +272,8 @@ internal fun ChatScreen(
         }
         ChatOverlay.Attach -> ChatAttachmentSheet(state, ::closeSheet,
             { closeSheet(); onCamera() }, { closeSheet(); onGallery() }, { closeSheet(); onDocuments() })
-        ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort ->
-            viewModel.selectModel(model, effort)
+        ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort, speed ->
+            viewModel.selectModel(model, effort, speed)
             closeSheet()
         }
         ChatOverlay.Queue -> ChatQueueSheet(state, ::closeSheet, viewModel::refreshQueue,

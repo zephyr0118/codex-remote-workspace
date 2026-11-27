@@ -72,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
+import local.codex.remote.data.model.ResponseSpeed
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -262,7 +263,10 @@ private fun ComposerTools(
     val colors = CodexTheme.colors
     val modelName = modelDisplayName
         ?: composer.model.ifBlank { "沿用桌面设置" }
-    val label = if (composer.effort.isBlank()) modelName else "$modelName · " + chatEffortLabel(composer.effort)
+    val label = listOfNotNull(modelName,
+        composer.effort.takeIf { it.isNotBlank() }?.let(::chatEffortLabel),
+        composer.speed.takeUnless { it == ResponseSpeed.DESKTOP }?.label,
+    ).joinToString(" · ")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(horizontal = CodexSpacing.compact),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically,

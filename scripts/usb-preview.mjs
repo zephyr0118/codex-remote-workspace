@@ -48,12 +48,13 @@ async function respond(req, res) {
   const format = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
   const send = (type, fields) => res.write(format(type, fields));
   let prompt = "";
+  let serviceTier;
   if (image || chatShowcase) {
     const chunks = [];
     let input;
     try {
       for await (const chunk of req) chunks.push(chunk);
-      input = JSON.parse(Buffer.concat(chunks).toString("utf8")).input;
+      ({ input, service_tier: serviceTier } = JSON.parse(Buffer.concat(chunks).toString("utf8")));
     } catch { res.writeHead(400).end(); return; }
     const user = Array.isArray(input) ? input.findLastIndex((entry) => entry.role === "user") : -1;
     const userParts = user >= 0 && Array.isArray(input[user].content) ? input[user].content : [];
@@ -74,7 +75,10 @@ async function respond(req, res) {
   }
   const content = { type: "output_text", text: "", annotations: [] };
   const longReply = chatShowcase && prompt === "preview-markdown";
-  const chunks = longReply ? markdownDemoChunks() : [
+  const speedProbe = chatShowcase && prompt === "preview-speed";
+  const chunks = longReply ? markdownDemoChunks() : speedProbe ? [
+    `验收：${serviceTier === "priority" ? "Fast" : serviceTier == null ? "标准" : "未知档位"}。`,
+  ] : [
     "USB 预览已连通。\n\n",
     "这条消息经过本机 Codex App Server 和加密中转，正在流式显示。\n\n",
     "你可以返回导航，切换项目并继续会话。",
@@ -167,7 +171,7 @@ try {
   model = createServer(respond);
   const modelPort = await listen(model);
   await writeFile(join(home, "config.toml"), `model_provider = "local_preview"
-model = "preview"
+model = "${chatShowcase ? 'gpt-6.2-sol' : 'preview'}"
 [model_providers.local_preview]
 name = "USB preview fixture"
 base_url = "http://127.0.0.1:${modelPort}/v1"

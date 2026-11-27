@@ -105,6 +105,8 @@ data class AttachmentLimits(
 }
 
 data class ModelEffortUiState(val id: String, val description: String)
+enum class ResponseSpeed(val label: String) { DESKTOP("沿用桌面"), STANDARD("标准"), FAST("Fast") }
+
 data class ModelOptionUiState(
     val id: String,
     val title: String,
@@ -112,6 +114,9 @@ data class ModelOptionUiState(
     val defaultEffort: String,
     val efforts: List<ModelEffortUiState>,
     val isDefault: Boolean,
+    val fastTier: String? = null,
+    val fastDescription: String = "",
+    val hasSpeedCatalog: Boolean = false,
 )
 data class ModelListUiState(val items: List<ModelOptionUiState> = emptyList(), val loading: Boolean = false, val error: String = "")
 
@@ -145,6 +150,7 @@ data class ComposerUiState(
     val quote: String = "",
     val model: String = "",
     val effort: String = "",
+    val speed: ResponseSpeed = ResponseSpeed.DESKTOP,
     val queueCount: Int = 0,
     val attachments: List<AttachmentUiState> = emptyList(),
     val upload: UploadProgress? = null,
@@ -169,10 +175,12 @@ data class SessionUiState(
     val contextWindow: Long = 0,
     val pending: List<PendingRequestUiState> = emptyList(),
     val diff: String = "",
+    val diffDocument: DiffDocument = DiffDocument("", emptyList()),
     val history: HistoryUiState = HistoryUiState(),
     val composer: ComposerUiState = ComposerUiState(),
     val attachmentLimits: AttachmentLimits = AttachmentLimits(),
     val models: ModelListUiState = ModelListUiState(),
+    val speedControl: Boolean = false,
     val queue: QueueUiState = QueueUiState(),
     val resolvingRequestId: String? = null,
     val answeringQuestion: String? = null,

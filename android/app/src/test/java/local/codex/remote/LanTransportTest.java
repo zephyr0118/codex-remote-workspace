@@ -10,6 +10,14 @@ import java.util.List;
 import org.junit.Test;
 
 public final class LanTransportTest {
+    @Test public void networkChangesProbeHealthyConnectionsAndRetryStalledAttempts() {
+        assertEquals(RemoteLink.NetworkAction.PROBE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, true));
+        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, false));
+        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.CONNECTING, 1_999, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.CONNECTING, 2_000, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.RETRYING, 40, true));
+    }
+
     @Test public void privateLanAddressesAndExistingTlsProfilesAreAccepted() {
         for (String host : List.of("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.1",
             "100.64.0.1", "100.127.255.254", "relay.office.local", "Relay.LOCAL")) {

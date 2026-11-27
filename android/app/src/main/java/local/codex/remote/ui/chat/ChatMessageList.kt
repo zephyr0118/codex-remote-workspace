@@ -75,6 +75,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -364,15 +365,25 @@ private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
 @Composable
 private fun MessageThumbnail(media: Timeline.MessageMedia, modifier: Modifier, onClick: () -> Unit) {
     val colors = CodexTheme.colors
-    val thumbnail by produceState<Bitmap?>(null, media.imageData()) {
-        value = withContext(Dispatchers.Default) { decodeThumbnail(media.imageData()) }
+    val thumbnail by produceState<ImageBitmap?>(null, media.imageData()) {
+        value = withContext(Dispatchers.Default) { cachedThumbnail(media.imageData()) }
     }
     Surface(onClick = onClick, modifier = modifier.aspectRatio(1f), shape = CodexShapes.card,
         color = colors.surfaceElevated, enabled = thumbnail != null) {
         val decoded = thumbnail
-        if (decoded != null) Image(decoded.asImageBitmap(), "预览${media.name()}", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (decoded != null) Image(decoded, "预览${media.name()}", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Image, media.name(), Modifier.size(20.dp)) }
     }
+}
+
+private val thumbnails = object : android.util.LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
+}
+
+private fun cachedThumbnail(data: String): ImageBitmap? {
+    val key = java.util.Base64.getEncoder().encodeToString(
+        java.security.MessageDigest.getInstance("SHA-256").digest(data.toByteArray(Charsets.UTF_8)))
+    return thumbnails.get(key) ?: decodeThumbnail(data)?.asImageBitmap()?.also { thumbnails.put(key, it) }
 }
 
 private fun decodeThumbnail(data: String): Bitmap? = try {

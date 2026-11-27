@@ -9,7 +9,6 @@ import org.json.JSONObject;
 
 import java.net.Proxy;
 import java.net.UnknownHostException;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -40,19 +39,25 @@ public final class RemoteLink {
     public interface Listener {
         void onState(State state, String detail);
         void onEvent(JSONObject event);
+        default void onRoundTrip(long milliseconds) {}
     }
 
     public interface Result {
         void done(JSONObject result, String error);
     }
 
-    private record Pending(Result callback, Runnable expiry) {}
+    private record Pending(Result callback, Runnable expiry, String method) {}
 
     private static final int LIMIT = 16 * 1024 * 1024;
     private static final long FOREGROUND_STALE_MS = 30_000;
     private static final long FOREGROUND_PROBE_MS = 1_500;
+    private static final long PROBE_INTERVAL_MS = 15_000;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String ALGORITHM = "AES/GCM/NoPadding";
+    private static final ThreadLocal<Cipher> CIPHERS = ThreadLocal.withInitial(() -> {
+        try { return Cipher.getInstance(ALGORITHM); }
+        catch (GeneralSecurityException unavailable) { throw new IllegalStateException(unavailable); }
+    });
     private final OkHttpClient http = new OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
         .followSslRedirects(false)
@@ -69,12 +74,16 @@ public final class RemoteLink {
     private ConnectionConfig config;
     private WebSocket socket;
     private final Runnable handshake = () -> lose(socket, "配对验证超时。", true);
-    private final Runnable foregroundProbe = this::forceReconnect;
+    private final Runnable probeTimeout = this::forceReconnect;
+    private final Runnable heartbeat = this::heartbeat;
     private State state = State.UNPAIRED;
     private boolean ready;
     private boolean lanProofSent;
     private boolean relayHeartbeat;
-    private boolean awaitingProbe;
+    private boolean gzip;
+    private long probeStarted = -1;
+    private long attemptStarted;
+    private long roundTrip = -1;
     private long lastFrameAt;
     private int failures;
     private String epoch;
@@ -105,7 +114,22 @@ public final class RemoteLink {
     }
 
     void onNetworkAvailable() {
-        if (state != State.UNPAIRED && state != State.REJECTED) forceReconnect();
+        switch (networkAction(state, SystemClock.elapsedRealtime() - attemptStarted, relayHeartbeat)) {
+            case RECONNECT -> forceReconnect();
+            case PROBE -> probe();
+            case NONE -> {}
+        }
+    }
+
+    enum NetworkAction { NONE, PROBE, RECONNECT }
+
+    static NetworkAction networkAction(State state, long connectAge, boolean heartbeat) {
+        return switch (state) {
+            case RETRYING -> NetworkAction.RECONNECT;
+            case CONNECTING -> connectAge >= 2_000 ? NetworkAction.RECONNECT : NetworkAction.NONE;
+            case ONLINE, PEER_OFFLINE -> heartbeat ? NetworkAction.PROBE : NetworkAction.NONE;
+            default -> NetworkAction.NONE;
+        };
     }
 
     void onForegroundResume() {
@@ -113,20 +137,34 @@ public final class RemoteLink {
             forceReconnect();
             return;
         }
-        if (!ready || socket == null || awaitingProbe || SystemClock.elapsedRealtime() - lastFrameAt < FOREGROUND_STALE_MS) return;
+        if (!ready || socket == null || SystemClock.elapsedRealtime() - lastFrameAt < FOREGROUND_STALE_MS) return;
         if (relayHeartbeat) {
-            if (!socket.send(Json.of("type", "ping").toString())) {
-                forceReconnect();
-                return;
-            }
+            probe();
         } else if (state == State.ONLINE) {
             call("remote/status", Json.of(), (ignored, error) -> {});
-        } else {
-            forceReconnect();
-            return;
         }
-        awaitingProbe = true;
-        main.postDelayed(foregroundProbe, FOREGROUND_PROBE_MS);
+    }
+
+    private void heartbeat() {
+        if (!ready || !relayHeartbeat) return;
+        probe();
+        if (ready && relayHeartbeat) main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
+    }
+
+    private void probe() {
+        if (!ready || !relayHeartbeat || socket == null || probeStarted >= 0) return;
+        probeStarted = SystemClock.elapsedRealtime();
+        if (!socket.send("{\"type\":\"ping\"}")) forceReconnect();
+        else main.postDelayed(probeTimeout, FOREGROUND_PROBE_MS);
+    }
+
+    private void receivePong() {
+        if (probeStarted < 0) return;
+        long sample = Math.max(0, SystemClock.elapsedRealtime() - probeStarted);
+        probeStarted = -1;
+        main.removeCallbacks(probeTimeout);
+        roundTrip = roundTrip < 0 ? sample : (roundTrip * 3 + sample + 2) / 4;
+        listener.onRoundTrip(roundTrip);
     }
 
     private OkHttpClient socketClient(RelayEndpoint endpoint) {
@@ -143,6 +181,7 @@ public final class RemoteLink {
 
     private void open() {
         if (config == null || socket != null) return;
+        attemptStarted = SystemClock.elapsedRealtime();
         setState(State.CONNECTING, "正在连接服务器");
         if (config == null || socket != null) return;
         ConnectionConfig candidate = config;
@@ -170,14 +209,10 @@ public final class RemoteLink {
                 try {
                     JSONObject frame = new JSONObject(text);
                     boolean encrypted = frame.has("sealed");
-                    JSONObject decoded = encrypted ? unseal(frame, candidate.key) : frame;
+                    JSONObject decoded = encrypted ? unseal(frame, candidate.wireKey) : frame;
                     main.post(() -> {
                         if (ws != socket) return;
                         lastFrameAt = SystemClock.elapsedRealtime();
-                        if (awaitingProbe) {
-                            awaitingProbe = false;
-                            main.removeCallbacks(foregroundProbe);
-                        }
                         receive(ws, decoded, encrypted);
                     });
                 } catch (Exception malformed) {
@@ -221,7 +256,9 @@ public final class RemoteLink {
                     failures = 0;
                     main.removeCallbacks(handshake);
                     setState(State.PEER_OFFLINE, "等待电脑上线");
+                    if (relayHeartbeat) heartbeat();
                 }
+                case "pong" -> { if (relayHeartbeat) receivePong(); }
                 case "peer" -> {
                     if (!ready) return;
                     if (frame.optBoolean("online")) setState(State.ONLINE, "电脑在线");
@@ -251,7 +288,13 @@ public final class RemoteLink {
             main.removeCallbacks(item.expiry);
             if (frame.optBoolean("ok")) {
                 Object result = frame.opt("result");
-                item.callback.done(result instanceof JSONObject object ? object : Json.of("value", result), null);
+                JSONObject value = result instanceof JSONObject object ? object : Json.of("value", result);
+                if ("remote/status".equals(item.method)) {
+                    JSONObject features = value.optJSONObject("features");
+                    var formats = features == null ? null : features.optJSONArray("compression");
+                    gzip = formats != null && "gzip".equals(formats.optString(0));
+                }
+                item.callback.done(value, null);
             } else {
                 item.callback.done(null, Json.first(Json.string(frame, "error"), "电脑拒绝了这项操作。"));
             }
@@ -296,14 +339,15 @@ public final class RemoteLink {
             Pending expired = pending.remove(id);
             if (expired != null) expired.callback.done(null, "电脑回复超时。请先核对是否已执行。");
         };
-        JSONObject plain = Json.of("id", id, "method", method, "params", params);
+        JSONObject plain = Json.of("id", id, "method", method, "params", params, "acceptCompression", "gzip");
         if (epoch != null) {
             try { plain.put("epoch", epoch); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
         WebSocket target = socket;
-        byte[] key = config.key;
-        Pending operation = new Pending(complete, expiry);
+        SecretKeySpec key = config.wireKey;
+        boolean compress = gzip;
+        Pending operation = new Pending(complete, expiry, method);
         pending.put(id, operation);
         // The bridge grants bulk reads 25 seconds. Leave time for the encrypted round trip as well.
         long timeout = switch (method) {
@@ -313,7 +357,7 @@ public final class RemoteLink {
         main.postDelayed(expiry, timeout);
         encryption.execute(() -> {
             try {
-                String encrypted = seal(plain, key);
+                String encrypted = seal(plain, key, compress);
                 main.post(() -> {
                     if (pending.get(id) != operation || target != socket) return;
                     if (!target.send(encrypted)) {
@@ -322,7 +366,7 @@ public final class RemoteLink {
                         android.util.Log.d("CodexRemotePreview", "发送 " + method);
                     }
                 });
-            } catch (PayloadTooLarge problem) {
+            } catch (WirePayload.TooLarge problem) {
                 main.post(() -> failUnsent(id, operation, "文字与附件合计超过单次发送上限，请减少内容后重试。"));
             } catch (Exception problem) {
                 main.post(() -> failUnsent(id, operation, "无法加密或发送这项操作。"));
@@ -352,13 +396,17 @@ public final class RemoteLink {
     private void detach(String error) {
         main.removeCallbacks(retry);
         main.removeCallbacks(handshake);
-        main.removeCallbacks(foregroundProbe);
+        main.removeCallbacks(probeTimeout);
+        main.removeCallbacks(heartbeat);
         WebSocket previous = socket;
         socket = null;
         ready = false;
         lanProofSent = false;
         relayHeartbeat = false;
-        awaitingProbe = false;
+        gzip = false;
+        probeStarted = -1;
+        if (roundTrip >= 0) listener.onRoundTrip(-1);
+        roundTrip = -1;
         lastFrameAt = 0;
         if (previous != null) previous.cancel();
         failPending(error);
@@ -386,13 +434,12 @@ public final class RemoteLink {
         listener.onState(state, detail);
     }
 
-    static String seal(JSONObject frame, byte[] key) throws Exception {
-        byte[] plain = frame.toString().replace("\\/", "/").getBytes(StandardCharsets.UTF_8);
-        if (plain.length > 680_000) throw new PayloadTooLarge();
+    static String seal(JSONObject frame, SecretKeySpec key, boolean gzip) throws Exception {
+        byte[] plain = WirePayload.encode(frame, gzip);
         byte[] iv = new byte[12];
         RANDOM.nextBytes(iv);
-        Cipher cipher = Cipher.getInstance(ALGORITHM);
-        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+        Cipher cipher = CIPHERS.get();
+        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));
         byte[] encrypted = cipher.doFinal(plain);
         byte[] envelope = new byte[12 + encrypted.length];
         System.arraycopy(iv, 0, envelope, 0, 12);
@@ -400,14 +447,12 @@ public final class RemoteLink {
         return "{\"sealed\":\"" + Base64.encodeToString(envelope, Base64.NO_WRAP) + "\"}";
     }
 
-    private static final class PayloadTooLarge extends Exception {}
-
-    static JSONObject unseal(JSONObject frame, byte[] key) throws Exception {
+    static JSONObject unseal(JSONObject frame, SecretKeySpec key) throws Exception {
         byte[] envelope = Base64.decode(frame.getString("sealed"), Base64.NO_WRAP);
-        if (envelope.length < 29) throw new IllegalArgumentException("Truncated envelope");
-        Cipher cipher = Cipher.getInstance(ALGORITHM);
-        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, envelope, 0, 12));
+        if (envelope.length < 29 || envelope.length > WirePayload.MAX_PLAIN_BYTES + 28) throw new IllegalArgumentException("Invalid envelope size");
+        Cipher cipher = CIPHERS.get();
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, envelope, 0, 12));
         byte[] body = cipher.doFinal(envelope, 12, envelope.length - 12);
-        return new JSONObject(new String(body, StandardCharsets.UTF_8));
+        return WirePayload.decode(body);
     }
 }

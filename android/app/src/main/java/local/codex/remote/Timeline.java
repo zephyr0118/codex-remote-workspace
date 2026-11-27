@@ -567,6 +567,16 @@ public final class Timeline {
             plan.changed = ++revision;
             return plan;
         }
+        String contribution = method.equals("item/mcpToolCall/progress")
+            ? Json.string(params, "message") + "\n" : Json.string(params, "delta");
+        return appendDelta(method, turnId, Json.string(params, "itemId"), contribution, params.optInt("summaryIndex", 0));
+    }
+
+    public boolean acceptDelta(String method, String turnId, String itemId, String contribution, int summaryIndex) {
+        return appendDelta(method, turnId, itemId, contribution, summaryIndex) != null;
+    }
+
+    private Item appendDelta(String method, String turnId, String itemId, String contribution, int summaryIndex) {
         String type = switch (method) {
             case "item/agentMessage/delta" -> "agentMessage";
             case "item/reasoning/summaryTextDelta" -> "reasoning";
@@ -576,7 +586,6 @@ public final class Timeline {
             case "item/mcpToolCall/progress" -> "mcpToolCall";
             default -> "";
         };
-        String itemId = Json.string(params, "itemId");
         if (type.isEmpty() || itemId.isEmpty()) return null;
         Item item = items.get(itemId);
         if (item == null) {
@@ -586,12 +595,9 @@ public final class Timeline {
         }
         if (item.settled) return null;
         if (method.equals("item/reasoning/summaryTextDelta")) {
-            int section = params.optInt("summaryIndex", 0);
-            if (section > item.summarizedPart && item.summarizedPart >= 0 && item.text.length() > 0) item.append("\n\n");
-            item.summarizedPart = Math.max(section, item.summarizedPart);
+            if (summaryIndex > item.summarizedPart && item.summarizedPart >= 0 && item.text.length() > 0) item.append("\n\n");
+            item.summarizedPart = Math.max(summaryIndex, item.summarizedPart);
         }
-        String contribution = method.equals("item/mcpToolCall/progress")
-            ? Json.string(params, "message") + "\n" : Json.string(params, "delta");
         item.append(contribution);
         item.changed = ++revision;
         return item;

@@ -595,7 +595,7 @@ export async function execute(method, raw, commandId, rpc, uploads) {
     return rpc(method, { ...params, cwd });
   }
   if (method === "turn/start") {
-    const params = select(raw, { ...thread, model: name, effort }, ["threadId"]);
+    const params = select(raw, { ...thread, model: name, effort, serviceTier: either("default", "priority", "fast") }, ["threadId"]);
     const parsed = input(raw.input, true, Boolean(uploads));
     params.clientUserMessageId = commandId;
     const result = await rpc("thread/read", { threadId: params.threadId, includeTurns: false });

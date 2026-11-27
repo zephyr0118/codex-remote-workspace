@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
+import { gzipSync, gunzipSync } from "node:zlib";
 
 export const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 export const plainLimit = 680_000;
@@ -21,9 +22,16 @@ export function decodeKey(value) {
   return key;
 }
 
-export function seal(key, message) {
-  const plain = Buffer.from(JSON.stringify(message));
+export function seal(key, message, compression = false) {
+  let plain = Buffer.from(JSON.stringify(message));
   if (plain.length > plainLimit) throw new Error("内容超过单次传输上限");
+  if (compression && plain.length > 4096) {
+    const data = gzipSync(plain, { level: 1 }).toString("base64");
+    // Keep result IDs readable after decryption for other paired devices using older clients.
+    const header = message.type === "result" ? { type: "result", id: message.id, ok: message.ok } : {};
+    const packed = Buffer.from(JSON.stringify({ ...header, gzip: data }));
+    if (packed.length < plain.length) plain = packed;
+  }
   const nonce = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   return JSON.stringify({ sealed: Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]).toString("base64") });
@@ -39,7 +47,14 @@ export function unseal(key, sealed) {
   cipher.setAuthTag(frame.subarray(-16));
   const plain = Buffer.concat([cipher.update(frame.subarray(12, -16)), cipher.final()]);
   if (plain.length > plainLimit) throw new Error("加密内容过大");
-  return JSON.parse(plain.toString("utf8"));
+  const frameData = JSON.parse(plain.toString("utf8"));
+  if (typeof frameData?.gzip !== "string") return frameData;
+  const decoded = gunzipSync(Buffer.from(frameData.gzip, "base64"), { maxOutputLength: plainLimit });
+  const message = JSON.parse(decoded.toString("utf8"));
+  if (frameData.type === "result" && (message?.type !== "result" || message.id !== frameData.id || message.ok !== frameData.ok)) {
+    throw new Error("压缩回执格式无效");
+  }
+  return message;
 }
 
 function privateIpv4(host) {
@@ -186,12 +201,12 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
 
   start();
   return {
-    deliver(message) {
+    deliver(message, { gzip = false } = {}) {
       const attempt = active;
       // A request can arrive before the relay's presence update reaches this socket.
       if (attempt?.ready && (attempt.peer || message.type === "result") && attempt.socket.readyState === WebSocket.OPEN) {
         if (attempt.socket.bufferedAmount > 1_000_000) retire(attempt, 4008, "Stream recovery required");
-        else try { attempt.socket.send(seal(key, message)); return true; } catch {}
+        else try { attempt.socket.send(seal(key, message, gzip)); return true; } catch {}
       }
       return false;
     },

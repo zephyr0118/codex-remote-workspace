@@ -21,6 +21,7 @@ data class ConnectionState(
     val detail: String = "",
     val endpoint: String? = null,
     val lanMode: Boolean = false,
+    val rttMs: Long? = null,
 )
 
 data class SynchronizationState(val epoch: String = "", val sequence: Long = 0, val ready: Boolean = false)
@@ -37,8 +38,40 @@ data class CatalogState(
     val error: String = "",
 )
 
-data class RemoteEvent(val method: String, val epoch: String, val sequence: Long, val frame: JsonSnapshot) {
-    fun params(): JSONObject = frame.toJson().optJSONObject("params") ?: JSONObject()
+sealed interface RemoteEvent {
+    val method: String
+    val epoch: String
+    val sequence: Long
+}
+
+data class ControlEvent(
+    override val method: String,
+    override val epoch: String,
+    override val sequence: Long,
+    private val payload: JsonSnapshot,
+) : RemoteEvent {
+    fun params(): JSONObject = payload.toJson()
+}
+
+data class DeltaEvent(
+    override val method: String,
+    override val epoch: String,
+    override val sequence: Long,
+    val threadId: String,
+    val turnId: String,
+    val itemId: String,
+    val delta: String,
+    val summaryIndex: Int,
+) : RemoteEvent
+
+private val deltaMethods = setOf("item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+    "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta")
+
+internal fun remoteEvent(method: String, epoch: String, sequence: Long, params: JSONObject): RemoteEvent {
+    fun string(key: String) = (params.opt(key) as? String).orEmpty()
+    return if (method in deltaMethods) DeltaEvent(method, epoch, sequence, string("threadId"), string("turnId"),
+        string("itemId"), string("delta"), params.optInt("summaryIndex"))
+    else ControlEvent(method, epoch, sequence, JsonSnapshot.capture(params))
 }
 
 /** A defensive copy suitable for sharing with independent UI collectors. */
@@ -117,13 +150,18 @@ class RemoteRepository private constructor(private val application: Context) : R
             syncState.value = syncState.value.copy(ready = false)
             catalogState.value = catalogState.value.copy(verified = false)
         }
-        connectionState.value = ConnectionState(state, detail, current?.endpoint(), current?.isLanEndpoint() == true)
+        connectionState.value = ConnectionState(state, detail, current?.endpoint(), current?.isLanEndpoint() == true,
+            connectionState.value.rttMs)
         sessionCoordinator?.onState(state, detail)
     }
 
     override fun onEvent(event: JSONObject) {
         // The session coordinator reconciles bridge restarts, gaps, and replay before publishing.
         sessionCoordinator?.onEvent(event)
+    }
+
+    override fun onRoundTrip(milliseconds: Long) {
+        connectionState.value = connectionState.value.copy(rttMs = milliseconds.takeIf { it >= 0 })
     }
 
     @MainThread
@@ -175,7 +213,7 @@ class RemoteRepository private constructor(private val application: Context) : R
         val current = syncState.value
         if (sequence > current.sequence) syncState.value = current.copy(sequence = sequence)
         if (acceptedEvents.subscriptionCount.value > 0) {
-            acceptedEvents.tryEmit(RemoteEvent(method, epoch, sequence, JsonSnapshot.capture(frame)))
+            acceptedEvents.tryEmit(remoteEvent(method, epoch, sequence, frame.optJSONObject("params") ?: JSONObject()))
         }
     }
 

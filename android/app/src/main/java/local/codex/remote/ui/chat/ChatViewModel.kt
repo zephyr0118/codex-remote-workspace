@@ -32,6 +32,8 @@ import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
+import local.codex.remote.data.model.DiffDocument
+import local.codex.remote.data.model.diffDocument
 import local.codex.remote.data.model.HistoryUiState
 import local.codex.remote.data.model.MediaPreviewUiState
 import local.codex.remote.data.model.ModelEffortUiState
@@ -43,6 +45,7 @@ import local.codex.remote.data.model.PendingRequestUiState
 import local.codex.remote.data.model.PreparedAttachment
 import local.codex.remote.data.model.QueueUiState
 import local.codex.remote.data.model.QueuedItemUiState
+import local.codex.remote.data.model.ResponseSpeed
 import local.codex.remote.data.model.SessionAttachments
 import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionTab
@@ -54,6 +57,8 @@ import local.codex.remote.data.model.discardSnapshots
 import local.codex.remote.data.model.sessionTextInput
 import local.codex.remote.data.model.sessionTurnInput
 import local.codex.remote.data.remote.RemoteEvent
+import local.codex.remote.data.remote.ControlEvent
+import local.codex.remote.data.remote.DeltaEvent
 import local.codex.remote.data.remote.RemoteException
 import local.codex.remote.data.remote.RemoteRepository
 import org.json.JSONArray
@@ -89,6 +94,8 @@ class ChatViewModel(
     private var generation = 0
     private var historyJob: Job? = null
     private var renderJob: Job? = null
+    private var diffJob: Job? = null
+    private var diffSource: DiffSource? = null
     private var queueJob: Job? = null
     private var queueActionJob: Job? = null
     private var modelJob: Job? = null
@@ -124,8 +131,10 @@ class ChatViewModel(
                     seenSequence = 0
                 }
                 val methods = capabilities.methods
+                val features = capabilities.features?.toJson()
                 mutableState.update { state -> state.copy(connection = connection, ready = status.ready, methods = methods,
-                    attachmentLimits = attachmentLimits(capabilities.features?.toJson(), methods),
+                    attachmentLimits = attachmentLimits(features, methods),
+                    speedControl = features?.optBoolean("serviceTiers") == true,
                     composer = state.composer.copy(canQueue = canQueue(state.composer.attachments, methods))) }
                 if (status.ready && (!previous.ready || pairingReset || openedEpoch != status.epoch ||
                         !previous.history.loaded && historyJob?.isActive != true)) {
@@ -157,7 +166,9 @@ class ChatViewModel(
     }
 
     fun quote(text: String) { editComposer { it.copy(quote = text.trim().take(600)) } }
-    fun selectModel(model: String, effort: String) { editComposer { it.copy(model = model, effort = effort) } }
+    fun selectModel(model: String, effort: String, speed: ResponseSpeed = ResponseSpeed.DESKTOP) {
+        editComposer { it.copy(model = model, effort = effort, speed = speed) }
+    }
     fun replaceAttachments(attachments: List<AttachmentUiState>) { editComposer { it.copy(attachments = attachments.toList()) } }
     fun setUploadProgress(progress: UploadProgress?) { editComposer { it.copy(upload = progress) } }
     fun clearActionError() { mutableState.update { it.copy(actionError = "") } }
@@ -387,7 +398,14 @@ class ChatViewModel(
             if (seenSequence > 0 && event.sequence > seenSequence + 1) refresh()
             seenSequence = event.sequence
         }
-        val params = event.params()
+        if (event is DeltaEvent) {
+            if (event.threadId == threadId && timeline.acceptDelta(event.method, event.turnId, event.itemId, event.delta, event.summaryIndex)) {
+                scheduleTimeline()
+                cacheChanged()
+            }
+            return
+        }
+        val params = (event as ControlEvent).params()
         if (Json.string(params, "threadId") != threadId) return
         when (event.method) {
             "thread/status/changed" -> threadStatus = Json.string(params.optJSONObject("status"), "type")
@@ -425,11 +443,33 @@ class ChatViewModel(
 
     private fun publishTimeline(loaded: Boolean? = null, error: String? = null) {
         val view = timeline.view()
+        updateDiff(view)
         mutableState.update { state ->
             state.copy(rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
                 latestStatus = view.latestStatus(), diff = view.diff(), latestRequestTokens = view.latestRequestTokens(),
                 contextWindow = view.contextWindow(), history = state.history.copy(loaded = loaded ?: state.history.loaded,
                     canLoadEarlier = history.canLoadEarlier, hasGap = history.hasGap, error = error ?: state.history.error))
+        }
+    }
+
+    private data class DiffSource(val turn: String, val patch: String, val files: List<Timeline.RenderRow>)
+
+    private fun updateDiff(view: Timeline.View) {
+        val fallback = if (view.diff().isNotBlank()) emptyList() else view.rows().filter {
+            it.type() == "fileChange" && (view.latestTurn().isEmpty() || it.turnId() == view.latestTurn())
+        }
+        val source = DiffSource(view.latestTurn(), view.diff(), fallback)
+        val previous = diffSource
+        if (source == previous) return
+        diffSource = source
+        diffJob?.cancel()
+        if (source.turn != previous?.turn || (source.patch.isBlank() && source.files.isEmpty())) {
+            mutableState.update { it.copy(diffDocument = DiffDocument("", emptyList())) }
+        }
+        if (source.patch.isBlank() && source.files.isEmpty()) return
+        diffJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.Default) { diffDocument(source.patch, source.files) }
+            if (diffSource == source) mutableState.update { it.copy(diffDocument = result) }
         }
     }
 
@@ -595,8 +635,12 @@ class ChatViewModel(
                             val effort = Json.string(option, "reasoningEffort")
                             if (effort.isEmpty()) null else ModelEffortUiState(effort, Json.string(option, "description"))
                         }.distinctBy { it.id }
+                        val fast = Json.rows(row.optJSONArray("serviceTiers")).firstOrNull {
+                            Json.string(it, "id") in setOf("priority", "fast")
+                        }
                         models.putIfAbsent(id, ModelOptionUiState(id, Json.first(Json.string(row, "displayName"), id),
-                            Json.string(row, "description"), Json.string(row, "defaultReasoningEffort"), efforts, row.optBoolean("isDefault")))
+                            Json.string(row, "description"), Json.string(row, "defaultReasoningEffort"), efforts, row.optBoolean("isDefault"),
+                            fast?.let { Json.string(it, "id") }, Json.string(fast, "description"), row.has("serviceTiers")))
                     }
                     cursor = Json.string(result, "nextCursor")
                     if (cursor.isEmpty()) break
@@ -634,6 +678,20 @@ class ChatViewModel(
             errorMessage("当前会话不支持这种发送方式。")
             return
         }
+        val modelSettings = original ?: composer
+        val serviceTier = if (mode == SendMode.START) {
+            val state = uiState.value
+            when (modelSettings.speed) {
+                ResponseSpeed.DESKTOP -> null
+                ResponseSpeed.STANDARD -> "default"
+                ResponseSpeed.FAST -> state.models.items.firstOrNull { it.id == modelSettings.model }?.fastTier
+            }.also { tier ->
+                if (modelSettings.speed != ResponseSpeed.DESKTOP && (!state.speedControl || tier == null)) {
+                    errorMessage("当前桌面连接或模型无法使用此速度设置，请重新选择。")
+                    return
+                }
+            }
+        } else null
         val limits = uiState.value.attachmentLimits
         val staged = selected.mapNotNull { item -> item.snapshot?.let { AttachmentTransfer.Part(item.state.name, it, item.bytes) } }
         if (selected.size > limits.maxCount || selected.filter { it.snapshot == null }.sumOf { it.bytes } > limits.maxInlineBytes ||
@@ -665,10 +723,11 @@ class ChatViewModel(
                     else -> Json.of("threadId", threadId, "input", input, "clientUserMessageId", clientId)
                 }
                 if (mode == SendMode.STEER) args.put("expectedTurnId", active)
-                if (mode == SendMode.START && original != null && original.model.isNotEmpty()) {
-                    args.put("model", original.model)
-                    if (original.effort.isNotEmpty()) args.put("effort", original.effort)
+                if (mode == SendMode.START && modelSettings.model.isNotEmpty()) {
+                    args.put("model", modelSettings.model)
+                    if (modelSettings.effort.isNotEmpty()) args.put("effort", modelSettings.effort)
                 }
+                if (serviceTier != null) args.put("serviceTier", serviceTier)
                 setUploadProgress(null)
                 val revision = timeline.revision()
                 val response = repository.call(method, args)

@@ -6,13 +6,13 @@ import local.codex.remote.Timeline
 import local.codex.remote.ui.chat.ConversationEntry
 import local.codex.remote.ui.chat.ConversationListItem
 import local.codex.remote.ui.chat.MarkdownRequest
-import local.codex.remote.ui.chat.PatchLine
+import local.codex.remote.data.model.PatchLine
 import local.codex.remote.ui.chat.PreparedReply
 import local.codex.remote.ui.chat.ReplyMarkdownCache
 import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
-import local.codex.remote.ui.chat.parseDiff
+import local.codex.remote.data.model.parseDiff
 import local.codex.remote.ui.components.MarkdownBlock
 import local.codex.remote.ui.components.MarkdownInline
 import local.codex.remote.ui.components.StreamingMarkdownDocument

@@ -39,6 +39,7 @@ const (
 	maxWireBytes    = 8 << 20
 	maxQueueBytes   = 16 << 20
 	maxQueueEntries = 512
+	maxPhones       = 4
 )
 
 var (
@@ -66,7 +67,9 @@ func (r role) String() string {
 
 type relay struct {
 	mu               sync.Mutex
-	peer             [2]*socket
+	desktopConn      *socket
+	phones           map[*socket]struct{}
+	allowMultiPhone  bool
 	sockets          map[*socket]struct{}
 	closing          bool
 	tokens           [2][sha256.Size]byte
@@ -79,11 +82,13 @@ type relay struct {
 
 func newRelay(desktopToken, phoneToken [sha256.Size]byte) *relay {
 	return &relay{
-		tokens:       [2][sha256.Size]byte{desktopToken, phoneToken},
-		sockets:      make(map[*socket]struct{}),
-		handshakes:   make(chan struct{}, 8),
-		queueEntries: maxQueueEntries,
-		logger:       slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+		tokens:          [2][sha256.Size]byte{desktopToken, phoneToken},
+		sockets:         make(map[*socket]struct{}),
+		phones:          make(map[*socket]struct{}),
+		allowMultiPhone: true,
+		handshakes:      make(chan struct{}, 8),
+		queueEntries:    maxQueueEntries,
+		logger:          slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		upgrader: websocket.Upgrader{
 			HandshakeTimeout: authTimeout,
 			CheckOrigin: func(r *http.Request) bool {
@@ -101,7 +106,7 @@ type socket struct {
 	done          chan struct{}
 	once          sync.Once
 	out           chan []byte
-	presence      chan bool
+	presence      chan int
 	appPong       chan struct{}
 	outMu         sync.Mutex
 	outBytes      int
@@ -115,7 +120,7 @@ type socket struct {
 func (h *relay) newSocket(role role, conn *websocket.Conn) *socket {
 	return &socket{
 		role: role, conn: conn, done: make(chan struct{}), logger: h.logger,
-		out: make(chan []byte, h.queueEntries), presence: make(chan bool, 1), appPong: make(chan struct{}, 1),
+		out: make(chan []byte, h.queueEntries), presence: make(chan int, 1), appPong: make(chan struct{}, 1),
 	}
 }
 
@@ -160,13 +165,13 @@ func (s *socket) enqueue(data []byte) bool {
 	}
 }
 
-func (s *socket) updatePresence(online bool) {
+func (s *socket) updatePresence(count int) {
 	// The hub serializes presence changes, so it is safe to replace an older update.
 	select {
 	case <-s.presence:
 	default:
 	}
-	s.presence <- online
+	s.presence <- count
 }
 
 func (s *socket) write(data []byte) error {
@@ -174,14 +179,17 @@ func (s *socket) write(data []byte) error {
 	return s.conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func presenceFrame(online bool) []byte {
-	if online {
+func (h *relay) presenceFrame(which role, count int) []byte {
+	if which == desktop && h.allowMultiPhone {
+		return []byte(fmt.Sprintf(`{"type":"peer","online":%t,"count":%d}`, count > 0, count))
+	}
+	if count > 0 {
 		return onlineMessage
 	}
 	return offlineMessage
 }
 
-func (s *socket) writeLoop() {
+func (s *socket) writeLoop(h *relay) {
 	tick := time.NewTicker(pingInterval)
 	defer tick.Stop()
 	defer s.close(websocket.CloseGoingAway, "connection closed")
@@ -197,8 +205,8 @@ func (s *socket) writeLoop() {
 			if err != nil {
 				return
 			}
-		case online := <-s.presence:
-			if s.write(presenceFrame(online)) != nil {
+		case count := <-s.presence:
+			if s.write(h.presenceFrame(s.role, count)) != nil {
 				return
 			}
 		case <-s.appPong:
@@ -236,7 +244,8 @@ func (h *relay) shutdown() {
 	for s := range h.sockets {
 		sockets = append(sockets, s)
 	}
-	h.peer = [2]*socket{}
+	h.desktopConn = nil
+	clear(h.phones)
 	h.mu.Unlock()
 	var pending sync.WaitGroup
 	for _, s := range sockets {
@@ -245,64 +254,109 @@ func (h *relay) shutdown() {
 	pending.Wait()
 }
 
-func (h *relay) join(s *socket) (online, joined bool) {
+// join returns a WebSocket close code only when the authenticated peer cannot join.
+func (h *relay) join(s *socket) (count, closeCode int) {
 	h.mu.Lock()
 	if h.closing {
 		h.mu.Unlock()
-		return false, false
+		return 0, websocket.CloseGoingAway
 	}
-	previous := h.peer[s.role]
-	other := h.peer[1-s.role]
-	h.peer[s.role] = s
-	if previous == nil && other != nil {
-		other.updatePresence(true)
+	var previous *socket
+	if s.role == desktop {
+		previous = h.desktopConn
+		h.desktopConn = s
+		count = len(h.phones)
+		if previous == nil {
+			for mobile := range h.phones {
+				mobile.updatePresence(1)
+			}
+		}
+	} else {
+		before := len(h.phones)
+		if h.allowMultiPhone && before >= maxPhones {
+			h.mu.Unlock()
+			return 0, websocket.CloseTryAgainLater
+		}
+		if !h.allowMultiPhone {
+			for mobile := range h.phones {
+				previous = mobile
+				delete(h.phones, mobile)
+			}
+		}
+		h.phones[s] = struct{}{}
+		if h.desktopConn != nil {
+			count = 1
+			if before != len(h.phones) {
+				h.desktopConn.updatePresence(len(h.phones))
+			}
+		}
 	}
 	h.mu.Unlock()
 	if previous != nil {
 		previous.close(websocket.CloseGoingAway, "connection replaced")
 	}
-	return other != nil, true
+	return count, 0
 }
 
 func (h *relay) leave(s *socket) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.peer[s.role] != s {
+	if s.role == desktop {
+		if h.desktopConn == s {
+			h.desktopConn = nil
+			for mobile := range h.phones {
+				mobile.updatePresence(0)
+			}
+		}
 		return
 	}
-	h.peer[s.role] = nil
-	if other := h.peer[1-s.role]; other != nil {
-		other.updatePresence(false)
+	if _, active := h.phones[s]; active {
+		delete(h.phones, s)
+		if h.desktopConn != nil {
+			h.desktopConn.updatePresence(len(h.phones))
+		}
 	}
 }
 
 func (h *relay) forward(source *socket, data []byte) {
 	h.mu.Lock()
-	if h.peer[source.role] != source {
+	var destinations [maxPhones]*socket
+	count := 0
+	if source.role == desktop && h.desktopConn == source {
+		for mobile := range h.phones {
+			destinations[count] = mobile
+			count++
+		}
+	} else if _, active := h.phones[source]; active {
+		if h.desktopConn != nil {
+			destinations[0] = h.desktopConn
+			count = 1
+		}
+	} else {
 		h.mu.Unlock()
 		return
 	}
-	dest := h.peer[1-source.role]
-	if dest != nil && dest.enqueue(data) {
-		source.forwarded.Add(1)
-		h.mu.Unlock()
-		return
+	var busy [maxPhones]*socket
+	failures := 0
+	for _, dest := range destinations[:count] {
+		if dest.enqueue(data) {
+			source.forwarded.Add(1)
+		} else {
+			busy[failures] = dest
+			failures++
+		}
 	}
 	h.mu.Unlock()
-	if dest == nil {
-		if !source.enqueue(peerOffline) {
-			source.close(websocket.CloseTryAgainLater, "sending queue full")
-		}
-		return
-	}
-	if !source.enqueue(peerBusy) {
+	if count == 0 && !source.enqueue(peerOffline) || count > 0 && failures == count && !source.enqueue(peerBusy) {
 		source.close(websocket.CloseTryAgainLater, "sending queue full")
 	}
-	// A dropped delta would leave stale UI. A slow peer reconnects and requests fresh state.
-	h.logger.Warn("receiving queue full", "role", dest.role.String(), "entry_limit", h.queueEntries,
-		"byte_limit", maxQueueBytes)
-	h.leave(dest)
-	dest.close(websocket.CloseTryAgainLater, "receiving queue full")
+	// A dropped delta would leave stale UI. Reconnect only the slow recipients.
+	for _, dest := range busy[:failures] {
+		h.logger.Warn("receiving queue full", "role", dest.role.String(), "entry_limit", h.queueEntries,
+			"byte_limit", maxQueueBytes)
+		h.leave(dest)
+		dest.close(websocket.CloseTryAgainLater, "receiving queue full")
+	}
 }
 
 func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) {
@@ -346,18 +400,22 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	if s.write(readyMessage) != nil {
 		return
 	}
-	initialPresence, joined := h.join(s)
-	if !joined {
-		s.close(websocket.CloseGoingAway, "relay stopping")
+	initialPresence, closeCode := h.join(s)
+	switch closeCode {
+	case websocket.CloseGoingAway:
+		s.close(closeCode, "relay stopping")
+		return
+	case websocket.CloseTryAgainLater:
+		s.close(closeCode, "phone limit reached")
 		return
 	}
 	defer h.leave(s)
 	s.authenticated.Store(true)
 	h.logger.Info("connection opened", "role", which.String())
-	if s.write(presenceFrame(initialPresence)) != nil {
+	if s.write(h.presenceFrame(s.role, initialPresence)) != nil {
 		return
 	}
-	go s.writeLoop()
+	go s.writeLoop(h)
 	for {
 		frame, data, err := conn.ReadMessage()
 		if err != nil {
@@ -623,6 +681,13 @@ func (h *relay) configure() error {
 			return errors.New("RELAY_REQUIRE_CHALLENGE must be a boolean")
 		}
 		h.requireChallenge = required
+	}
+	if value := os.Getenv("RELAY_ALLOW_MULTI_PHONE"); value != "" {
+		allow, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("RELAY_ALLOW_MULTI_PHONE must be a boolean")
+		}
+		h.allowMultiPhone = allow
 	}
 	return nil
 }

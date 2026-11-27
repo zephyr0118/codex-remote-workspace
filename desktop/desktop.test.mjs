@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import "./bridge-logger.test.mjs";
 import "./workspace.test.mjs";
-import { pipeFrames, wireDesktop } from "./bridge.mjs";
+import { officialCodex, pipeFrames, wireDesktop } from "./bridge.mjs";
 import { createController } from "./controller.mjs";
 import { attachmentUploadLimits, documentAttachments, execute } from "./operations.mjs";
 import { connectRelay, decodeKey, seal, serviceUrl, unseal } from "./protocol.mjs";
@@ -443,6 +444,91 @@ test("stream sequencing and replay make reconnect deterministic", async () => {
   assert.equal(message.events[0].params.delta, "字");
   assert.equal((await bridge.request("remote/sync", { epoch: randomUUID(), after: 1 })).result.complete, false);
   bridge.controller.close();
+});
+
+test("speed selection reaches native new turns without accepting arbitrary tiers", async () => {
+  const bridge = fixture();
+  const threadId = randomUUID();
+  const input = [{ type: "text", text: "speed fixture" }];
+  try {
+    const { epoch, features } = (await bridge.request("remote/status")).result;
+    assert.equal(features.serviceTiers, true);
+    for (const serviceTier of ["default", "priority", "fast"]) {
+      assert.equal((await bridge.request("turn/start", { threadId, input, serviceTier }, epoch)).ok, true);
+      assert.equal(bridge.calls.findLast((call) => call.method === "turn/start").params.serviceTier, serviceTier);
+    }
+    assert.equal((await bridge.request("turn/start", { threadId, input }, epoch)).ok, true);
+    assert.equal("serviceTier" in bridge.calls.findLast((call) => call.method === "turn/start").params, false);
+    assert.equal((await bridge.request("turn/start", { threadId, input, serviceTier: "unavailable" }, epoch)).ok, false);
+  } finally { bridge.controller.close(); }
+});
+
+test("adjacent deltas are grouped without crossing item, part, turn, or completion boundaries", async () => {
+  const bridge = fixture();
+  const threadId = randomUUID();
+  const turnId = "one";
+  const delta = (text, overrides = {}) => bridge.controller.desktopOutput({
+    method: "item/reasoning/summaryTextDelta",
+    params: { threadId, turnId, itemId: "reason", summaryIndex: 0, delta: text, ...overrides },
+  });
+  try {
+    delta("first");
+    delta(" next");
+    delta("part", { summaryIndex: 1 });
+    delta("item", { itemId: "other" });
+    delta("turn", { turnId: "second" });
+    bridge.controller.desktopOutput({ method: "turn/completed", params: { threadId, turn: { id: turnId } } });
+    delta("tail");
+    const events = bridge.deliveries.filter((f) => f.type === "event");
+    assert.deepEqual(events.map((f) => f.params.delta ?? f.method), ["first next", "part", "item", "turn", "turn/completed"]);
+    assert.deepEqual(events.map((f) => f.seq), [1, 2, 3, 4, 5]);
+    const { epoch } = (await bridge.request("remote/status")).result;
+    const result = (await bridge.request("remote/sync", { epoch, after: 5 })).result;
+    assert.equal(result.events[0].params.delta, "tail");
+    assert.equal(result.latest, 6);
+  } finally { bridge.controller.close(); }
+});
+
+test("compressed frames retain the reply header for older peers and bound decompression", () => {
+  const key = randomBytes(32);
+  const reply = { type: "result", id: randomUUID(), ok: true, result: "文".repeat(6_000) };
+  const packed = JSON.parse(seal(key, reply, true)).sealed;
+  const raw = Buffer.from(packed, "base64");
+  const decipher = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+  decipher.setAuthTag(raw.subarray(-16));
+  const legacy = JSON.parse(Buffer.concat([decipher.update(raw.subarray(12, -16)), decipher.final()]));
+  assert.deepEqual({ type: legacy.type, id: legacy.id, ok: legacy.ok, packed: typeof legacy.gzip }, {
+    type: "result", id: reply.id, ok: true, packed: "string",
+  });
+  assert.equal(legacy.result, undefined);
+  const plain = JSON.parse(seal(key, reply)).sealed;
+  assert.ok(packed.length < plain.length / 2);
+  assert.deepEqual(unseal(key, plain), reply);
+  assert.deepEqual(unseal(key, packed), reply);
+  const oversized = gzipSync(Buffer.from(JSON.stringify({ text: "x".repeat(680_000) }))).toString("base64");
+  assert.throws(() => unseal(key, JSON.parse(seal(key, { gzip: oversized })).sealed), { code: "ERR_BUFFER_TOO_LARGE" });
+});
+
+test("native executable discovery honors explicit configuration, environment, Store and PATH in order", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-discovery-"));
+  try {
+    const configured = join(folder, "custom.exe");
+    const stored = join(folder, "store.exe");
+    const fallback = join(folder, "codex.exe");
+    for (const path of [configured, stored, fallback]) await writeFile(path, "");
+    const calls = [];
+    const run = (program, args) => {
+      calls.push(args);
+      return calls.length === 1 ? stored : fallback;
+    };
+    assert.equal(officialCodex(configured, { environment: { CODEX_REMOTE_OFFICIAL_PATH: fallback }, run }), configured);
+    assert.equal(officialCodex(undefined, { environment: { CODEX_REMOTE_OFFICIAL_PATH: fallback }, run }), fallback);
+    assert.equal(calls.length, 0);
+    assert.equal(officialCodex(undefined, { environment: {}, run }), stored);
+    assert.match(calls[0].at(-1), /OpenAI\.Codex\*/u);
+    assert.equal(officialCodex(undefined, { environment: {}, run: (program, args) => args.length > 1 ? "unavailable" : fallback }), fallback);
+    assert.throws(() => officialCodex(join(folder, "missing.exe"), { environment: {}, run }), { code: "codexPath" });
+  } finally { await rm(folder, { force: true, recursive: true }); }
 });
 
 test("arbitrary commands and local file selectors are outside the mobile interface", async () => {

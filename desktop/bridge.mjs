@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,20 +10,36 @@ import { connectRelay } from "./protocol.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
-export function officialCodex() {
-  const command = [
-    "$p=Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1",
-    "if (!$p -or !$p.InstallLocation) { exit 4 }",
-    "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
-    "Join-Path $p.InstallLocation 'app\\resources\\codex.exe'",
-  ].join("; ");
-  const executable = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
-    encoding: "utf8", timeout: 8000, windowsHide: true,
-  }).trim();
-  if (!/^[a-z]:\\.+\\OpenAI\.Codex_[^\\]+\\app\\resources\\codex\.exe$/iu.test(executable) || !existsSync(executable)) {
-    throw new Error("找不到当前已登记的 Codex 桌面程序");
+function usableCodex(path) {
+  return typeof path === "string" && isAbsolute(path) && /\.exe$/iu.test(path) &&
+    basename(path).toLowerCase() !== "codex-remote-launcher.exe" &&
+    statSync(path, { throwIfNoEntry: false })?.isFile();
+}
+
+export function officialCodex(configPath, { environment = process.env, run = execFileSync } = {}) {
+  for (const [source, specified] of [["codexPath", configPath], ["CODEX_REMOTE_OFFICIAL_PATH", environment.CODEX_REMOTE_OFFICIAL_PATH]]) {
+    if (specified === undefined || specified === "") continue;
+    if (usableCodex(specified)) return resolve(specified);
+    throw Object.assign(new Error("Configured Codex executable is invalid"), { code: source });
   }
-  return resolve(executable);
+  const args = { encoding: "utf8", timeout: 8000, windowsHide: true };
+  const command = String.raw`
+    [Console]::OutputEncoding=[Text.Encoding]::UTF8
+    Get-AppxPackage -Name OpenAI.Codex* | Sort-Object Version -Descending | ForEach-Object {
+      if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app\resources\codex.exe' }
+    }
+  `;
+  const searches = [
+    () => run(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], args),
+    () => run(join(environment.SystemRoot ?? "C:\\Windows", "System32", "where.exe"), ["codex.exe"], args),
+  ];
+  for (const search of searches) {
+    try {
+      const candidate = search().split(/\r?\n/u).map((line) => line.trim()).find(usableCodex);
+      if (candidate) return resolve(candidate);
+    } catch {}
+  }
+  throw new Error("找不到 Codex 桌面程序");
 }
 
 export function chooseProjectFolder(name, signal) {
@@ -269,7 +285,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
         if (!release) return;
       }
       controller = createController({
-        send, deliver: (message) => relay?.deliver(message), experimental: desktopExperimental, sidebarHome: codexHome,
+        send, deliver: (message, options) => relay?.deliver(message, options), experimental: desktopExperimental, sidebarHome: codexHome,
         workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
@@ -345,13 +361,13 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
 }
 
 function main() {
-  const real = officialCodex();
   const args = process.argv.slice(2);
   let config;
   try { config = JSON.parse(readFileSync(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json"), "utf8")); }
   catch (error) {
     if (error.code !== "ENOENT") process.stderr.write("Codex Remote bridge pairing settings are invalid.\n");
   }
+  const real = officialCodex(config?.codexPath);
   const previous = config?.chainPrevious;
   const chained = typeof previous === "string" && isAbsolute(previous) && /\.exe$/iu.test(previous)
     && basename(previous).toLowerCase() !== "codex-remote-launcher.exe" && existsSync(previous);

@@ -29,6 +29,7 @@ public final class ConnectionConfig {
     final RelayEndpoint target;
     final String token;
     final byte[] key;
+    final javax.crypto.spec.SecretKeySpec wireKey;
 
     public ConnectionConfig(String address, String token, String key) {
         this(address, token, key, false);
@@ -43,6 +44,7 @@ public final class ConnectionConfig {
         }
         this.key = decodeKey(key.trim());
         if (this.key.length != 32) throw new IllegalArgumentException("配对密钥必须是 32 字节。");
+        this.wireKey = new javax.crypto.spec.SecretKeySpec(this.key, "AES");
     }
 
     public String endpoint() {

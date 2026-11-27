@@ -27,7 +27,9 @@ const (
 )
 
 func testRelay() *relay {
-	return newRelay(sha256.Sum256([]byte(testDesktop)), sha256.Sum256([]byte(testPhone)))
+	h := newRelay(sha256.Sum256([]byte(testDesktop)), sha256.Sum256([]byte(testPhone)))
+	h.allowMultiPhone = false
+	return h
 }
 
 func connect(t testing.TB, server, side, token string) *websocket.Conn {
@@ -171,6 +173,65 @@ func TestRelayPreservesFramesAndPresence(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(t, pc, offlineMessage)
+}
+
+func TestMultiplePhonesSharePresenceAndFrames(t *testing.T) {
+	hub := newRelay(sha256.Sum256([]byte(testDesktop)), sha256.Sum256([]byte(testPhone)))
+	if !hub.allowMultiPhone {
+		t.Fatal("multi-phone mode should be enabled by default")
+	}
+	server := httptest.NewServer(router(hub, "", nil))
+	defer server.Close()
+	pc := connect(t, server.URL, "desktop", testDesktop)
+	receive(t, pc, readyMessage)
+	receive(t, pc, []byte(`{"type":"peer","online":false,"count":0}`))
+	mobiles := make([]*websocket.Conn, 0, maxPhones)
+	for i := range maxPhones {
+		mobile := connect(t, server.URL, "phone", testPhone)
+		receive(t, mobile, readyMessage)
+		receive(t, mobile, onlineMessage)
+		receive(t, pc, hub.presenceFrame(desktop, i+1))
+		mobiles = append(mobiles, mobile)
+	}
+	extra := connect(t, server.URL, "phone", testPhone)
+	receive(t, extra, readyMessage)
+	expectClose(t, extra, websocket.CloseTryAgainLater)
+	payload := sealed(200, false)
+	transmit(t, pc, payload)
+	for _, mobile := range mobiles {
+		receive(t, mobile, payload)
+		transmit(t, mobile, payload)
+		receive(t, pc, payload)
+	}
+	for i, mobile := range mobiles {
+		_ = mobile.Close()
+		receive(t, pc, hub.presenceFrame(desktop, len(mobiles)-i-1))
+	}
+}
+
+func TestSlowPhoneDoesNotInterruptOtherPhones(t *testing.T) {
+	hub := newRelay(sha256.Sum256([]byte(testDesktop)), sha256.Sum256([]byte(testPhone)))
+	hub.queueEntries = 1
+	pc, slow, healthy := hub.newSocket(desktop, nil), hub.newSocket(phone, nil), hub.newSocket(phone, nil)
+	hub.join(pc)
+	hub.join(slow)
+	hub.join(healthy)
+	if !slow.enqueue([]byte("queued")) {
+		t.Fatal("could not enqueue fixture")
+	}
+	first := []byte("first")
+	hub.forward(pc, first)
+	if data := <-healthy.out; !bytes.Equal(data, first) {
+		t.Fatal("healthy phone missed the first frame")
+	}
+	select {
+	case <-slow.done:
+	default:
+		t.Fatal("slow phone was not disconnected")
+	}
+	if len(pc.out) != 0 || <-pc.presence != 1 {
+		t.Fatal("desktop should still have one available phone")
+	}
 }
 
 func TestRoleTokenAndReplacement(t *testing.T) {
