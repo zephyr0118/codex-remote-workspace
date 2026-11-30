@@ -34,4 +34,4 @@ adb -s emulator-5566 shell 'am instrument -w -e fixtureProfile "V3 测试电脑"
 
 UI 矩阵使用单独的合成 Codex App Server 和隔离中转。在已选择的测试模拟器上运行 `node scripts/usb-preview.mjs --emulator-lan --chat-showcase`，从生成的合成配对档案连接。测试脚本只在档案名和合成会话名均匹配时写入未发送的测试草稿。
 
-`scripts/emulator-v3-benchmark.py --help` 提供性能重测参数。保持两次运行的设备、档案、字体、系统主题和主机负载一致，记录每轮原始帧样本。发布门槛及待验证项目见 [整改清单](V3_IMPLEMENTATION_TRACKER.md) 和 [测试报告](V3_TEST_REPORT.md)。
+`scripts/emulator-v3-benchmark.py --help` 提供性能重测参数。保持两次运行的设备、档案、字体、系统主题和主机负载一致，记录每轮原始帧样本。若测试会话已滚出首页，可用 `--fixture-chat` 和 `--search-query` 指定仍然可访问的同一合成会话。用 `--stream-samples 0` 或 `--cold-samples 0` 分开补测。脚本保留无耗时的启动日志，并在 `summary.json` 单列该轮。发布门槛及待验证项目见 [整改清单](V3_IMPLEMENTATION_TRACKER.md) 和 [测试报告](V3_TEST_REPORT.md)。

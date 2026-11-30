@@ -2,7 +2,7 @@
 
 工作基准为 `cbfbbc3dcdce747424bd68b9ee9f3f9dbd8233d2`，Android 1.3.2（12）。原规范及完整验收标准见 [V3 审查规范](../CODEX_REMOTE_MOBILE_AUDIT_V3.md)。
 
-C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态采用 OPEN、REPRODUCED、FIXED、VERIFIED、NOT_REPRODUCED、BLOCKED、NOT_RUN。每项独立标记，源码修复和验收通过分别记录。
+C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态采用 OPEN、REPRODUCED、FIXED、VERIFIED、NOT_REPRODUCED、BLOCKED、NOT_RUN。FIXED 表示描述中的源码改动已完成，通过范围以「验收」列为准。任务仍有明确的实现缺口时保留 OPEN 或 REPRODUCED。阶段提交、测试环境和截图索引见 [实施和测试报告](V3_TEST_REPORT.md)。
 
 | 阶段 | ID | 优先级 / 证据 | 状态 | 整改任务 | 当前源码入口 | 验收用例 | 实际证据 / 变更 | 验收 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -17,9 +17,9 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S1 | REL-09 | P0 / C | FIXED | 会话导出可能把截断文本作为完整内容输出 | `Timeline.java`、`ChatViewModel.kt`、`ChatExport.kt` | T19 | 区分快速导出与加载更多，逐项标明截断及未加载内容，附件仅导出元数据。导出纯文本回归通过。 | T19 渲染单测通过，80 页流程 NOT_RUN |
 | S1 | SEC-01 | P0 / R | FIXED | 对认证与远程控制建立明确威胁模型，不弱化现有加密 | `protocol.md`、`ConnectionConfig.java`、`EncryptedCache.java` | T02/T23 | 协议补充现有端到端加密、旧桥接兼容、授权及身份隔离边界。已有加密、TLS 地址筛选、路径限制回归通过。 | T02/T23 完整安全矩阵 NOT_RUN |
 | S2 | UI-01 | P1 / R | FIXED | 窄屏与键盘弹起时，输入栏被多种横排控件挤占 | `ChatComposer.kt`、`ChatScreen.kt` | T06/T20 | 同屏附件、文本与主发送，运行方式独立，停止迁到工具区。API 36 实测 320dp、1.5 倍字体与软键盘。 | T06 窄屏通过，运行中六附件与审批叠加仍待测 |
-| S2 | UI-02 | P1 / E | FIXED | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 离线和同步可编辑，发送控件说明禁用原因，回执等待及准备阶段有状态。 | T03 回执子例通过，T16 断网 UI 待测 |
+| S2 | UI-02 | P1 / E | FIXED | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 离线和同步可编辑，发送控件说明禁用原因，回执等待及准备阶段有状态。 | T03 回执、T16 飞行模式文字草稿通过 |
 | S2 | UI-03 | P1 / R | FIXED | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 共享全屏编辑、超限拒绝、收到回执后遵循原键盘偏好。AOSP 拉起软键盘并打开全屏编辑，原草稿可见。 | T06 AOSP 子例通过，多输入法 NOT_RUN |
-| S2 | UI-04 | P1 / C | FIXED | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 为每个标签和最近八个会话保存滚动与展开状态，Diff 按文件路径保留展开状态。 | T05/T14 NOT_RUN |
+| S2 | UI-04 | P1 / C | FIXED | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 为每个标签和最近八个会话保存滚动与展开状态，Diff 按文件路径保留展开状态。 | 模拟器三标签与对话阅读位置恢复通过，T05/T14 完整矩阵待测 |
 | S2 | UI-05 | P1 / R | FIXED | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 按输入来源暂停自动跟随，尾部信号随布局变化，在帧边界跟底。点击标题明确回到最新。 | T05 1000 delta 与录像 NOT_RUN |
 | S2 | UI-06 | P1 / C | FIXED | Markdown 首次解析期间显示空白，占位缺少内容反馈 | `ChatMessageList.kt`、`ReplyMarkdown.kt` | T05/T14 | 异步排版初始显示纯文本预览或接收提示，并保持消息锚点。 | T05/T14 大文本与异常语法矩阵 NOT_RUN |
 | S2 | UI-07 | P1 / E | FIXED | 富文本阅读能力：代码、数学、表格、可复制内容 | `MarkdownDocument.kt`、`MarkdownRenderer.kt`、`CodeReader.kt` | T14 | 全屏表格可复制已加载内容的 TSV，保留既有代码阅读器与源码回退。 | T14 大表和长代码矩阵 NOT_RUN |
@@ -35,33 +35,33 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S3 | PERF-05 | P1 / R | FIXED | 大代码块、高亮与 Diff 展开可能造成高布局成本 | `CodeReader.kt`、`DiffScreen.kt`、`CodeSyntax.kt` | T14/T21 | 超大代码保留全部文本，限制语法高亮成本并加末行定位与查找防抖。 | 5001 行和超长行单测通过，20k/100 文件 UI NOT_RUN |
 | S3 | PERF-06 | P1 / R | FIXED | 网络帧处理主线程积压与过高的消息大小边界 | `RemoteLink.java`、`protocol.mjs`、`main.go` | T08/T12/T23 | 手机接收按本身加密负载上限约束，后台解码，主线程有界批处理；积压后重连重放。 | 合法上限和拥塞 Android 压测 NOT_RUN |
 | S3 | PERF-07 | P1 / C | FIXED | 磁盘缓存写入失败不可见，内存 dirty 已清除 | `EncryptedCache.java`、`ChatViewModel.kt`、`DraftStore.java` | T18 | 写入失败保留 dirty，显示离线历史缓存失败提示，有限退避。旧写回执按会话 generation 丢弃。 | 磁盘满和 Keystore 故障矩阵 NOT_RUN |
-| S3 | PERF-08 | P1 / R | FIXED | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 单会话只允许一个缓存写入在途，后续变化合并到最新版本。快照仍在主线程构建。 | 10 分钟 trace NOT_RUN |
-| S3 | PERF-09 | P1 / C | FIXED | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 持久化每会话加密草稿已在 S1 落地，追加或粘贴超限不静默截断。总配额清理入口仍待实现。 | T16 重启文字通过，21+ 草稿 NOT_RUN |
+| S3 | PERF-08 | P1 / R | OPEN | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 单会话只允许一个缓存写入在途，后续变化合并到最新版本。快照仍在主线程构建。 | 10 分钟 trace NOT_RUN |
+| S3 | PERF-09 | P1 / C | OPEN | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 持久化每会话加密草稿已在 S1 落地，追加或粘贴超限不静默截断。总配额清理入口仍待实现。 | T16 重启文字通过，21+ 草稿 NOT_RUN |
 | S3 | PERF-10 | P1 / R | FIXED | 缩略图与附件内存、缓存生命周期 | `ChatMessageList.kt`、`SessionAttachments.kt`、`Timeline.java` | T14/T21 | 缩略图限定当前电脑和会话，后台去重串行解码，缓存预算计入源文本与位图。 | 100 张图片和低内存 NOT_RUN |
 | S3 | PERF-11 | P1 / E | FIXED | 分块附件传输效率与进度反馈 | `AttachmentUpload.java`、`ChatViewModel.kt`、`operations.mjs` | T08 | 保留断点续传和已有分块上限，上传显示基于确认字节的平均速度。32 MiB 模拟器至本机桥接文件已逐字节哈希对齐。 | T08 32 MiB 基础传输通过，弱网/公网吞吐 NOT_RUN |
 | S3 | PERF-12 | P1 / R | FIXED | 前后台、轮询、心跳和电量消耗 | `HomeScreen.kt`、`ChatMessageList.kt`、`MainActivity.kt` | T17/T21 | 思考和执行计时只按可见秒级显示刷新，前后台长时耗电策略尚未测量。 | 耗电/Doze NOT_RUN |
-| S3 | PERF-13 | P2 / E | REPRODUCED | 冷启动、包体与启动优化 | `MainActivity.kt`、`WorkspaceConnection.java`、`ConnectionConfig.java` | T01/T22 | 有同设备的冷启动和包体对照。S3 冷启动中位数回归，仍需详细冷启动剖析及真机重测。 | p50 7,458→10,242 ms，目标未达 |
+| S3 | PERF-13 | P2 / E | REPRODUCED | 冷启动、包体与启动优化 | `MainActivity.kt`、`WorkspaceConnection.java`、`ConnectionConfig.java` | T01/T22 | S3 冷启动中位数回归。交付包复测及基线各取 20 个有效首绘样本，交付包另有 1 次超时。仍需首屏可交互、暖启动及中档真机剖析。 | 交付包复测 p95 14,998→14,846 ms，门槛未达 |
 | S4 | UI-09 | P1 / E | FIXED | 会话首页信息密度和列表筛选 | `HomeScreen.kt`、`SessionRows.kt`、`HomeViewModel.kt` | T01/T16 | 首页显示当前电脑和连接状态，并在截断时提供搜索全部入口。 | 800 会话/空态完整矩阵 NOT_RUN |
 | S4 | UI-10 | P1 / R | FIXED | 目录折叠和首页列表恢复需要按电脑/过滤器保存 | `HomeScreen.kt`、`DashboardHost.kt` | T11/T20 | 按档案内的筛选和项目保留最近 12 个首页列表状态，临时搜索走独立列表。 | 目录重排、旋转矩阵 NOT_RUN |
 | S4 | UI-11 | P1 / E | FIXED | 全局搜索体验：结果数量、搜索范围与定位 | `GlobalSearchViewModel.kt`、`GlobalSearchScreen.kt`、`NavigationDrawer.kt` | T13 | 搜索显示目标电脑、命中数与 160 条上限，保留原片段高亮。模拟器在 B 电脑搜索 USB 命中原会话。 | 全局搜索基础流程通过，T13 压力 NOT_RUN |
 | S4 | UI-12 | P1 / C | FIXED | 全局搜索一侧失败导致另一侧有效结果一起丢失 | `GlobalSearchViewModel.kt` | T13 | 未归档和归档分别保存游标和报错，重试只查失败范围。循环游标测试通过。 | 双向超时 UI 故障注入 NOT_RUN |
 | S4 | UI-15 | P1 / E | FIXED | 会话活动、任务进度与错误定位 | `ActivityTimeline.kt`、`ChatMessageList.kt`、`ChatScreen.kt` | T09/T14 | 执行过程有可读失败标记，主对话可直接跳到活动中的失败条目。 | 十工具、失败与中断矩阵 NOT_RUN |
 | S4 | UI-16 | P1 / R | FIXED | Diff 页面大文件/长行及变更摘要的可读性 | `DiffScreen.kt`、`SessionDiff.kt`、`ChatViewModel.kt` | T14 | 本轮 Diff 摘要与路径过滤，保留单文件查看与原 Patch 复制。 | 100 文件、大行及 5000 行验证 NOT_RUN |
-| S4 | UI-17 | P1 / C | FIXED | 工作区浏览存在显式尺寸限制与分页导航缺口待核对 | `workspace.mjs`、`WorkspaceInspectorScreen.kt` | T15 | 文件翻页校验修订号，目录阻止循环游标。模拟器验证文件树、文本和 Git 未暂存状态。256 KiB 限制仍在。 | T15 基础通过，257 KiB 扩容未做 |
-| S4 | UI-20 | P1 / E | FIXED | 大屏、横屏、折叠屏与单手体验 | `DashboardHost.kt`、`ChatScreen.kt`、`PairingScreen.kt` | T20 | 宽屏双栏的左栏根据可用宽度重新分配。窄屏编辑骨架沿用 S2。 | 平板、折叠屏和分屏矩阵 NOT_RUN |
-| S4 | UI-21 | P2 / E | FIXED | 组织模型、推理强度、速度、队列、模板等高级功能 | `ChatComposer.kt`、`ChatPickerSheets.kt`、`ChatQueueSheet.kt` | T04/T06/T09 | 模型、推理和速度设置归一，明确桌面继承；模板先预览，再加入草稿。 | T18/T24 完整矩阵 NOT_RUN |
+| S4 | UI-17 | P1 / C | OPEN | 工作区浏览存在显式尺寸限制与分页导航缺口待核对 | `workspace.mjs`、`WorkspaceInspectorScreen.kt` | T15 | 文件翻页校验修订号，目录阻止循环游标。模拟器验证文件树、文本和 Git 未暂存状态。256 KiB 限制仍在。 | T15 基础通过，257 KiB 扩容未做 |
+| S4 | UI-20 | P1 / E | FIXED | 大屏、横屏、折叠屏与单手体验 | `DashboardHost.kt`、`HomeScreen.kt`、`ChatScreen.kt`、`PairingScreen.kt` | T20 | 宽屏双栏的左栏根据可用宽度重新分配。840dp、字体倍率 2.0 的截图复现首页状态裁切，`c6391a5` 修复后复拍。窄屏编辑骨架沿用 S2。 | 840dp 首页与打开会话通过，折叠屏、分屏及 TalkBack 完整矩阵 NOT_RUN |
+| S4 | UI-21 | P2 / E | FIXED | 组织模型、推理强度、速度、队列、模板等高级功能 | `ChatComposer.kt`、`ChatPickerSheets.kt`、`ChatQueueSheet.kt` | T04/T06/T09 | 模型、推理和速度统一，模板先预览再加入草稿。模拟器在同一合成桌面会话选择标准与 Fast，两轮均到达本地原生 App Server。 | 标准/Fast 合成链路通过，真实公网 T24 NOT_RUN |
 | S4 | CON-01 | P1 / R | FIXED | 心跳、网络切换和主备切换需覆盖实际掉线时序 | `RemoteLink.java`、`WorkspaceConnection.java` | T08/T16 | 健康备用链路回切需再次探测，待处理 RPC 时保持当前链路。模拟器飞行模式恢复后原草稿保持。 | T16 本机链路通过，公网主备矩阵 NOT_RUN |
 | S4 | CON-02 | P1 / E | FIXED | 同步完成度、目录/历史分页与缓存一致性 | `WorkspaceConnection.java`、`SessionHistory.kt`、`HomeViewModel.kt` | T12/T16 | 目录遇上限或循环游标注明只加载部分，缓存可注明最近验证时间。 | 200+ 轮和 800+ 会话矩阵 NOT_RUN |
 | S4 | CON-03 | P1 / R | FIXED | 桥接版本、Codex 原生能力和旧客户端的兼容性 | `controller.mjs`、`operations.mjs`、`RemoteRepository.kt` | T02/T22 | 原生方法明确不支持时当前手机隐藏该能力，同一语义保留旧桥接兼容。 | 旧版双向组合矩阵 NOT_RUN |
 | S4 | CON-04 | P1 / C | FIXED | 后台服务被系统杀死后不是自动恢复策略 | `BackgroundConnectionService.kt`、`MainActivity.kt` | T17 | 只有后台开关已启用才允许系统正常恢复前台服务，通知说明后台连接语义。 | 不同 Android 版本和 Doze NOT_RUN |
-| S4 | CON-05 | P1 / R | FIXED | 任务完成通知依赖实时流，重连/切账号需去重与补偿 | `WorkspaceAlerts.kt` | T09/T17 | 按电脑/epoch/会话/轮次持久记录有界的通知摘要指纹。窗口外补偿仍未覆盖。 | T17 锁屏、杀进程和回放矩阵 NOT_RUN |
+| S4 | CON-05 | P1 / R | OPEN | 任务完成通知依赖实时流，重连/切账号需去重与补偿 | `WorkspaceAlerts.kt` | T09/T17 | 按电脑/epoch/会话/轮次持久记录有界的通知摘要指纹。窗口外补偿仍未覆盖。 | T17 锁屏、杀进程和回放矩阵 NOT_RUN |
 | S4 | CON-06 | P1 / E | FIXED | 多设备同时操作的一致性与误操作防护 | `main.go`、`controller.mjs`、`ChatViewModel.kt` | T10 | 同一会话有发送正在确认时拒绝第二项并行写入，避免两请求同时通过桌面前置检查。 | Node 并发开始通过，两手机并行操作 NOT_RUN |
 | S4 | CON-07 | P1 / C | FIXED | 档案读取/解密失败被表现为没有档案 | `ConnectionConfig.java` | T18/T22 | 档案读取区分空、迁移待提交、密钥不可访问及损坏。原加密记录保留。 | Keystore 和密文故障注入 NOT_RUN |
 | S4 | SEC-02 | P1 / C | FIXED | 临时上传文件与导出 Markdown 以明文缓存，清理主要在后续使用时触发 | `SessionAttachments.kt`、`ChatExport.kt`、`EncryptedCache.java` | T07/T18/T19 | 启动后台清理私有缓存中过期阶段文件及分享副本，仍保留活跃引用保护和 FileProvider。 | 合成文件清理单测通过，进程中途退出矩阵 NOT_RUN |
 | S4 | SEC-03 | P1 / R | FIXED | 诊断日志、通知、屏幕及剪贴板隐私 | `WorkspaceAlerts.kt`、`bridge-logger.mjs`、`PairingScreen.kt` | T09/T19/T23 | 配对页阻止截图和最近任务预览，保留普通会话截图及脱敏诊断。 | 带假 secret 的设备端全面扫描 NOT_RUN |
-| S5 | ENG-01 | P1 / C | FIXED | Android 缺少真实 UI instrumentation、benchmark 和 CI 门禁 | `build.gradle` | T01–T24 | AndroidJUnitRunner 实际 UI 测试与遥测脚本已入库，CI 编译、单测、lint、Node、Go 和 Python 入口已入库。 | 本地 Android UI 2/2，GitHub CI、Macrobenchmark、真机矩阵 NOT_RUN |
+| S5 | ENG-01 | P1 / C | OPEN | Android 缺少真实 UI instrumentation、benchmark 和 CI 门禁 | `build.gradle` | T01–T24 | AndroidJUnitRunner 实际 UI 测试、遥测脚本和 CI 入口已入库。AndroidX Macrobenchmark 模块仍缺。 | 本地 Android UI 2/2，GitHub CI、真机矩阵 NOT_RUN |
 | S5 | ENG-02 | P1 / E | FIXED | 统一操作状态、错误与异步生命周期架构 | `DashboardHost.kt`、`ChatViewModel.kt`、`Timeline.java` | T03/T07/T11/T12 | 可靠发送记录、回放验证与连接作用域可独立追踪，保留原页面及桌面接口。 | Android 70 项单测，持续生命周期矩阵 NOT_RUN |
-| S5 | ENG-03 | P1 / E | FIXED | 数据协议契约、版本及类型安全 | `protocol.md`、`controller.mjs`、`operations.mjs` | T02/T12/T22/T23 | Android 和桌面共享第一版回放 JSON 合约，保留旧同步字段和未知字段兼容。 | Android 与 Node 共用 fixture 通过，其余消息类型与 Go 合约未扩齐 |
+| S5 | ENG-03 | P1 / E | OPEN | 数据协议契约、版本及类型安全 | `protocol.md`、`controller.mjs`、`operations.mjs` | T02/T12/T22/T23 | Android 和桌面共享第一版回放 JSON 合约，保留旧同步字段和未知字段兼容。 | Android 与 Node 共用 fixture 通过，其余消息类型与 Go 合约未扩齐 |
 | S5 | ENG-04 | P1 / E | FIXED | 构建可复现、签名和发布流程 | `build.gradle`、`README.md` | T01/T22 | 保留固定 SDK/Gradle，Debug 调试签名已校验，Unsigned Release 构建通过。升级说明已交付。 | Debug 覆盖安装成功，正式签名与真实迁移 NOT_RUN |
 | S5 | ENG-05 | P1 / E | FIXED | 故障观测与性能埋点需可复现、可脱敏 | `bridge-logger.mjs`、`bridge-status.mjs`、`RemoteLink.java` | T03/T12/T18/T21 | 采集 typed RPC 回执、真机模拟器帧统计、内存、冷启动和 Perfetto，提供脚本。 | T21 长时及跨端哈希关联未完成 |
 | S5 | ENG-06 | P2 / E | FIXED | 用户文档、可发现性与回归防止 | `user-guide.md`、`protocol.md` | T01/T16/T22 | 提供操作说明、测试安装与重跑、阶段报告及 59 项状态。 | 测试包和文档已产出，用户使用回访 NOT_RUN |

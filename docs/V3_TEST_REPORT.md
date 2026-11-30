@@ -1,5 +1,7 @@
 # V3 实施和测试报告
 
+阶段提交为 S0 `c416d92`、S1 `d9eb492`、S2 `f6e9a2a`、S3 `ac146f7`、S4 `6d92ded`、S5 `d323827`。后续复核和修正仍留在同一开发分支。
+
 ## S0 基线
 
 开发工作区 `codex/mobile-workspace-overhaul` 快进到 `cbfbbc3dcdce747424bd68b9ee9f3f9dbd8233d2`，与规范一致。基准源码和模拟器安装包的 Android 版本均为 1.3.2，versionCode 12，测试包名 `local.codex.remote.debug`。跟踪清单有 59 个审查任务，按 S1 到 S5 排序。
@@ -11,7 +13,7 @@
 | `go test -race -count=1 ./...`（relay） | 通过 |
 | `gradlew.bat -p android :app:assembleDebug :app:testDebugUnitTest` | APK 构建成功，58/58 单测通过 |
 | `gradlew.bat -p android :app:lintDebug` | 2 个错误，21 个警告，4 个提示。错误为 API 26 基础导航栏主题引用 API 27 属性，以及 `WorkspaceFolderSheet` 在组合内直接读取 `StateFlow.value` |
- | Android 模拟器 UI | API 36，1080×2400，420 dpi，字体倍率 1.0。通过隔离中转导入配对文件、进入合成会话、发送长回复、聚焦输入框 |
+| Android 模拟器 UI | API 36，1080×2400，420 dpi，字体倍率 1.0。通过隔离中转导入配对文件、进入合成会话、发送长回复、聚焦输入框 |
 
 ### 初次性能采样
 
@@ -55,9 +57,11 @@
 | API 36，320dp，字体 1.5，AOSP 软键盘 | `dumpsys input_method` 确认键盘显示。发送与附件按钮的可点击边界各为 126×126px，输入区宽 502px。截图 `320dp-font150-ime.png` |
 | 全屏编辑器 | 通过输入工具进入，原文字草稿可见，点击完成返回会话。截图 `expanded-editor.png` |
 
-上述模拟器截图和边界坐标保存在 `CodexRemoteBuild/v3-s2`。S0 的 `ime.png` 只捕获到输入焦点，基线软键盘截图在性能重测时重采。大字体全矩阵、多种中文输入法、六附件与审批叠加、互动无障碍及重负载滚动需继续验证。
+上述模拟器截图和边界坐标保存在 `CodexRemoteBuild/v3-s2`。S0 的 `ime.png` 只捕获到输入焦点，S2 软键盘截图用系统状态额外确认了键盘实际显示。大字体全矩阵、多种中文输入法、六附件与审批叠加、互动无障碍及重负载滚动需继续验证。
 
 追加模拟器结果。360dp、393dp、411dp 均采集了输入法交界和触控实际坐标，发送和附件均为 126×126px。发送合成长回复后可阅读终止文本，从中段切换执行过程和文件变更再返回，显示回到最新按钮。录制样例在 `stream-complete.png` 和 `restored-reading-position.png`。飞行模式下可继续输入，自动化对禁用按钮的层级断言需要补充实际点击验证。
+
+最终调试包复核「引用回复」。通过真实点击打开回复下方的引用操作，原会话输入区出现引用并获得焦点，键盘事件写入测试后续问题。引用可移除，未发出该草稿。截图为 `v3-delivery/quote-inline-input.png`。普通续问可直接在原会话输入区发送。
 
 ## S3 长对话性能
 
@@ -93,15 +97,19 @@
 
 S4 模拟器在两个隔离桌面档案之间切换，两个原会话同名。电脑 B 未出现电脑 A 的回执消息或草稿，切回 A 后文字草稿仍在。飞行模式下提示离线、草稿仍可见，点击发送后草稿保留，恢复网络后回到原会话。另实测全局搜索、文件树、读取 `src/Demo.kt` 和 Git 未暂存变更。截图见 `CodexRemoteBuild/v3-s4`。
 
+连续两轮在同一合成会话从手机将速度设为标准，再选择 GPT-6.2-Sol 的 Fast。两轮收到隔离 App Server 实际返回的对应模式结果。截图为 `v3-delivery/standard-speed.png` 和 `v3-delivery/fast-speed.png`。
+
+840dp 宽窗口、字体倍率 2.0 的初次截图发现首页状态文字被固定高度裁切。`c6391a5` 让顶栏按文字决定高度，状态文案优先显示。最终包以 1260×1050px、密度 240dpi 复拍。左侧标题以及「正在同步」「局域网」的状态词完整可读，长补充信息可省略。在左侧点开合成会话，右侧可见完整的会话名称、三标签、长回复末尾、附件和输入栏。折叠屏、横竖屏切换与 TalkBack 仍待测。
+
 ## S5 构建与验收包
 
 `scripts/verify-v3.ps1 -Offline` 在 Windows 本地跑通。Android 70/70 单测，Node 75/75，Python 2/2，Go 回归通过，lint 0 错误、24 警告、5 提示。已有 GitHub Actions 工作流，远端工作流未触发。共享 JSON 回放合约在 Android 和桌面均通过。
 
 使用 SDK 37、Java 20.0.1、Gradle 9.4.1、Node 25.7.0、Go 1.26.0、Python 3.13.5。构建了 Debug、Instrumentation 和 unsigned Release。Debug APK 的 v2 调试签名、版本 1.3.2（12）、应用 ID `local.codex.remote.debug` 已校验。测试 Debug APK 用 `adb install -r` 覆盖了原测试包。
 
-API 36 的 AndroidJUnitRunner 实际运行 2/2 通过。覆盖启动进入工作台，以及在合成会话用触控和键盘写入草稿、切换三标签、返回会话列表后重新进入。前两次驱动分别在 Compose 可编辑节点查找和直接 SetText 阶段失败，尝试日志均保留，最终使用实际输入事件的结果为 `instrumented-ui.log`。
+API 36 的 AndroidJUnitRunner 实际运行 2/2 通过，宽屏顶栏修正后的最终 APK 同样通过 2/2。覆盖启动进入工作台，以及在合成会话用触控和键盘写入草稿、切换三标签、返回会话列表后重新进入。前两次驱动分别在 Compose 可编辑节点查找和直接 SetText 阶段失败，尝试日志均保留，最终使用实际输入事件的结果为 `instrumented-ui-final.log`。
 
-详细输出保存在 `CodexRemoteBuild/v3-delivery` 的 `verify-v3.log`、`release-build.log`、`apk-badging.txt`、`apk-sha256.txt` 和 `apk-signature.txt`。最终 Go 常规回归通过，复跑 race 时基线阶段使用的临时 Windows C 编译器路径已不存在。S0 的 race 通过结果单独保留。
+交付 Debug APK 的源码提交为 `c6391a5`，SHA-256 为 `2b4ae9c3e0df01e9fbbd92b3d010fe0a4edf88cc5b02a4b6a2d53590b31b9fc7`。详细输出保存在 `CodexRemoteBuild/v3-delivery` 的 `verify-v3.log`、`final-android.log`、`apk-badging.txt`、`apk-sha256.txt` 和 `apk-signature.txt`。最终 Go 常规回归通过，复跑 race 时基线阶段使用的临时 Windows C 编译器路径已不存在。S0 的 race 通过结果单独保留。
 
 S3 补充实现限制了超大代码的高亮成本，5001 行和 20,000 字符单行保留全文。附件上传显示桌面已确认字节的平均速度。吞吐压测和冷启动回归仍保留在清单。
 
@@ -130,8 +138,48 @@ S3 补充实现限制了超大代码的高亮成本，5001 行和 20,000 字符�
 | T17 | NOT_RUN | 锁屏、后台回收、通知拒绝及补偿 |
 | T18 | NOT_RUN | 低磁盘、损坏密文及 Keystore 实际故障注入 |
 | T19 | 部分通过 | 导出缺失标注和过期私有文件清理单测。Android 分享与超长历史待做 |
-| T20 | 部分通过 | 320/360/393/411dp 和字体 1.0/1.3/1.5 的软键盘与实际点击边界。字体 2.0、宽屏和 TalkBack 矩阵待做 |
+| T20 | 部分通过 | 320/360/393/411dp 的软键盘及实际点击边界，840dp 的两倍字体首页和双栏会话已截图。完整旋转、分屏、深色及 TalkBack 矩阵待做 |
 | T21 | NOT_RUN | 一小时压力、100 次切换、100 张图、低内存 |
 | T22 | 部分通过 | 同签名 Debug 覆盖成功，配对与草稿来自旧测试包。正式签名与新旧桥接双向矩阵待做 |
 | T23 | 部分通过 | 认证、路径授权、关闭过大/压缩数据等现有自动回归。完整设备安全矩阵待做 |
 | T24 | NOT_RUN | 生产公网与正式桌面 Codex 会话未纳入本次隔离验证 |
+
+### 截图和实测日志索引
+
+根目录为本机 `%LOCALAPPDATA%/CodexRemoteBuild`。对话、文件、配对与上传均使用测试数据。
+
+| 场景 | 文件 |
+| --- | --- |
+| 基线工作台及长回复 | `v3-baseline/home.png`、`v3-baseline/stream-complete.png` |
+| 发送回执对账及进程重启后的草稿 | `v3-s1/receipt-reconciled.png`、`v3-s1/draft-restored.png` |
+| 320dp 软键盘、全屏编辑、三标签阅读位置 | `v3-s2/320dp-font150-ime.png`、`v3-s2/expanded-editor.png`、`v3-s2/restored-reading-position.png` |
+| 双电脑草稿隔离及断网恢复 | `v3-s4/peer-b-chat.png`、`v3-s4/peer-a-retained-draft.png`、`v3-s4/offline-draft.png`、`v3-s4/reconnected-draft.png` |
+| 全局搜索、文件和 Git | `v3-s4/global-search.png`、`v3-s4/source-preview.png`、`v3-s4/git-status.png` |
+| 两轮速度设置 | `v3-delivery/standard-speed.png`、`v3-delivery/fast-speed.png` |
+| 32 MiB 上传及完整性 | `v3-delivery/attachment-32m-prepared.png`、`v3-delivery/attachment-32m-sent.png`、`v3-delivery/attachment-32m.json` |
+| 最终 APK 普通屏、UI 自动化 | `v3-delivery/chat-light.png`、`v3-delivery/instrumented-ui-final.log` |
+| 840dp 首页顶栏修正、连接完成和会话双栏 | `v3-delivery/840dp-before-header-fix.png`、`v3-delivery/840dp-font200-home.png`、`v3-delivery/840dp-font200-home-connected.png`、`v3-delivery/840dp-font200-dual-pane.png` |
+| 在原会话引用回复并输入 | `v3-delivery/quote-inline-input.png` |
+
+### 最终交付包复测
+
+基线 `cbfbbc3` 与交付包 `c6391a5` 由同一个 API 36 模拟器、同一合成桌面档案和调试签名运行。两版各取得 20 个有效冷启动样本。每次先用 `am force-stop` 结束应用，再用 `am start -W` 取首个窗口绘制的 `TotalTime`，百分位按最近秩计算。交付包第 11 次尝试由 Android 返回 `Status: timeout` 和 `LaunchState: UNKNOWN`，没有有效耗时。该日志保留并单列，补采后共 21 次尝试、20 个有效样本。
+
+| 指标 | 基线 `cbfbbc3` | 交付包 `c6391a5` |
+| --- | ---: | ---: |
+| 冷启动 TotalTime p50 | 14,004 ms | 13,727 ms |
+| 冷启动 TotalTime p95 | 14,998 ms | 14,846 ms |
+| 冷启动 TotalTime p99 | 16,472 ms | 15,152 ms |
+| Android 启动超时 | 0 / 20 | 1 / 21 |
+| 流式帧时 p50 / p95 / p99 | 580.45 / 1,633.09 / 1,661.00 ms | 335.61 / 1,623.20 / 1,737.41 ms |
+| gfxinfo 卡顿帧 | 124 / 127 | 120 / 120 |
+| 流式后 PSS 中位数 | 136,466 KiB | 137,523 KiB |
+| Debug APK 大小 | 20,897,268 bytes | 21,555,579 bytes |
+
+旧版最近会话不再列出原 USB 测试条目，第一轮流式采样未取得结果。复测从两版可打开的合成 `preview-speed` 会话进入新会话，发送相同的 `preview-markdown` 工作负载，每版 3 轮。点击发送前复位 `gfxinfo`，8 秒后读取帧和内存，随后检查渲染的回复末尾。帧百分位取每轮计算结果的中位数，卡顿分子和分母为三轮 `gfxinfo` 汇总。
+
+最终复测中，流式帧 p50 降约 42%，p95 基本持平，p99 上升约 5%，卡顿比例仍很高。两版首绘 p95 均接近 15 秒，交付包还有一次超时。复测缺少中档真机、发布构建、首屏可交互时点与受控宿主机负载条件，冷启动和流式帧率门槛仍未通过。包体增加 658,311 字节，约 3.2%。
+
+原始启动文件在 `v3-perf/delivery-baseline`、`v3-perf/delivery-candidate` 和 `v3-perf/delivery-candidate-retry`。逐轮帧和内存文件在 `v3-perf/delivery-baseline-stream` 和 `v3-perf/delivery-candidate-retry`。汇总为 `v3-perf/delivery-comparison.json`。
+
+另采集一轮交付包的 26 秒冷启动 Perfetto 轨迹 `v3-perf/delivery-cold-start.pftrace`（1,132,544 字节），用于后续定位。该轮的 Android 启动等待超时，详见 `delivery-cold-trace-startup.txt`，未计入上表。Android 拒绝清理该次采集在系统轨迹目录中的副本，主机侧原始轨迹保留。
