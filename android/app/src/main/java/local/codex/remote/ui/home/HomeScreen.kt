@@ -70,14 +70,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import local.codex.remote.DesktopSidebar
 import local.codex.remote.RemoteLink
@@ -256,9 +254,8 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: Strin
     val project = state.projects.firstOrNull { it.id == state.selectedProject }
     val title = project?.title ?: if (state.filter == HomeFilter.ALL) "最近会话" else state.filter.label
     val badge = connectionBadge(state)
-    val barHeight = with(LocalDensity.current) { maxOf(56.dp, 22.sp.toDp() + 16.sp.toDp() + 8.dp) }
     Row(
-        Modifier.fillMaxWidth().height(barHeight).padding(horizontal = CodexSpacing.small),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = { actions.onDrawerChange(true) }) {
@@ -267,7 +264,7 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: Strin
         Spacer(Modifier.size(CodexSpacing.grid))
         val reconnect = state.connection.state == RemoteLink.State.RETRYING || state.connection.state == RemoteLink.State.PEER_OFFLINE
         Column(
-            Modifier.weight(1f).fillMaxHeight().clickable(
+            Modifier.weight(1f).heightIn(min = 48.dp).clickable(
                 onClickLabel = if (reconnect) "重新连接" else "连接设置",
                 onClick = if (reconnect) actions.onReconnect else actions.onPairing,
             ),
@@ -283,7 +280,7 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: Strin
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusDot(badge.color, badge.pulsating, size = 6.dp)
-                Text(listOf(computer, badge.label).filter(String::isNotBlank).joinToString(" · "),
+                Text(listOf(badge.label, computer).filter(String::isNotBlank).joinToString(" · "),
                     color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
