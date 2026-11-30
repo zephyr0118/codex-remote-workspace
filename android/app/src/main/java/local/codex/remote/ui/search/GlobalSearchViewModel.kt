@@ -48,6 +48,7 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
     private var activeCursor: String? = null
     private var archivedCursor: String? = null
     private var loaded = false
+    private var generation = 0L
 
     fun changeQuery(query: String) {
         val text = query.take(500)
@@ -69,6 +70,7 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
     }
 
     private fun restart(query: String, filter: SearchFilter, debounce: Boolean) {
+        generation++
         loadJob?.cancel()
         activeCursor = null
         archivedCursor = null
@@ -79,6 +81,8 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
 
     private fun loadPage(debounce: Boolean) {
         val request = mutableState.value
+        val peer = repository.peerScope()
+        val owner = generation
         val first = !loaded
         val active = activeCursor
         val archive = archivedCursor
@@ -86,6 +90,7 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
         loadJob = viewModelScope.launch {
             if (debounce) delay(270)
             try {
+                if (repository.peerScope() != peer) return@launch
                 val pages = coroutineScope {
                     val current = if (request.filter == SearchFilter.ALL && (first || active != null)) {
                         async { search(request.query, archived = false, cursor = active) }
@@ -95,6 +100,7 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
                     } else null
                     current?.await() to archived?.await()
                 }
+                if (repository.peerScope() != peer) return@launch
                 loaded = true
                 activeCursor = pages.first?.next
                 archivedCursor = pages.second?.next
@@ -108,7 +114,16 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                mutableState.value = request.copy(loading = false, error = error.message ?: "暂时无法搜索原会话。")
+                if (generation == owner && repository.peerScope() == peer) {
+                    mutableState.value = request.copy(loading = false, error = error.message ?: "暂时无法搜索原会话。")
+                }
+            } finally {
+                if (generation == owner && repository.peerScope() != peer) {
+                    mutableState.value = GlobalSearchState(request.query, request.filter)
+                    loaded = false
+                    activeCursor = null
+                    archivedCursor = null
+                }
             }
         }
     }

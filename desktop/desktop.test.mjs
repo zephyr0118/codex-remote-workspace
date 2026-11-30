@@ -246,7 +246,7 @@ test("primary and backup relays share one bridge epoch and keep streaming if one
   } finally { close(); }
 });
 
-function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn } = {}) {
+function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn, beforeNativeReply } = {}) {
   const calls = [];
   const deliveries = [];
   const replies = new Map();
@@ -263,7 +263,10 @@ function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn 
           "project/read": { project: { roots: [{ path: "C:\\fixture" }] } },
           "project/create": { project: { id: "mobile-created-project", name: "新项目" } },
         })[frame.method] ?? { received: true };
-        queueMicrotask(() => controller.desktopOutput({ id: frame.id, result }));
+        queueMicrotask(() => {
+          beforeNativeReply?.(frame);
+          controller.desktopOutput({ id: frame.id, result });
+        });
       }
     },
     deliver(frame) {
@@ -588,6 +591,62 @@ test("speed selection reaches native new turns without accepting arbitrary tiers
     assert.equal("serviceTier" in bridge.calls.findLast((call) => call.method === "turn/start").params, false);
     assert.equal((await bridge.request("turn/start", { threadId, input, serviceTier: "unavailable" }, epoch)).ok, false);
     assert.deepEqual(accepted, ["default", "priority", "fast"].map((serviceTier) => ({ serviceTier, accepted: true })));
+  } finally { bridge.controller.close(); }
+});
+
+test("lost mutation replies can be checked and replayed only with the original payload", async () => {
+  const bridge = fixture();
+  const operationId = randomUUID();
+  const threadId = randomUUID();
+  const method = "turn/start";
+  const args = { threadId, input: [{ type: "text", text: "synthetic receipt" }] };
+  try {
+    const { epoch, methods } = (await bridge.request("remote/status")).result;
+    assert.ok(methods.includes("remote/operation/status"));
+    assert.equal((await bridge.request(method, args, epoch, operationId)).ok, true);
+    const lookup = { operationId, operationEpoch: epoch };
+    assert.equal((await bridge.request("remote/operation/status", lookup)).result.state, "accepted");
+    assert.equal((await bridge.request(method, { input: args.input, threadId }, epoch, operationId)).ok, true);
+    assert.equal((await bridge.request(method, { ...args, input: [{ type: "text", text: "changed" }] }, epoch, operationId)).code,
+      "OPERATION_ID_CONFLICT");
+    assert.equal((await bridge.request("remote/operation/status", { ...lookup, operationEpoch: randomUUID() })).result.state,
+      "differentEpoch");
+    assert.equal(bridge.calls.filter((frame) => frame.method === method).length, 1);
+  } finally { bridge.controller.close(); }
+});
+
+test("explicit replay watermarks distinguish paginated, unavailable and finished ranges", async () => {
+  const bridge = fixture();
+  try {
+    const { epoch } = (await bridge.request("remote/status")).result;
+    for (let index = 0; index < 501; index++) {
+      bridge.controller.desktopOutput({ method: "turn/completed", params: { threadId: "fixture", turn: { id: String(index) } } });
+    }
+    const bounded = (await bridge.request("remote/sync", { epoch, after: 0, through: 2 })).result;
+    assert.equal(bounded.windowAvailable, true);
+    assert.equal(bounded.nextAfter, 2);
+    assert.equal(bounded.latest, 501);
+    assert.equal(bounded.target, 2);
+    assert.equal(bounded.hasMore, false);
+    assert.equal(bounded.fullResyncRequired, false);
+    const missing = (await bridge.request("remote/sync", { epoch: randomUUID(), after: 0 })).result;
+    assert.equal(missing.fullResyncRequired, true);
+    assert.deepEqual(missing.events, []);
+  } finally { bridge.controller.close(); }
+});
+
+test("an in-flight read cannot return data after a desktop account switch", async () => {
+  let switched = false;
+  const bridge = fixture({ beforeNativeReply(frame) {
+    if (switched || frame.method !== "thread/read") return;
+    switched = true;
+    bridge.controller.desktopOutput({ method: "account/updated", params: {} });
+  } });
+  try {
+    const threadId = randomUUID();
+    assert.equal((await bridge.request("thread/read", { threadId })).code, "OPERATION_SCOPE_CHANGED");
+    assert.equal(switched, true);
+    assert.equal((await bridge.request("thread/read", { threadId })).ok, true);
   } finally { bridge.controller.close(); }
 });
 

@@ -107,7 +107,9 @@ fun PendingApprovalCard(
                 if (preview.isNotBlank()) ApprovalCodeBox(preview.take(1_800), maxLines = 2)
                 else if (request.reason.isNotBlank()) Text(request.reason, style = CodexTypography.bodyDefault,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                ApprovalButtons(request, enabled && !submitting, onDecision)
+                if (request.kind == PendingRequestKind.FILE_CHANGES) {
+                    ApprovalButtons(request, enabled && !submitting, onDecision)
+                }
             }
             if (submitting) Text("正在提交…", style = CodexTypography.captionMeta, color = colors.statusPending)
         }
@@ -123,6 +125,8 @@ fun ApprovalSheet(
     onAnswer: (String, Map<String, String>) -> Unit,
     submitting: Boolean = false,
     error: String = "",
+    computer: String = "",
+    project: String = "",
 ) {
     ChatSheet(request.kind.title, onDismiss) {
         ChatSheetError(error)
@@ -130,6 +134,11 @@ fun ApprovalSheet(
             QuestionForm(request, enabled, submitting, onAnswer)
         } else {
             val colors = CodexTheme.colors
+            val requestTime = rememberSaveable(request.requestedAtMs) {
+                request.requestedAtMs.takeIf { it > 0 }?.let {
+                    java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))
+                }.orEmpty()
+            }
             val parts = listOf(
                 "终端命令" to request.command,
                 "工作目录" to request.workingDirectory,
@@ -141,6 +150,20 @@ fun ApprovalSheet(
                 contentPadding = PaddingValues(bottom = CodexSpacing.small),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
             ) {
+                item("request-context") {
+                    Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                        if (computer.isNotBlank()) Text("目标电脑 · $computer", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                        if (project.isNotBlank()) Text("项目 · $project", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                        if (requestTime.isNotBlank()) Text("请求时间 · $requestTime", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                        if (request.kind == PendingRequestKind.COMMAND || request.kind == PendingRequestKind.PERMISSIONS) {
+                            Text(
+                                if (request.kind == PendingRequestKind.COMMAND) "批准后，桌面可执行下方命令。拒绝会阻止本次请求。"
+                                else "批准后，桌面可使用下方权限。拒绝会阻止本次请求。",
+                                style = CodexTypography.bodyDefault, color = colors.textPrimary,
+                            )
+                        }
+                    }
+                }
                 if (request.reason.isNotBlank()) item("reason") {
                     Text(request.reason, style = CodexTypography.bodyDefault, color = colors.textPrimary)
                 }

@@ -98,7 +98,7 @@ fun WorkspaceFolderSheet(
     val connectionFlow = remember(repository) {
         repository.synchronization.map { it.epoch to it.ready }.distinctUntilChanged()
     }
-    val connection by connectionFlow.collectAsStateWithLifecycle(repository.synchronization.value.let { it.epoch to it.ready })
+    val connection by connectionFlow.collectAsStateWithLifecycle("" to false)
     val (epoch, ready) = connection
     val colors = CodexTheme.colors
     val keyboard = LocalSoftwareKeyboardController.current

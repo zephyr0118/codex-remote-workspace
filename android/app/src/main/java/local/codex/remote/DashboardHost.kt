@@ -70,6 +70,7 @@ import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.data.remote.ControlEvent
+import local.codex.remote.data.remote.PeerScope
 import local.codex.remote.ui.chat.ChatScreen
 import local.codex.remote.ui.chat.ChatViewModel
 import local.codex.remote.ui.home.HomeActions
@@ -167,7 +168,7 @@ internal class DashboardHost(
 
     private sealed interface Sheet {
         data object Appearance : Sheet
-        data class Inspect(val request: InspectorRequest) : Sheet
+        data class Inspect(val request: InspectorRequest, val peer: PeerScope) : Sheet
         data object ChooseProject : Sheet
         data class ChooseFolder(val canPickOnPhone: Boolean, val canPickOnDesktop: Boolean) : Sheet
         data class ManageProject(val id: String) : Sheet
@@ -190,7 +191,10 @@ internal class DashboardHost(
     }
 
     fun flush() {
-        navigation.chat.value?.viewModel?.flushCache()
+        navigation.chat.value?.viewModel?.let { model ->
+            model.flushCache()
+            model.flushComposerDraft()
+        }
         workspace.flush()
     }
 
@@ -206,7 +210,7 @@ internal class DashboardHost(
         desktopFolderJob?.cancel()
         startThreadJob = null
         desktopFolderJob = null
-        navigation.closeChat()
+        navigation.clearPeer()
         sheet.value = null
         home.editQuery("")
         home.selectFilter(HomeFilter.ALL)
@@ -363,7 +367,7 @@ internal class DashboardHost(
         if (projectId.isBlank() || !workspace.supports(projectFilesMethod)) return
         if (!ensureReady("电脑上线后即可浏览代码。")) return
         val project = home.uiState.value.projects.firstOrNull { it.id == projectId }?.title.orEmpty()
-        sheet.value = Sheet.Inspect(InspectorRequest(projectId, project, page, path, line))
+        sheet.value = Sheet.Inspect(InspectorRequest(projectId, project, page, path, line), repository.peerScope())
     }
 
     private fun useFileReference(projectId: String, reference: String) {
@@ -646,12 +650,14 @@ internal class DashboardHost(
                         val error by pairingError.collectAsStateWithLifecycle()
                         val backgroundConnection by preferences.backgroundConnection.collectAsStateWithLifecycle()
                         val privacy by preferences.privateNotifications.collectAsStateWithLifecycle()
+                        val shortcuts by preferences.approvalShortcuts.collectAsStateWithLifecycle()
                         val capabilities by repository.capabilities.collectAsStateWithLifecycle()
                         val compression = capabilities.features?.toJson()?.optJSONArray("compression")?.optString(0) == "gzip"
                         PairingScreen(state.connection, state.synchronization, fields, pairingActions, error = error,
                             backgroundConnection = backgroundConnection, onBackgroundConnection = ::setBackgroundConnection,
                             profiles = profiles, methods = capabilities.methods, compression = compression,
-                            privateNotifications = privacy, onPrivateNotifications = preferences::setPrivateNotifications)
+                            privateNotifications = privacy, onPrivateNotifications = preferences::setPrivateNotifications,
+                            approvalShortcuts = shortcuts, onApprovalShortcuts = preferences::setApprovalShortcuts)
                     }
                     HomeDestination.SEARCH -> {
                         val results by search.uiState.collectAsStateWithLifecycle()
@@ -692,10 +698,14 @@ internal class DashboardHost(
                     }
                 }
                 when (val current = modal) {
-                    is Sheet.Inspect -> WorkspaceInspectorScreen(current.request, repository,
-                        canUseReference = state.synchronization.ready &&
-                            (Json.string(activeChat?.record, "projectId") == current.request.projectId || "thread/start" in state.methods),
-                        onUseReference = { useFileReference(current.request.projectId, it) }, onClose = { sheet.value = null })
+                    is Sheet.Inspect -> if (state.connection.profileId == current.peer.profileId &&
+                        state.synchronization.epoch == current.peer.epoch && repository.peerScope() == current.peer) {
+                        WorkspaceInspectorScreen(current.request, repository,
+                            canUseReference = state.synchronization.ready &&
+                                (Json.string(activeChat?.record, "projectId") == current.request.projectId || "thread/start" in state.methods),
+                            onUseReference = { if (repository.peerScope() == current.peer) useFileReference(current.request.projectId, it) },
+                            onClose = { sheet.value = null })
+                    } else LaunchedEffect(current) { if (sheet.value == current) sheet.value = null }
                     Sheet.Appearance -> AppearanceSheet(appearance, dark, preferences::setAppearance) { sheet.value = null }
                     Sheet.ChooseProject -> ProjectSelectionSheet(
                         projects = state.projects,
@@ -799,14 +809,22 @@ internal class WorkspaceNavigation : ViewModel() {
     var revision = 0L
         private set
     var restored = false
-    private var session = ViewModelStore()
+    private data class SessionKey(val profile: String, val thread: String)
+    private data class SavedSession(val store: ViewModelStore, val model: ChatViewModel)
+    private val sessions = LinkedHashMap<SessionKey, SavedSession>(16, .75f, true)
 
     fun advance() { revision++ }
 
     fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, desktopProfile: String, pending: Boolean, requestId: String?) {
         closeChat()
-        val model = ViewModelProvider(session, factory)[ChatViewModel::class.java]
+        val key = SessionKey(desktopProfile, Json.string(record, "id"))
+        val model = sessions.getOrPut(key) {
+            val store = ViewModelStore()
+            SavedSession(store, ViewModelProvider(store, factory)[ChatViewModel::class.java])
+        }.model
         chat.value = Chat(record, model, desktopProfile, if (pending) 1 else 0, requestId)
+        val idle = sessions.entries.filter { it.key != key && !it.value.model.hasUnfinishedComposerWork() }
+        for (entry in idle.take((sessions.size - 8).coerceAtLeast(0))) sessions.remove(entry.key)?.store?.clear()
     }
 
     fun consumeRequest(threadId: String, request: Int) {
@@ -816,12 +834,21 @@ internal class WorkspaceNavigation : ViewModel() {
 
     fun closeChat() {
         advance()
+        chat.value?.viewModel?.let { model ->
+            model.flushCache()
+            model.flushComposerDraft()
+            model.closeMediaPreview()
+        }
         chat.value = null
-        session.clear()
-        session = ViewModelStore()
     }
 
-    override fun onCleared() { session.clear() }
+    fun clearPeer() {
+        closeChat()
+        sessions.values.forEach { it.store.clear() }
+        sessions.clear()
+    }
+
+    override fun onCleared() { clearPeer() }
 }
 
 internal fun ownsSavedDesktopState(savedProfile: String?, activeProfile: String?): Boolean =

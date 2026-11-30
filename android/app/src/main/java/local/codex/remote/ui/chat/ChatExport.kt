@@ -22,20 +22,36 @@ import kotlinx.coroutines.withContext
 import local.codex.remote.Timeline
 import local.codex.remote.ui.theme.CodexSpacing
 import java.io.File
+import java.time.Instant
 
 internal class SessionExportProvider : FileProvider()
 
-internal data class ExportSource(val title: String, val rows: List<Timeline.RenderRow>, val diff: String, val partial: Boolean, val latestTurn: String = "")
+internal data class ExportSource(val title: String, val rows: List<Timeline.RenderRow>, val diff: String, val partial: Boolean,
+    val latestTurn: String = "", val desktop: String = "", val exportedAt: Instant = Instant.now())
 
 internal fun markdownExport(source: ExportSource, withCommands: Boolean, withDiff: Boolean): String =
     buildString {
         append("# ").append(source.title.lineSequence().firstOrNull().orEmpty().ifBlank { "Codex 会话" }).append("\n\n")
-        if (source.partial) append("> 内容来自手机当前已加载的会话记录。\n\n")
+        append("> 导出时间 ").append(source.exportedAt).append('\n')
+        if (source.desktop.isNotBlank()) append("> 电脑 ").append(source.desktop.lineSequence().first()).append('\n')
+        append(if (source.partial) "> 范围：部分会话记录。早期或断线期间的内容可能缺失。\n\n"
+            else "> 范围：已同步的会话记录。单项内容限制见各条目。\n\n")
         source.rows.forEach { row ->
+            val annotated = when (row.type()) {
+                "userMessage", "agentMessage" -> !row.questionFallback()
+                "commandExecution" -> withCommands
+                "fileChange" -> withDiff
+                else -> false
+            }
             when (row.type()) {
-                "userMessage", "agentMessage" -> if (row.text().isNotBlank() && !row.questionFallback()) {
+                "userMessage", "agentMessage" -> if (annotated && (row.text().isNotBlank() || row.media().isNotEmpty())) {
                     append(if (row.type() == "userMessage") "## 你\n\n" else "## Codex\n\n")
                     append(row.text()).append("\n\n")
+                    row.media().forEach { media ->
+                        append("- 附件（").append(if (media.kind() == "image") "图片" else "文件").append("） ")
+                            .append(media.name().lineSequence().first().ifBlank { "未命名" }).append('\n')
+                    }
+                    if (row.media().isNotEmpty()) append('\n')
                 }
                 "commandExecution" -> if (withCommands && (row.detail().isNotBlank() || row.text().isNotBlank())) {
                     append("### 命令执行\n\n")
@@ -46,6 +62,8 @@ internal fun markdownExport(source: ExportSource, withCommands: Boolean, withDif
                     codeFence("diff", row.text())
                 }
             }
+            if (annotated && row.clipped()) append("> 本条内容达到手机显示上限，导出内容已截断。\n\n")
+            if (annotated && row.outputDeferred()) append("> 本条包含尚未加载的内容，未包含于本次导出。\n\n")
         }
         if (withDiff && source.diff.isNotBlank()) {
             append("## 最新一轮的文件变更\n\n")
@@ -78,10 +96,11 @@ private suspend fun exportIntent(context: Context, text: String, title: String):
 }
 
 @Composable
-internal fun ChatExportDialog(context: Context, load: suspend () -> ExportSource, onDismiss: () -> Unit) {
+internal fun ChatExportDialog(context: Context, load: suspend (Boolean) -> ExportSource, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var commands by rememberSaveable { mutableStateOf(false) }
     var diff by rememberSaveable { mutableStateOf(false) }
+    var loadHistory by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     AlertDialog(
@@ -89,6 +108,10 @@ internal fun ChatExportDialog(context: Context, load: suspend () -> ExportSource
         title = { Text("导出为 Markdown") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(loadHistory, { loadHistory = it }, enabled = !busy)
+                    Text("在线尝试加载更多历史")
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(commands, { commands = it }, enabled = !busy)
                     Text("包含命令执行")
@@ -109,7 +132,7 @@ internal fun ChatExportDialog(context: Context, load: suspend () -> ExportSource
                     busy = true
                     error = ""
                     try {
-                        val source = load()
+                        val source = load(loadHistory)
                         val text = withContext(Dispatchers.Default) { markdownExport(source, includeCommands, includeDiff) }
                         context.startActivity(exportIntent(context, text, source.title))
                         onDismiss()

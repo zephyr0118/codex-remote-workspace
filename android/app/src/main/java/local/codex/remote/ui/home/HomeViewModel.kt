@@ -90,6 +90,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         viewModelScope.launch {
             repository.events.collect { event ->
                 if (event !is ControlEvent) return@collect
+                if (event.origin != null && event.origin != repository.peerScope()) return@collect
                 if (uiState.value.connection.profileId != repository.connection.value.profileId ||
                     event.epoch.isNotEmpty() && event.epoch != repository.synchronization.value.epoch) return@collect
                 val params = event.params()

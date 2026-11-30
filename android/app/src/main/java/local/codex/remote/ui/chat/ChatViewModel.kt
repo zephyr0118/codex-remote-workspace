@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -60,10 +61,13 @@ import local.codex.remote.data.model.decodeAttachmentImage
 import local.codex.remote.data.model.discardSnapshots
 import local.codex.remote.data.model.sessionTextInput
 import local.codex.remote.data.model.sessionTurnInput
+import local.codex.remote.data.model.composerSnapshot
+import local.codex.remote.data.model.restoreComposer
 import local.codex.remote.data.remote.RemoteEvent
 import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.data.remote.DeltaEvent
 import local.codex.remote.data.remote.RemoteException
+import local.codex.remote.data.remote.OutcomeUnknown
 import local.codex.remote.data.remote.RemoteRepository
 import org.json.JSONArray
 import org.json.JSONObject
@@ -119,10 +123,40 @@ class ChatViewModel(
     private var cacheDirty = false
     private var cacheJob: Job? = null
     private var closed = false
+    private val composerRecord = "composer-$threadId"
+    private val attachmentCacheDirectory = attachmentContext?.cacheDir
+    private var composerDraftLoaded = cache == null
+    private var composerEditedBeforeLoad = false
+    private var composerDraftRevision = 0L
+    private var composerSavedRevision = 0L
+    private var composerWriteInFlight = false
+    private val saveComposer = Runnable { flushComposerDraft() }
+    private var observedReady = false
+    private var verifiedHistoryScope: local.codex.remote.data.remote.PeerScope? = null
     private val duringCache = ArrayDeque<RemoteEvent>()
+    private var cacheEventGap = false
 
     init {
+        viewModelScope.launch {
+            try {
+                repository.unfinishedTurn(threadId)?.let { id ->
+                    mutableState.update { it.copy(uncertainOperationId = it.uncertainOperationId ?: id) }
+                }
+            } catch (failure: RemoteException) {
+                mutableState.update { it.copy(actionError = failure.message.orEmpty()) }
+            }
+        }
         viewModelScope.launch { repository.events.collect(::accept) }
+        viewModelScope.launch {
+            repository.eventGaps.drop(1).collect {
+                if (!cacheReady) cacheEventGap = true
+                else {
+                    verifiedHistoryScope = null
+                    mutableState.update { state -> state.copy(ready = false) }
+                    refresh()
+                }
+            }
+        }
         viewModelScope.launch {
             val sync = repository.synchronization.map { it.copy(sequence = 0) }.distinctUntilChanged()
             combine(repository.connection, sync, repository.capabilities) { connection, status, capabilities ->
@@ -133,18 +167,21 @@ class ChatViewModel(
                     (previous.connection.endpoint != null && connection.endpoint != previous.connection.endpoint) ||
                     (epoch.isNotEmpty() && status.epoch.isEmpty())
                 if (pairingReset) resetSession()
+                val resuming = status.ready && (!observedReady || pairingReset || openedEpoch != status.epoch)
+                observedReady = status.ready
+                if (resuming || !status.ready) verifiedHistoryScope = null
                 if (epoch != status.epoch) {
                     epoch = status.epoch
                     seenSequence = 0
                 }
                 val methods = capabilities.methods
                 val features = capabilities.features?.toJson()
-                mutableState.update { state -> state.copy(connection = connection, ready = status.ready, methods = methods,
+                mutableState.update { state -> state.copy(connection = connection,
+                    ready = status.ready && verifiedHistoryScope == repository.peerScope(), methods = methods,
                     attachmentLimits = attachmentLimits(features, methods),
                     speedControl = features?.optBoolean("serviceTiers") == true,
                     composer = state.composer.copy(canQueue = canQueue(state.composer.attachments, methods))) }
-                if (status.ready && (!previous.ready || pairingReset || openedEpoch != status.epoch ||
-                        !previous.history.loaded && historyJob?.isActive != true)) {
+                if (resuming) {
                     openedEpoch = status.epoch
                     refresh()
                     refreshQueue()
@@ -158,25 +195,31 @@ class ChatViewModel(
             }
         }
         cache?.read(cacheRecord, ::restoreCache)
+        cache?.readConfirmed(composerRecord, ::restoreComposerDraft)
     }
 
     fun selectTab(tab: SessionTab) { mutableState.update { it.copy(tab = tab) } }
 
-    internal suspend fun exportSource(): ExportSource {
+    internal suspend fun exportSource(loadHistory: Boolean): ExportSource {
         val current = uiState.value
-        if (!current.ready || !current.history.canLoadEarlier) {
-            return ExportSource(current.title, current.rows, current.diff, !current.ready || !current.history.loaded, current.latestTurn)
+        if (!loadHistory || !current.ready || !current.history.canLoadEarlier && !current.history.hasGap) {
+            return ExportSource(current.title, current.rows, current.diff,
+                !current.ready || !current.history.loaded || current.history.hasGap || current.history.canLoadEarlier,
+                current.latestTurn, repository.peerName())
         }
-        val syncEpoch = repository.synchronization.value.epoch
+        val sourcePeer = repository.peerScope()
+        val peerName = repository.peerName()
         val transcript = Timeline()
         val reader = SessionHistory(threadId, transcript, ::supports) { method, args ->
-            if (repository.synchronization.value.epoch != syncEpoch) throw RemoteException("电脑连接已变化，请重新导出。")
+            if (repository.peerScope() != sourcePeer) throw RemoteException("电脑连接已变化，请重新导出。")
             repository.call(method, args)
         }
         reader.refresh()
         var pages = 0
         while (reader.canLoadEarlier && pages++ < 80) reader.loadEarlier()
-        return ExportSource(current.title, transcript.view().rows().ifEmpty { current.rows }, current.diff, reader.canLoadEarlier, current.latestTurn)
+        val loaded = transcript.view().rows()
+        return ExportSource(current.title, loaded.ifEmpty { current.rows }, current.diff,
+            reader.canLoadEarlier || reader.hasGap || loaded.isEmpty() && current.rows.isNotEmpty(), current.latestTurn, peerName)
     }
 
     fun editDraft(text: String) {
@@ -192,7 +235,9 @@ class ChatViewModel(
     }
 
     fun restoreDraft(text: String) {
-        if (!draftEdited && uiState.value.composer.text.isEmpty() && text.isNotEmpty()) editComposer { it.copy(text = text) }
+        if (!draftEdited && uiState.value.composer.text.isEmpty() && text.isNotEmpty()) {
+            mutableState.update { it.copy(composer = it.composer.copy(text = text)) }
+        }
     }
 
     fun quote(text: String) { editComposer { it.copy(quote = text.trim().take(600)) } }
@@ -202,6 +247,59 @@ class ChatViewModel(
     fun replaceAttachments(attachments: List<AttachmentUiState>) { editComposer { it.copy(attachments = attachments.toList()) } }
     fun setUploadProgress(progress: UploadProgress?) { editComposer { it.copy(upload = progress) } }
     fun clearActionError() { mutableState.update { it.copy(actionError = "") } }
+
+    fun hasUnfinishedComposerWork(): Boolean = with(uiState.value) {
+        composer.preparing || composer.sending || composer.attachments.isNotEmpty() || uncertainOperationId != null
+    }
+
+    fun currentComputerName(): String = repository.peerName()
+
+    private fun restoreComposerDraft(snapshot: JSONObject?, readable: Boolean) {
+        if (closed) return
+        if (readable && snapshot != null && !composerEditedBeforeLoad) {
+            val restored = restoreComposer(snapshot, attachmentCacheDirectory)
+            if (restored != null) {
+                draftEdited = true
+                prepared.addAll(restored.attachments)
+                mutableState.update { state ->
+                    val attachments = restored.attachments.map { it.state }
+                    state.copy(composer = restored.state.copy(attachments = attachments, canQueue = canQueue(attachments, state.methods)),
+                        draftNotice = if (restored.missing > 0) "有 ${restored.missing} 个草稿附件需要重新选择。" else "")
+                }
+            } else mutableState.update { it.copy(draftNotice = "草稿格式无法读取，已保留原记录。") }
+        } else if (!readable) mutableState.update { it.copy(draftNotice = "手机暂时无法读取加密草稿。") }
+        composerDraftLoaded = readable
+        if (composerEditedBeforeLoad && readable) flushComposerDraft()
+    }
+
+    fun flushComposerDraft() {
+        main.removeCallbacks(saveComposer)
+        val storage = cache ?: return
+        if (!composerDraftLoaded || composerWriteInFlight || composerSavedRevision == composerDraftRevision) return
+        val revision = composerDraftRevision
+        val state = uiState.value.composer
+        val attachments = prepared.toList()
+        composerWriteInFlight = true
+        storage.writeConfirmed(composerRecord, { composerSnapshot(state, attachments) }) { written ->
+            composerWriteInFlight = false
+            if (written) {
+                composerSavedRevision = revision
+                if (composerSavedRevision != composerDraftRevision) flushComposerDraft()
+            } else if (!closed) mutableState.update { it.copy(draftNotice = "草稿未能保存到手机。请保持应用打开后重试。") }
+        }
+    }
+
+    fun showUncertainOperation(failure: OutcomeUnknown) {
+        mutableState.update { it.copy(uncertainOperationId = failure.operationId) }
+    }
+
+    suspend fun acknowledgeUncertainOperation() {
+        val id = uiState.value.uncertainOperationId ?: return
+        if (!repository.acknowledgeOperation(id)) throw RemoteException("这项操作仍在处理中，或手机无法保存确认结果。")
+        mutableState.update { it.copy(uncertainOperationId = null) }
+        refresh()
+        refreshQueue()
+    }
 
     fun refresh() { loadHistory(earlier = false) }
     fun loadEarlier() { loadHistory(earlier = true) }
@@ -240,7 +338,9 @@ class ChatViewModel(
                 publishTimeline(loaded = true)
             }
         }
+        if (cacheEventGap) duringCache.clear()
         while (duringCache.isNotEmpty()) accept(duringCache.removeFirst())
+        cacheEventGap = false
         if (repository.synchronization.value.ready) refresh()
     }
 
@@ -390,10 +490,16 @@ class ChatViewModel(
             return
         }
         val requestGeneration = generation
+        val requestScope = repository.peerScope()
         historyJob = viewModelScope.launch {
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
                 if (earlier) history.loadEarlier() else history.refresh()
+                if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
+                if (!earlier) {
+                    verifiedHistoryScope = requestScope
+                    mutableState.update { it.copy(ready = true) }
+                }
                 publishTimeline(loaded = true)
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -413,8 +519,10 @@ class ChatViewModel(
     }
 
     private fun accept(event: RemoteEvent) {
+        if (event.origin != null && event.origin != repository.peerScope()) return
         if (!cacheReady) {
-            if (duringCache.size < 600) duringCache.addLast(event)
+            if (!cacheEventGap && duringCache.size < 600) duringCache.addLast(event)
+            else cacheEventGap = true
             return
         }
         val sync = repository.synchronization.value
@@ -546,6 +654,7 @@ class ChatViewModel(
         if (!cacheReady) {
             cacheReady = true
             duringCache.clear()
+            cacheEventGap = false
         }
         historyJob?.cancel()
         historyJob = null
@@ -582,7 +691,7 @@ class ChatViewModel(
         prepared.clear()
         openedEpoch = ""
         mutableState.update { it.copy(pending = emptyList(), composer = ComposerUiState(), queue = QueueUiState(),
-            models = ModelListUiState(), actionError = "") }
+            models = ModelListUiState(), actionError = "", uncertainOperationId = null) }
     }
 
     fun refreshQueue() {
@@ -733,7 +842,7 @@ class ChatViewModel(
 
     private fun dispatch(text: String, mode: SendMode, original: ComposerUiState?, selected: List<PreparedAttachment>, question: String? = null) {
         val composer = uiState.value.composer
-        if (composer.sending || composer.preparing || !repository.synchronization.value.ready) return
+        if (composer.sending || composer.preparing || !uiState.value.ready) return
         val active = timeline.activeTurn()
         if ((mode == SendMode.START && turnIsActive()) || (mode == SendMode.STEER && active.isEmpty()) ||
             (mode == SendMode.QUEUE && !turnIsActive())) {
@@ -783,6 +892,7 @@ class ChatViewModel(
         viewModelScope.launch {
             var ids = emptyList<String>()
             var consumed = false
+            var waitingForReceipt = false
             try {
                 if (staged.isNotEmpty()) ids = upload(staged, attachmentChunk, resumable, wire)
                 if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile) ||
@@ -805,22 +915,15 @@ class ChatViewModel(
                 setUploadProgress(null)
                 val revision = timeline.revision()
                 if (mode == SendMode.START) mutableState.update { it.copy(responseStartedAt = SystemClock.elapsedRealtime()) }
-                val response = try { repository.call(method, args) }
-                catch (failure: RemoteException) {
-                    if (selected.isEmpty() || mode == SendMode.QUEUE || !AttachmentTransfer.isTemporaryFailure(failure.message)) throw failure
-                    // Retrying the original turn ID reuses the desktop's recorded result if the reply was lost.
-                    if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile)) throw failure
-                    if (failure.message.orEmpty().startsWith("电脑回复超时")) repository.reconnect()
-                    val synchronized = withTimeoutOrNull(20_000) { repository.synchronization.first { it.ready } }
-                    if (synchronized == null || closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile)) throw failure
-                    repository.call(method, args)
-                }
+                val receipt = repository.recordedCall(method, args, clientId)
+                val response = receipt.result
                 consumed = true
                 if (requestGeneration != generation) return@launch
+                mutableState.update { it.copy(uncertainOperationId = null) }
                 if (mode == SendMode.QUEUE) refreshQueue() else {
                     response.optJSONObject("turn")?.let { timeline.syncLatestTurn(it, revision) }
-                    if (selected.isEmpty()) timeline.sent(clientId, text)
-                    else timeline.sent(clientId, text, selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) })
+                    if (selected.isEmpty()) timeline.sent(receipt.operationId, text)
+                    else timeline.sent(receipt.operationId, text, selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) })
                     publishTimeline(loaded = true)
                     cacheChanged()
                 }
@@ -834,10 +937,16 @@ class ChatViewModel(
                     editDraft("")
                     quote("")
                 }
-            } catch (cancelled: CancellationException) { throw cancelled }
+            } catch (cancelled: CancellationException) {
+                waitingForReceipt = true
+                throw cancelled
+            } catch (unknown: OutcomeUnknown) {
+                waitingForReceipt = true
+                if (requestGeneration == generation) showUncertainOperation(unknown)
+            }
             catch (failure: Exception) { if (requestGeneration == generation) fail(failure) }
             finally {
-                if (!consumed && ids.isNotEmpty()) AttachmentTransfer.release(main, wire, ids)
+                if (!consumed && !waitingForReceipt && ids.isNotEmpty()) AttachmentTransfer.release(main, wire, ids)
                 if (requestGeneration == generation) {
                     editComposer { it.copy(sending = false, upload = null) }
                     mutableState.update {
@@ -1010,22 +1119,27 @@ class ChatViewModel(
     }
 
     private fun editComposer(change: (ComposerUiState) -> ComposerUiState) {
-        mutableState.update { state ->
-            val next = change(state.composer)
-            state.copy(composer = next.copy(canQueue = canQueue(next.attachments, state.methods)))
-        }
+        val previous = uiState.value.composer
+        val next = change(previous)
+        mutableState.update { it.copy(composer = next.copy(canQueue = canQueue(next.attachments, it.methods))) }
+        if (previous.text == next.text && previous.quote == next.quote && previous.model == next.model &&
+            previous.effort == next.effort && previous.speed == next.speed && previous.attachments == next.attachments) return
+        composerEditedBeforeLoad = composerEditedBeforeLoad || !composerDraftLoaded
+        composerDraftRevision++
+        main.removeCallbacks(saveComposer)
+        main.postDelayed(saveComposer, 320)
     }
     private fun supports(method: String) = method in repository.capabilities.value.methods
     private fun fail(failure: Exception) = errorMessage(failure.message.orEmpty())
     private fun errorMessage(message: String) { mutableState.update { it.copy(actionError = message.take(800).ifBlank { "操作未完成。" }) } }
 
     override fun onCleared() {
+        flushComposerDraft()
         closed = true
         flushCache()
         cancelAttachmentWork()
         closeMediaPreview()
-        discardSnapshots(prepared)
-        prepared.clear()
+        if (cache == null) discardSnapshots(prepared)
         super.onCleared()
     }
 

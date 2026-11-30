@@ -3,15 +3,18 @@ package local.codex.remote.data.remote
 import android.content.Context
 import androidx.annotation.MainThread
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.ConnectionConfig
+import local.codex.remote.EncryptedCache
 import local.codex.remote.RemoteLink
 import org.json.JSONObject
 import java.util.Collections
@@ -34,6 +37,21 @@ data class SynchronizationState(val epoch: String = "", val sequence: Long = 0, 
 
 data class RemoteCapabilities(val methods: Set<String> = emptySet(), val features: JsonSnapshot? = null)
 
+data class OperationReceipt(val operationId: String, val result: JSONObject)
+
+private val recordedMethods = setOf("turn/start", "turn/steer", "turn/interrupt", "remote/queue",
+    "thread/queue/add", "thread/queue/update", "thread/queue/remove", "thread/queue/removeAll", "thread/queue/moveToFront",
+    "thread/start", "thread/archive", "thread/unarchive", "thread/fork", "thread/revert", "thread/name/set",
+    "thread/metadata/update", "thread/section/move", "thread/goal/set", "thread/goal/clear", "thread/compact/start",
+    "remote/project/create", "remote/workspace/project/create", "remote/pending/respond", "remote/thread/pin", "review/start")
+private val readMethods = setOf("model/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list",
+    "thread/items/read", "thread/timeline/list", "thread/search", "thread/queue/list", "thread/goal/get", "project/list",
+    "project/read", "remote/sidebar/get", "remote/pending/list", "remote/operation/status", "remote/workspace/list",
+    "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",
+    "remote/image/info", "remote/image/read", "remote/image/chunk")
+private val definiteFailures = setOf("NOT_SENT", "LOCAL_BUSY", "BRIDGE_BUSY", "INVALID_PARAMS")
+private const val operationStatus = "remote/operation/status"
+
 data class CatalogState(
     val snapshot: JsonSnapshot? = null,
     val projects: List<JsonSnapshot> = emptyList(),
@@ -48,6 +66,7 @@ sealed interface RemoteEvent {
     val method: String
     val epoch: String
     val sequence: Long
+    val origin: PeerScope?
 }
 
 data class ControlEvent(
@@ -55,6 +74,7 @@ data class ControlEvent(
     override val epoch: String,
     override val sequence: Long,
     private val payload: JsonSnapshot,
+    override val origin: PeerScope? = null,
 ) : RemoteEvent {
     fun params(): JSONObject = payload.toJson()
 }
@@ -68,17 +88,20 @@ data class DeltaEvent(
     val itemId: String,
     val delta: String,
     val summaryIndex: Int,
+    override val origin: PeerScope? = null,
 ) : RemoteEvent
 
 private val deltaMethods = setOf("item/agentMessage/delta", "item/reasoning/summaryTextDelta",
     "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta")
 
-internal fun remoteEvent(method: String, epoch: String, sequence: Long, params: JSONObject): RemoteEvent {
+internal fun remoteEvent(method: String, epoch: String, sequence: Long, params: JSONObject, origin: PeerScope? = null): RemoteEvent {
     fun string(key: String) = (params.opt(key) as? String).orEmpty()
     return if (method in deltaMethods) DeltaEvent(method, epoch, sequence, string("threadId"), string("turnId"),
-        string("itemId"), string("delta"), params.optInt("summaryIndex"))
-    else ControlEvent(method, epoch, sequence, JsonSnapshot.capture(params))
+        string("itemId"), string("delta"), params.optInt("summaryIndex"), origin)
+    else ControlEvent(method, epoch, sequence, JsonSnapshot.capture(params), origin)
 }
+
+data class RemoteCompletion(val scope: PeerScope, val thread: String, val turn: String, val failed: Boolean, val summary: String)
 
 /** A defensive copy suitable for sharing with independent UI collectors. */
 class JsonSnapshot private constructor(private val encoded: String) {
@@ -111,13 +134,19 @@ class RemoteRepository private constructor(private val application: Context) : R
     private val pendingRequests = MutableStateFlow<List<JsonSnapshot>>(emptyList())
     val pending: StateFlow<List<JsonSnapshot>> = pendingRequests.asStateFlow()
 
-    // A lagging screen can re-read its transcript when it detects a gap in the sequence.
-    private val acceptedEvents = MutableSharedFlow<RemoteEvent>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val acceptedEvents = MutableSharedFlow<RemoteEvent>(extraBufferCapacity = 512)
     val events: SharedFlow<RemoteEvent> = acceptedEvents.asSharedFlow()
+    private val eventLoss = MutableStateFlow(0L)
+    val eventGaps = eventLoss.asStateFlow()
+    private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
+    val completions = finishedTurns.asStateFlow()
+    private val replyExcerpts = linkedMapOf<Pair<String, String>, String>()
 
     private val published = EventWatermark()
     private var pairing: ConnectionConfig? = null
     private var sessionCoordinator: RemoteLink.Listener? = null
+    private var peerGeneration = 0L
+    private var outbox: OutboundJournal? = null
 
     fun loadSavedPairing(): ConnectionConfig? = ConnectionConfig.load(application)
 
@@ -138,12 +167,16 @@ class RemoteRepository private constructor(private val application: Context) : R
             return
         }
         pairing = config
+        peerGeneration++
+        outbox = EncryptedCache.forPairing(application, config)?.let(::OutboundJournal)
         connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
         published.reset()
         syncState.value = SynchronizationState()
         available.value = RemoteCapabilities()
         catalogState.value = CatalogState()
         pendingRequests.value = emptyList()
+        finishedTurns.value = emptyList()
+        replyExcerpts.clear()
         link.connect(config)
     }
 
@@ -185,6 +218,10 @@ class RemoteRepository private constructor(private val application: Context) : R
         val currentEpoch = epoch.ifEmpty { previous.epoch }
         val currentSequence = if (previous.epoch == currentEpoch) maxOf(previous.sequence, sequence, 0) else maxOf(sequence, 0)
         published.begin(currentEpoch)
+        if (previous.epoch != currentEpoch) {
+            finishedTurns.value = emptyList()
+            replyExcerpts.clear()
+        }
         syncState.value = SynchronizationState(currentEpoch, currentSequence, ready && link.state() == RemoteLink.State.ONLINE)
     }
 
@@ -227,15 +264,137 @@ class RemoteRepository private constructor(private val application: Context) : R
         if (method.isEmpty() || !published.accept(epoch, sequence)) return
         val current = syncState.value
         if (sequence > current.sequence) syncState.value = current.copy(sequence = sequence)
+        val params = frame.optJSONObject("params") ?: JSONObject()
+        val origin = peerScope()
+        if (method == "item/completed" || method == "turn/completed") observeCompletion(method, origin, params)
         if (acceptedEvents.subscriptionCount.value > 0) {
-            acceptedEvents.tryEmit(remoteEvent(method, epoch, sequence, frame.optJSONObject("params") ?: JSONObject()))
+            if (!acceptedEvents.tryEmit(remoteEvent(method, epoch, sequence, params, origin))) eventLoss.value++
         }
     }
 
+    private fun observeCompletion(method: String, scope: PeerScope, params: JSONObject) {
+        val thread = params.optString("threadId")
+        if (thread.isEmpty() || scope.profileId.isEmpty() || scope.epoch.isEmpty()) return
+        if (method == "item/completed") {
+            val item = params.optJSONObject("item") ?: return
+            val turn = params.optString("turnId")
+            if (turn.isEmpty() || item.optString("type") != "agentMessage") return
+            replyExcerpts[thread to turn] = item.optString("text").trim().take(80)
+            while (replyExcerpts.size > 40) replyExcerpts.remove(replyExcerpts.keys.first())
+            return
+        }
+        val turn = params.optJSONObject("turn") ?: return
+        val id = turn.optString("id")
+        val status = turn.optString("status")
+        val excerpt = replyExcerpts.remove(thread to id).orEmpty()
+        if (id.isEmpty() || status !in setOf("completed", "failed")) return
+        val summary = if (status == "failed") turn.optJSONObject("error")?.optString("message").orEmpty().take(80) else excerpt
+        val entry = RemoteCompletion(scope, thread, id, status == "failed", summary)
+        if (finishedTurns.value.none { it.scope == scope && it.thread == thread && it.turn == id }) {
+            finishedTurns.value = (finishedTurns.value + entry).takeLast(64)
+        }
+    }
+
+    fun peerScope(): PeerScope = PeerScope(connection.value.profileId, synchronization.value.epoch, peerGeneration)
+    fun peerName(): String = pairing?.name().orEmpty()
+
     suspend fun call(method: String, params: JSONObject = JSONObject()): JSONObject = withContext(Dispatchers.Main.immediate) {
-        if (!syncState.value.ready) throw RemoteException("电脑尚未连接或正在同步。")
-        val request = JSONObject(params.toString())
-        awaitRemoteReply { reply -> link.call(method, request) { result, error -> reply(result, error) } }
+        if (method in recordedMethods) recordedCall(method, params).result
+        else request(peerScope(), method, JSONObject(params.toString()))
+    }
+
+    suspend fun recordedCall(method: String, params: JSONObject, suggestedId: String? = null): OperationReceipt =
+        withContext(Dispatchers.Main.immediate) {
+            val scope = peerScope()
+            checkPeer(scope)
+            val journal = outbox ?: throw RemoteException("无法保存发送记录。", "OUTBOX_UNAVAILABLE")
+            val request = JSONObject(params.toString())
+            val lane = operationLane(method, request)
+            val claim = journal.claim(scope, lane, method, operationFingerprint(method, request), suggestedId)
+            val operation = claim.record
+            try {
+                if (method == "turn/start" || method == "turn/steer") request.put("clientUserMessageId", operation.id)
+                val result = if (claim.recovering) awaitReceipt(scope, operation, request, allowOriginalSend = true)
+                    else try {
+                        request(scope, method, request, operation.id)
+                    } catch (failure: RemoteException) {
+                        if (failure.code in definiteFailures) {
+                            journal.reconcile(operation.id)
+                            throw failure
+                        }
+                        awaitReceipt(scope, operation, request, allowOriginalSend = true)
+                    }
+                if (!journal.reconcile(operation.id)) {
+                    throw OutcomeUnknown("电脑已接收操作，但手机无法更新回执记录。请先核对原会话。", operation.id)
+                }
+                OperationReceipt(operation.id, result)
+            } catch (failure: RemoteException) {
+                if (failure.code == "OPERATION_REJECTED") journal.reconcile(operation.id)
+                throw failure
+            } finally { journal.release(operation) }
+        }
+
+    suspend fun acknowledgeOperation(operationId: String): Boolean = withContext(Dispatchers.Main.immediate) {
+        outbox?.acknowledgeAfterChecking(operationId) == true
+    }
+
+    suspend fun unfinishedTurn(threadId: String): String? = withContext(Dispatchers.Main.immediate) {
+        val current = outbox
+        val id = current?.unfinishedIn("turn:$threadId")
+        id.takeIf { current === outbox }
+    }
+
+    private suspend fun awaitReceipt(scope: PeerScope, operation: OutboundOperation, payload: JSONObject,
+        allowOriginalSend: Boolean): JSONObject {
+        val unknown = OutcomeUnknown("电脑可能已收到操作。请先核对原会话，或用相同内容重新查询回执。", operation.id)
+        if (scope != peerScope()) throw unknown
+        if (!synchronization.value.ready) {
+            val connected = withTimeoutOrNull(6_000) { synchronization.first { it.ready || peerScope() != scope } }
+            if (connected?.ready != true || peerScope() != scope) throw unknown
+        }
+        if (operationStatus !in capabilities.value.methods) throw unknown
+        repeat(4) { attempt ->
+            val query = JSONObject().put("operationId", operation.id).put("operationEpoch", operation.epoch)
+            val receipt = try { request(scope, operationStatus, query) } catch (_: RemoteException) { throw unknown }
+            when (receipt.optString("state")) {
+                "accepted" -> return receipt.optJSONObject("receipt") ?: JSONObject().put("reconciled", true)
+                "rejected" -> throw RemoteException("电脑确认这项操作已拒绝。", "OPERATION_REJECTED")
+                "missing" -> if (allowOriginalSend) {
+                    return try { request(scope, operation.method, payload, operation.id) }
+                    catch (_: RemoteException) { awaitReceipt(scope, operation, payload, allowOriginalSend = false) }
+                } else throw unknown
+                "pending" -> if (attempt < 3) delay(450L * (attempt + 1))
+                else -> throw unknown
+            }
+        }
+        throw unknown
+    }
+
+    private suspend fun request(scope: PeerScope, method: String, params: JSONObject, id: String? = null): JSONObject {
+        checkPeer(scope)
+        val result = awaitCancellableReply<JSONObject> { reply ->
+            link.request(method, params, id, method in readMethods) { value, error, code -> reply(value, error, code) }
+        }
+        if (scope != peerScope() || !syncState.value.ready) {
+            throw RemoteException("收到回执前电脑连接已变化。", "RESPONSE_SCOPE_CHANGED")
+        }
+        return result
+    }
+
+    private fun checkPeer(scope: PeerScope) {
+        if (scope != peerScope()) throw RemoteException("电脑连接已变化，请重新打开当前页面。", "OPERATION_SCOPE_CHANGED")
+        if (!syncState.value.ready) throw RemoteException("电脑尚未连接或正在同步。", "NOT_SENT")
+    }
+
+    private fun operationLane(method: String, params: JSONObject): String {
+        val thread = params.optString("threadId")
+        val request = params.optString("requestId")
+        return when {
+            request.isNotEmpty() -> "request:$request"
+            thread.isNotEmpty() && (method.startsWith("turn/") || method.startsWith("thread/queue/") || method == "remote/queue") -> "turn:$thread"
+            thread.isNotEmpty() -> "$method:$thread"
+            else -> "$method:${params.optString("projectId")}"
+        }
     }
 
     private fun snapshots(values: Collection<JSONObject>): List<JsonSnapshot> =

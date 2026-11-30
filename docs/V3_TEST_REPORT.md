@@ -25,3 +25,22 @@
 | 采样点 PSS | 137,774 KiB | NOT_RUN |
 
 原始数据与截图存于本机 `CodexRemoteBuild/v3-baseline`，文件为 `home.png`、`stream-complete.png`、`ime.png`、`stream-gfxinfo.txt`、`stream-meminfo.txt`。本阶段未做发布签名、真机和性能发布门槛验收。
+
+## S1 可靠性与安全
+
+仍在 `codex/mobile-workspace-overhaul`。`RemoteLink`、`RemoteRepository`、`OutboundJournal` 和桌面控制器实现持久的待确认发送、同 ID 核对及安全重试。旧桥接仍可连接，无法查回执时手机保留待确认状态。加密、配对和权限规则沿用原有边界。
+
+`ReplayWindow` 和 `WorkspaceConnection` 校验重放目标水位，重放不足时刷新目录和待处理请求，会话历史通过校验后才开放写操作。`DashboardHost` 和 `ComposerDraft` 保留导航和重启后的草稿作用域。审批详情显示目标和请求时间，通知快捷操作需要用户主动开启。导出逐项标记内容缺失。
+
+| 命令或场景 | 实际结果 |
+| --- | --- |
+| `node --test desktop/*.test.mjs` | 73/73 通过，新增回执丢失、501 个事件的冻结水位和桌面账号切换拒收迟到读取 |
+| `gradlew.bat -p android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug --offline --no-daemon --no-watch-fs` | APK 构建成功，64/64 Android 单测通过 |
+| API 36 UI 丢回执 | 通过文件导入隔离连接，普通文本发送后注入一次成功回执丢失。桥接记录 1 次成功 `turn/start`，超时后记录成功 `remote/operation/status`，手机显示合成回复 |
+| API 36 UI 草稿恢复 | 输入后返回列表、重开会话、切后台、强制停止进程和重启。原草稿恢复 |
+
+截图 `receipt-reconciled.png` 和 `draft-restored.png` 位于 `CodexRemoteBuild/v3-s1`。测试使用独立桌面 Codex home、预览桌面进程和本机测试中转。仍待验证完整弱网与双电脑矩阵、锁屏和并行审批、重启后的多附件、事件洪峰及跨版本回执。S1 发布门槛仍未满足。
+
+### NEW-01 基线 lint 错误
+
+针对 API 26 将 API 27 导航栏属性移至版本限定资源，并让目录选择器在 Compose 中用生命周期感知的 Flow 收集。构建和 lint 可用于后续阶段回归。

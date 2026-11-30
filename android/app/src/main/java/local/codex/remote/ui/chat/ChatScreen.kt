@@ -195,6 +195,8 @@ internal fun ChatScreen(
                 if (success != null) snackbar.showSnackbar(success)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (unknown: local.codex.remote.data.remote.OutcomeUnknown) {
+                viewModel.showUncertainOperation(unknown)
             } catch (failure: Exception) {
                 snackbar.showSnackbar(failure.message?.take(500) ?: "操作未完成。")
             }
@@ -332,6 +334,21 @@ internal fun ChatScreen(
                 modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
             )
         }
+        if (state.uncertainOperationId != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("上一项操作待确认。请先核对原会话。", Modifier.weight(1f),
+                    style = CodexTypography.captionMeta, color = colors.textSecondary)
+                androidx.compose.material3.TextButton(onClick = {
+                    openSheet(ChatOverlay.Confirm("结束回执等待", "请确认你已检查桌面原会话的执行结果。",
+                        "我已核对", viewModel::acknowledgeUncertainOperation))
+                }) { Text("核对结果") }
+            }
+        }
+        if (state.draftNotice.isNotEmpty()) {
+            Text(state.draftNotice, Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
+                style = CodexTypography.captionMeta, color = colors.statusPending)
+        }
         if (state.tab == SessionTab.CONVERSATION) {
             ChatComposer(
                 threadId = state.threadId, composer = state.composer, ready = state.ready, running = running,
@@ -401,7 +418,8 @@ internal fun ChatScreen(
         is ChatOverlay.Approval -> state.pending.firstOrNull { it.id == current.id }?.let { request ->
             ApprovalSheet(request, state.ready, onDismiss = { viewModel.clearActionError(); closeSheet() },
                 viewModel::resolveApproval, viewModel::resolveQuestions,
-                submitting = state.resolvingRequestId == request.id, error = state.actionError)
+                submitting = state.resolvingRequestId == request.id, error = state.actionError,
+                computer = viewModel.currentComputerName(), project = state.projectName)
         }
         ChatOverlay.Search -> LoadedChatSearchSheet(state.rows, ::closeSheet) { row ->
             closeSheet()

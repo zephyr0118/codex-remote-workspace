@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
@@ -21,7 +21,7 @@ const approvals = new Set([
 ]);
 
 const readOnly = new Set([
-  "remote/status", "remote/sync", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
+  "remote/status", "remote/sync", "remote/operation/status", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
   "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
   "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
@@ -33,7 +33,7 @@ const sidebarEvents = new Set([
 ]);
 const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
 const projectCreate = "remote/project/create";
-const remoteMethods = [...methods, workspaceList, workspaceProject, ...projectFileMethods];
+const remoteMethods = [...methods, "remote/operation/status", workspaceList, workspaceProject, ...projectFileMethods];
 const heavyRead = new Set(["thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get"]);
 const readTimeout = 25_000;
 const defaultTimeout = 10_000;
@@ -56,6 +56,12 @@ const definedId = (id) => typeof id === "string" || typeof id === "number";
 
 function encodeSize(value) { return Buffer.byteLength(JSON.stringify(value)); }
 
+function operationDigest(method, params) {
+  const canonical = JSON.stringify([method, params], (_, value) => object(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
 function operationError(message, code) {
   return Object.assign(new Error(message), { code });
 }
@@ -75,7 +81,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const pending = new Map();
   const settled = new Map();
   const rpcCalls = new Map();
-  const usedMutationIds = new Set();
+  const operations = new Map();
   const uploads = createAttachmentUploads();
   const workspace = createWorkspaceBrowser(workspaceRoots);
   const replay = [];
@@ -267,11 +273,12 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (approvals.has(frame.method) && definedId(frame.id) && typeof frame.params?.threadId === "string") {
       const key = rpcId(frame.id);
       if (waiting.has(key)) return false;
-      const request = { requestId: randomUUID(), method: frame.method, params: frame.params, nativeId: frame.id };
+      const params = { ...frame.params, remoteRequestedAtMs: Date.now() };
+      const request = { requestId: randomUUID(), method: frame.method, params, nativeId: frame.id };
       if (pending.size >= 64) return false;
       pending.set(request.requestId, request);
       waiting.set(key, request);
-      event(frame.method, { ...frame.params, requestId: request.requestId });
+      event(frame.method, { ...params, requestId: request.requestId });
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
       if (frame.method === "turn/completed") {
@@ -324,15 +331,19 @@ export function createController({ send, deliver, experimental = false, sidebarH
     flushDelta();
     const after = Number.isSafeInteger(params.after) && params.after >= 0 ? params.after : 0;
     const complete = (!params.epoch || params.epoch === epoch) && after <= seq && (!replay.length || after >= replay[0].message.seq - 1);
+    const target = Number.isSafeInteger(params.through) && params.through >= after ? Math.min(params.through, seq) : seq;
     const messages = [];
     let bytes = 0;
     if (complete) for (const entry of replay) {
       if (entry.message.seq <= after) continue;
+      if (entry.message.seq > target) break;
       if (bytes + entry.bytes > replyBudget - 8192) break;
       bytes += entry.bytes + 1;
       messages.push(entry.message);
     }
-    return { epoch, latest: seq, nextAfter: messages.at(-1)?.seq ?? (complete ? after : seq), complete, events: messages };
+    const nextAfter = messages.at(-1)?.seq ?? (complete ? after : seq);
+    return { epoch, latest: seq, target, nextAfter, complete, windowAvailable: complete,
+      hasMore: complete && nextAfter < target, fullResyncRequired: !complete, events: messages };
   }
 
   function supportsProjectPicker() {
@@ -405,6 +416,18 @@ export function createController({ send, deliver, experimental = false, sidebarH
         sidebar: { incremental: true, threadMetadata: true } },
     };
     if (method === "remote/sync") return synchronize(params);
+    if (method === "remote/operation/status") {
+      if (typeof params.operationId !== "string" || !uuid.test(params.operationId)) {
+        throw new Error("无法识别操作编号");
+      }
+      if (params.operationEpoch !== epoch) return { state: "differentEpoch" };
+      const operation = operations.get(params.operationId);
+      if (!operation) return { state: "missing" };
+      if (operation.account !== accountRevision) return { state: "differentEpoch" };
+      const receipt = settled.get(params.operationId);
+      return { state: operation.state,
+        ...(receipt?.ok && encodeSize(receipt.result) <= 128_000 ? { receipt: receipt.result } : {}) };
+    }
     if (method === "remote/sidebar/get") return sidebar(params);
     if (method === "remote/pending/list") {
       return { data: [...pending.values()].map(({ nativeId, ...item }) => item) };
@@ -427,44 +450,69 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !remoteMethods.includes(command.method)) return;
     const { id, method } = command;
     const reply = (message) => deliver(message, { gzip: command.acceptCompression === "gzip" && message.ok === true });
+    const reject = (code, error) => reply({ type: "result", id, ok: false, code, error });
     const mutate = !readOnly.has(method);
     const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
     if (mutate && command.epoch !== epoch) {
-      deliver({ type: "result", id, ok: false, error: "电脑已重新连接。请刷新原会话并核对之前的操作" });
+      reject("OPERATION_SCOPE_CHANGED", "电脑已重新连接。请刷新原会话并核对之前的操作");
       return;
     }
-    const previous = settled.get(id);
-    if (previous) { reply(previous); return; }
-    if (waitingCommands.has(id)) return;
-    if (waitingCommands.size >= 24 || (remember && usedMutationIds.size >= 64_000)) {
-      deliver({ type: "result", id, ok: false, error: "电脑端忙，请稍后刷新" });
-      return;
-    }
-    if (remember && usedMutationIds.has(id)) {
-      deliver({ type: "result", id, ok: false, error: "电脑已收到这项操作，请在原会话中查看结果" });
-      return;
-    }
-    if (remember) usedMutationIds.add(id);
-    waitingCommands.add(id);
     const params = command.params ?? {};
+    if (!object(params)) { reject("INVALID_PARAMS", "操作参数格式无效"); return; }
+    let operation;
+    if (remember) {
+      let digest;
+      try { digest = operationDigest(method, params); }
+      catch { reject("INVALID_PARAMS", "操作参数格式无效"); return; }
+      const previous = operations.get(id);
+      if (previous) {
+        if (previous.account !== accountRevision) reject("OPERATION_SCOPE_CHANGED", "桌面已切换账号，请先核对原操作");
+        else if (previous.digest !== digest) reject("OPERATION_ID_CONFLICT", "操作编号已用于不同的内容");
+        else if (settled.has(id)) reply(settled.get(id));
+        else if (previous.state !== "pending") reject("OPERATION_RECEIPT_EXPIRED", "请在原会话中核对操作结果");
+        return;
+      }
+      operation = { digest, account: accountRevision, state: "pending" };
+    } else if (operations.has(id)) {
+      reject("OPERATION_ID_CONFLICT", "操作编号已用于不同的请求");
+      return;
+    }
+    if (waitingCommands.has(id)) return;
+    const capacity = readOnly.has(method) && method !== "remote/operation/status" ? 20 : 24;
+    if (waitingCommands.size >= capacity || (remember && operations.size >= 64_000)) {
+      reject("BRIDGE_BUSY", "电脑端忙，请稍后刷新");
+      return;
+    }
+    if (operation) operations.set(id, operation);
+    waitingCommands.add(id);
+    const owner = accountRevision;
     const started = performance.now();
     let failureCode;
+    let applied = false;
     Promise.resolve().then(async () => {
-      if (!object(params)) throw new Error("操作参数格式无效");
-      const result = removeUnpublishedDetails(await handle(method, params, id));
+      if (owner !== accountRevision) throw operationError("桌面已切换账号", "OPERATION_SCOPE_CHANGED");
+      const native = await handle(method, params, id);
+      applied = true;
+      const result = removeUnpublishedDetails(native);
       const response = { type: "result", id, ok: true, result };
       if (encodeSize(response) > Math.min(replyBudget, plainLimit)) throw new Error("结果过大，请缩小页面大小后重试");
       return response;
     }).catch((error) => {
       failureCode = Number.isSafeInteger(error?.code) || diagnosticErrors.has(error?.code) ? error.code : "REQUEST_FAILED";
-      return { type: "result", id, ok: false, error: short(error?.message, 640) || "操作失败" };
+      const code = applied ? "OPERATION_RECEIPT_EXPIRED" : failureCode;
+      return { type: "result", id, ok: false, code, error: short(error?.message, 640) || "操作失败" };
     }).then((response) => {
       waitingCommands.delete(id);
       try { onRpc({ method, durationMs: Math.round(performance.now() - started), ok: response.ok, code: failureCode }); }
       catch { /* Diagnostics must not block the application response. */ }
-      if (remember) {
+      if (operation) {
+        operation.state = applied || response.ok ? "accepted" : diagnosticErrors.has(failureCode) ? "unknown" : "rejected";
         settled.set(id, response);
         if (settled.size > 128) settled.delete(settled.keys().next().value);
+      }
+      if (owner !== accountRevision) {
+        reject("OPERATION_SCOPE_CHANGED", "桌面已切换账号，请先核对原操作");
+        return;
       }
       reply(response);
     });

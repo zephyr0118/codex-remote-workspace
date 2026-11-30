@@ -20,7 +20,6 @@ import kotlinx.coroutines.launch
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.PendingRequestUiState
-import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.data.remote.RemoteRepository
 import java.util.UUID
 
@@ -31,6 +30,11 @@ internal const val openAlertAction = "local.codex.remote.OPEN_NOTIFICATION"
 
 internal data class AlertTarget(val profile: String, val epoch: String, val thread: String, val request: String = "")
 internal data class ApprovalTicket(val target: AlertTarget, val decision: String, val issuedAt: Long)
+private data class NoticePreferences(val hideDetails: Boolean, val shortcuts: Boolean)
+
+internal fun approvalShortcutAllowed(enabled: Boolean, kind: PendingRequestKind, decision: String): Boolean =
+    enabled && kind != PendingRequestKind.QUESTION && (decision == "decline" ||
+        decision == "accept" && kind == PendingRequestKind.FILE_CHANGES)
 
 internal fun approvalStillValid(
     target: AlertTarget,
@@ -71,8 +75,7 @@ internal class WorkspaceAlerts(
 ) {
     private val repository = workspace.repository()
     private val notifications = context.getSystemService(NotificationManager::class.java)
-    private val pendingNotices = linkedMapOf<AlertTarget, Boolean>()
-    private val excerpts = linkedMapOf<Pair<String, String>, String>()
+    private val pendingNotices = linkedMapOf<AlertTarget, NoticePreferences>()
     private var pendingJob: Job? = null
     private var completedJob: Job? = null
 
@@ -84,57 +87,39 @@ internal class WorkspaceAlerts(
         pendingJob = scope.launch {
             val connectionProfile = repository.connection.map { it.profileId }.distinctUntilChanged()
             val syncStatus = repository.synchronization.map { it.copy(sequence = 0) }.distinctUntilChanged()
+            val noticePreferences = combine(preferences.privateNotifications, preferences.approvalShortcuts, ::NoticePreferences)
             combine(repository.pending, syncStatus, connectionProfile, AlertForeground.visible,
-                preferences.privateNotifications) { list, sync, profile, visible, hideDetails ->
+                noticePreferences) { list, sync, profile, visible, policy ->
                 val requests = if (visible || !sync.ready || profile.isBlank()) emptyMap()
                 else parsePending(list).take(20).associateBy {
                     AlertTarget(profile, sync.epoch, it.threadId, it.id)
                 }
-                requests to hideDetails
-            }.collect { (requests, hideDetails) ->
+                requests to policy
+            }.collect { (requests, policy) ->
                 pendingNotices.keys.filterNot { it in requests }.forEach(::cancel)
                 requests.forEach { (target, request) ->
-                    if (pendingNotices[target] != hideDetails) {
+                    if (pendingNotices[target] != policy) {
                         ApprovalTickets.remove(target)
-                        approval(target, request, hideDetails)
-                        pendingNotices[target] = hideDetails
+                        approval(target, request, policy)
+                        pendingNotices[target] = policy
                     }
                 }
             }
         }
         completedJob = scope.launch {
-            repository.events.collect { message ->
-                if (message !is ControlEvent || (message.method != "item/completed" && message.method != "turn/completed")) return@collect
-                val params = message.params()
-                val thread = Json.string(params, "threadId")
-                if (thread.isBlank()) return@collect
-                if (message.method == "item/completed") {
-                    val item = params.optJSONObject("item")
-                    if (Json.string(item, "type") == "agentMessage") {
-                        val id = Json.string(params, "turnId")
-                        excerpts[thread to id] = summary(Json.string(item, "text"))
-                        while (excerpts.size > 40) excerpts.remove(excerpts.keys.first())
-                    }
-                    return@collect
-                }
-                if (message.method != "turn/completed") return@collect
-                val turn = params.optJSONObject("turn")
-                val id = Json.string(turn, "id")
-                val excerpt = excerpts.remove(thread to id).orEmpty()
+            var observed = repository.completions.value.toSet()
+            repository.completions.collect { entries ->
+                val next = entries.filterNot { it in observed }
+                observed = entries.toSet()
                 if (AlertForeground.visible.value) return@collect
-                val profile = repository.connection.value.profileId
-                val epoch = repository.synchronization.value.epoch
-                if (profile.isBlank() || message.epoch != epoch) return@collect
-                val status = Json.string(turn, "status")
-                if (status == "interrupted" || status == "cancelled") return@collect
-                val failed = status == "failed"
-                val label = if (failed) "Codex 任务失败" else "Codex 任务已完成"
-                val failure = summary(Json.string(turn?.optJSONObject("error"), "message"))
-                val target = AlertTarget(profile, epoch, thread)
-                val details = if (failed) failure else excerpt
-                publishNotice("completion/$profile/$thread/$id", notice(
-                    completionChannel, target, label, details.ifBlank { label }, preferences.privateNotifications.value,
-                ).build())
+                for (entry in next) {
+                    if (entry.scope != repository.peerScope()) continue
+                    val label = if (entry.failed) "Codex 任务失败" else "Codex 任务已完成"
+                    val target = AlertTarget(entry.scope.profileId, entry.scope.epoch, entry.thread)
+                    publishNotice("completion/${target.profile}/${target.epoch}/${target.thread}/${entry.turn}", notice(
+                        completionChannel, target, label, summary(entry.summary).ifBlank { label }, preferences.privateNotifications.value,
+                    ).build())
+                }
             }
         }
     }
@@ -157,16 +142,16 @@ internal class WorkspaceAlerts(
             .setAutoCancel(true).setOnlyAlertOnce(true)
     }
 
-    private fun approval(target: AlertTarget, request: PendingRequestUiState, hideDetails: Boolean) {
+    private fun approval(target: AlertTarget, request: PendingRequestUiState, policy: NoticePreferences) {
         val question = request.kind == PendingRequestKind.QUESTION
         val headline = if (question) "Codex 有问题等你回答" else "Codex 有新的审批请求"
         val details = summary(if (question) request.questions.firstOrNull()?.question.orEmpty()
             else request.command.ifBlank { request.reason }).ifBlank { headline }
-        val builder = notice(approvalsChannel, target, headline, details, hideDetails)
+        val builder = notice(approvalsChannel, target, headline, details, policy.hideDetails)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
         if (!question && "remote/pending/respond" in repository.capabilities.value.methods) {
             for ((choice, label) in listOf("accept" to "批准", "decline" to "拒绝")) {
-                if (choice !in request.availableDecisions) continue
+                if (choice !in request.availableDecisions || !approvalShortcutAllowed(policy.shortcuts, request.kind, choice)) continue
                 val nonce = ApprovalTickets.create(target, choice)
                 val intent = Intent(context, NotificationActionReceiver::class.java)
                     .setAction(noticeAction).setData(android.net.Uri.parse("codex-remote-notification://decision/$nonce"))
@@ -193,7 +178,6 @@ internal class WorkspaceAlerts(
         pendingJob?.cancel()
         completedJob?.cancel()
         pendingNotices.keys.toList().forEach(::cancel)
-        excerpts.clear()
     }
 }
 
@@ -219,8 +203,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val repository = WorkspaceConnection.get(context).repository()
         val sync = repository.synchronization.value
         val target = ticket.target
-        if (!sync.ready || !approvalStillValid(target, ticket.decision, repository.connection.value.profileId,
-                sync.epoch, parsePending(repository.pending.value))) return
+        val pendingRequests = parsePending(repository.pending.value)
+        val request = pendingRequests.firstOrNull { it.id == target.request } ?: return
+        if (!approvalShortcutAllowed(PreferencesStore.get(context).approvalShortcuts.value, request.kind, ticket.decision) ||
+            !sync.ready || !approvalStillValid(target, ticket.decision, repository.connection.value.profileId,
+                sync.epoch, pendingRequests)) return
         val manager = context.getSystemService(NotificationManager::class.java)
         val pending = goAsync()
         val scope = CoroutineScope(Dispatchers.Main.immediate)

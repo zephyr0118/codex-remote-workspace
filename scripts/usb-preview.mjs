@@ -109,7 +109,7 @@ async function respond(req, res) {
     "补丁验收完成。",
   ] : ["示例补丁未写入，请检查测试环境的工作区权限。"]) : speedProbe ? [
     `验收：${serviceTier === "priority" ? "Fast" : serviceTier == null ? "标准" : "未知档位"}。`,
-  ] : [
+  ] : prompt === "preview-drop-ack" ? ["V3 回执恢复样例完成。"] : [
     "USB 预览已连通。\n\n",
     "这条消息经过本机 Codex App Server 和加密中转，正在流式显示。\n\n",
     "你可以返回导航，切换项目并继续会话。",
@@ -231,7 +231,9 @@ stream_max_retries = 0
     CODEX_REMOTE_PROJECT_FOLDER_HINT: extraProject };
   delete env.OPENAI_API_KEY;
   if (process.argv.includes("--trace")) env.CODEX_REMOTE_PREVIEW_TRACE = "1";
-  bridge = spawn(process.execPath, [join(root, "desktop", "bridge.mjs"), "app-server"], {
+  const faultArguments = process.argv.includes("--v3-drop-first-ack")
+    ? ["--import", new URL("../tests/drop-preview-receipt.mjs", import.meta.url).href] : [];
+  bridge = spawn(process.execPath, [...faultArguments, join(root, "desktop", "bridge.mjs"), "app-server"], {
     env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
   });
   nativeLines = createInterface({ input: bridge.stdout });

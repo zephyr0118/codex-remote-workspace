@@ -36,6 +36,13 @@ class PreferencesStore private constructor(context: Context) {
     val backgroundConnection: StateFlow<Boolean> = keepConnection.asStateFlow()
     private val hideNotificationDetails = MutableStateFlow(settings.getBoolean("private-notifications", true))
     val privateNotifications: StateFlow<Boolean> = hideNotificationDetails.asStateFlow()
+    private val allowNotificationActions = MutableStateFlow(settings.getBoolean("approval-shortcuts", false))
+    val approvalShortcuts: StateFlow<Boolean> = allowNotificationActions.asStateFlow()
+
+    fun setApprovalShortcuts(enabled: Boolean) {
+        settings.edit().putBoolean("approval-shortcuts", enabled).apply()
+        allowNotificationActions.value = enabled
+    }
 
     fun setPrivateNotifications(enabled: Boolean) {
         if (hideNotificationDetails.value == enabled) return

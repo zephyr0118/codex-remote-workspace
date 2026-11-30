@@ -136,6 +136,8 @@ fun PairingScreen(
     compression: Boolean = false,
     privateNotifications: Boolean = true,
     onPrivateNotifications: (Boolean) -> Unit = {},
+    approvalShortcuts: Boolean = false,
+    onApprovalShortcuts: (Boolean) -> Unit = {},
 ) {
     val palette = CodexTheme.colors
     val focus = LocalFocusManager.current
@@ -316,6 +318,17 @@ fun PairingScreen(
                         contentDescription = "锁屏隐藏通知敏感内容"
                     })
                 }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("通知栏审批快捷操作", style = CodexTypography.bodyDefault)
+                    Text("开启后可拒绝请求或批准文件变更。执行命令和授予权限需打开详情。",
+                        style = CodexTypography.captionMeta, color = palette.textSecondary)
+                }
+                Switch(approvalShortcuts, onApprovalShortcuts, modifier = Modifier.semantics {
+                    contentDescription = "通知栏审批快捷操作"
+                })
             }
             ConnectionDiagnostics(connection, methods, compression)
         }

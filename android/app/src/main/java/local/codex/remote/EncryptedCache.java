@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 import javax.crypto.Cipher;
@@ -56,7 +57,7 @@ public final class EncryptedCache {
         this.partition = partition;
     }
 
-    static EncryptedCache forPairing(Context context, ConnectionConfig config) {
+    public static EncryptedCache forPairing(Context context, ConnectionConfig config) {
         if (config == null) return null;
         MessageDigest identity = digest();
         identity.update(config.key);
@@ -89,14 +90,38 @@ public final class EncryptedCache {
     }
 
     public void write(String record, Supplier<JSONObject> snapshot) {
+        writeConfirmed(record, snapshot, ignored -> {});
+    }
+
+    public void readConfirmed(String record, BiConsumer<JSONObject, Boolean> ready) {
         AtomicFile entry = entry(record);
-        if (entry == null || snapshot == null || !enabled.get()) return;
+        if (entry == null || !enabled.get()) {
+            MAIN.post(() -> ready.accept(null, false));
+            return;
+        }
         IO.execute(() -> {
-            if (!enabled.get()) return;
-            JSONObject value;
-            try { value = snapshot.get(); }
-            catch (RuntimeException unavailable) { return; }
-            if (value != null && encrypt(entry, record, value) && record.startsWith("chat-")) pruneChats();
+            File file = entry.getBaseFile();
+            boolean exists = file.exists() || new File(file.getPath() + ".bak").exists();
+            JSONObject value = exists && enabled.get() ? decrypt(entry, record) : null;
+            MAIN.post(() -> ready.accept(value, enabled.get() && (!exists || value != null)));
+        });
+    }
+
+    public void writeConfirmed(String record, Supplier<JSONObject> snapshot, Consumer<Boolean> complete) {
+        AtomicFile entry = entry(record);
+        if (entry == null || snapshot == null || !enabled.get()) {
+            MAIN.post(() -> complete.accept(false));
+            return;
+        }
+        IO.execute(() -> {
+            boolean saved = false;
+            try {
+                JSONObject value = enabled.get() ? snapshot.get() : null;
+                saved = value != null && encrypt(entry, record, value);
+                if (saved && record.startsWith("chat-")) pruneChats();
+            } catch (RuntimeException unavailable) { /* Report failure without serializing the exception. */ }
+            boolean result = saved;
+            MAIN.post(() -> complete.accept(result));
         });
     }
 
@@ -110,7 +135,7 @@ public final class EncryptedCache {
         IO.execute(() -> {
             File[] records = directory.listFiles();
             if (records != null) for (File record : records) {
-                if (record.isFile() && record.getName().matches("(?:chat|sidebar|drafts)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
+                if (record.isFile() && record.getName().matches("(?:chat|sidebar|drafts|outbox|composer)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
                     record.delete();
                 }
             }
@@ -119,7 +144,7 @@ public final class EncryptedCache {
     }
 
     private AtomicFile entry(String record) {
-        if (record == null || !record.matches("sidebar-v1|drafts-v1|chat-[a-fA-F0-9-]{36}")) return null;
+        if (record == null || !record.matches("sidebar-v1|drafts-v1|outbox-v1|(?:chat|composer)-[a-fA-F0-9-]{36}")) return null;
         String prefix = record.substring(0, record.indexOf('-') + 1);
         String safeName = prefix
             + hex(digest().digest(record.getBytes(StandardCharsets.UTF_8)));

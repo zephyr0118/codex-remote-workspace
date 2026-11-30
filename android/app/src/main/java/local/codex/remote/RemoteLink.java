@@ -19,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -50,7 +51,11 @@ public final class RemoteLink {
         void done(JSONObject result, String error);
     }
 
-    private record Pending(Result callback, Runnable expiry, String method) {}
+    public interface DetailedResult {
+        void done(JSONObject result, String error, String code);
+    }
+
+    private record Pending(DetailedResult callback, Runnable expiry, String method, AtomicBoolean cancelled) {}
 
     private static final int LIMIT = 16 * 1024 * 1024;
     static final long FAST_LAN_TIMEOUT_MS = 1_800;
@@ -360,9 +365,10 @@ public final class RemoteLink {
                     var formats = features == null ? null : features.optJSONArray("compression");
                     gzip = formats != null && "gzip".equals(formats.optString(0));
                 }
-                item.callback.done(value, null);
+                item.callback.done(value, null, null);
             } else {
-                item.callback.done(null, Json.first(Json.string(frame, "error"), "电脑拒绝了这项操作。"));
+                item.callback.done(null, Json.first(Json.string(frame, "error"), "电脑拒绝了这项操作。"),
+                    frame.has("code") ? frame.optString("code", "RPC_REJECTED") : "RPC_REJECTED");
             }
         }
     }
@@ -386,26 +392,33 @@ public final class RemoteLink {
     }
 
     public void call(String method, JSONObject params, Result complete) {
+        request(method, params, null, false, (value, error, code) -> complete.done(value, error));
+    }
+
+    public Runnable request(String method, JSONObject params, String operationId, boolean cancellable, DetailedResult complete) {
+        Runnable noCancellation = () -> {};
         if (socket == null || state != State.ONLINE || !ready || config == null) {
-            complete.done(null, "连接尚未就绪。");
-            return;
+            complete.done(null, "连接尚未就绪。", "NOT_SENT");
+            return noCancellation;
         }
-        if (pending.size() >= 64) {
-            complete.done(null, "等待电脑返回上一批操作后再试。");
-            return;
+        if (pending.size() >= (cancellable ? 56 : 64)) {
+            complete.done(null, "等待电脑返回上一批操作后再试。", "LOCAL_BUSY");
+            return noCancellation;
         }
         String clientId = Json.string(params, "clientUserMessageId");
-        String id = (method.equals("turn/start") || method.equals("turn/steer")) && !clientId.isEmpty()
-            ? clientId : UUID.randomUUID().toString();
+        String id = operationId != null ? operationId :
+            (method.equals("turn/start") || method.equals("turn/steer")) && !clientId.isEmpty()
+                ? clientId : UUID.randomUUID().toString();
         if (pending.containsKey(id)) {
-            complete.done(null, "这条消息正在等待电脑确认。");
-            return;
+            complete.done(null, "这条消息正在等待电脑确认。", "IN_FLIGHT");
+            return noCancellation;
         }
         WebSocket target = socket;
         Runnable expiry = () -> {
             Pending expired = pending.remove(id);
             if (expired == null) return;
-            expired.callback.done(null, "电脑回复超时。请先核对是否已执行。");
+            expired.cancelled.set(true);
+            expired.callback.done(null, "电脑回复超时。请先核对是否已执行。", "TIMEOUT");
             // A receipt or idempotent reservation timing out indicates that the upload link has stalled.
             if (target == socket && ("remote/attachment/status".equals(method) ||
                 ("remote/attachment/start".equals(method) && params.has("uploadId")))) forceReconnect();
@@ -417,7 +430,7 @@ public final class RemoteLink {
         }
         SecretKeySpec key = config.wireKey;
         boolean compress = gzip;
-        Pending operation = new Pending(complete, expiry, method);
+        Pending operation = new Pending(complete, expiry, method, new AtomicBoolean());
         pending.put(id, operation);
         // The bridge grants bulk reads 25 seconds. Leave time for the encrypted round trip as well.
         long timeout = switch (method) {
@@ -427,6 +440,7 @@ public final class RemoteLink {
         };
         main.postDelayed(expiry, timeout);
         encryption.execute(() -> {
+            if (operation.cancelled.get()) return;
             try {
                 String encrypted = seal(plain, key, compress);
                 main.post(() -> {
@@ -443,13 +457,22 @@ public final class RemoteLink {
                 main.post(() -> failUnsent(id, operation, "无法加密或发送这项操作。"));
             }
         });
+        if (!cancellable) return noCancellation;
+        return () -> {
+            operation.cancelled.set(true);
+            main.post(() -> {
+                if (!pending.remove(id, operation)) return;
+                main.removeCallbacks(expiry);
+            });
+        };
     }
 
     private void failUnsent(String id, Pending operation, String error) {
         if (pending.get(id) != operation) return;
         pending.remove(id);
+        operation.cancelled.set(true);
         main.removeCallbacks(operation.expiry);
-        operation.callback.done(null, error);
+        operation.callback.done(null, error, "NOT_SENT");
     }
 
     private void lose(WebSocket ws, String detail, boolean retryable) {
@@ -498,8 +521,9 @@ public final class RemoteLink {
         var unsettled = new ArrayList<>(pending.values());
         pending.clear();
         for (Pending item : unsettled) {
+            item.cancelled.set(true);
             main.removeCallbacks(item.expiry);
-            item.callback.done(null, error);
+            item.callback.done(null, error, "CONNECTION_LOST");
         }
     }
 

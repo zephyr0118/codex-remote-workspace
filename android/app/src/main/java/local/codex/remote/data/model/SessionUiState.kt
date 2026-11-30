@@ -31,6 +31,7 @@ data class PendingRequestUiState(
     val permissions: String,
     val availableDecisions: List<String>,
     val questions: List<PendingQuestion>,
+    val requestedAtMs: Long = 0L,
 ) {
     companion object {
         fun from(record: JSONObject): PendingRequestUiState? {
@@ -65,7 +66,7 @@ data class PendingRequestUiState(
             }
             return PendingRequestUiState(id, threadId, kind, Json.string(params, "reason"),
                 Json.string(params, "command"), Json.string(params, "cwd"), Json.string(params, "grantRoot"),
-                Json.string(params, "permissions"), choices, questions)
+                Json.string(params, "permissions"), choices, questions, params.optLong("remoteRequestedAtMs"))
         }
     }
 }
@@ -195,4 +196,6 @@ data class SessionUiState(
     val output: OutputUiState? = null,
     val mediaPreview: MediaPreviewUiState? = null,
     val actionError: String = "",
+    val uncertainOperationId: String? = null,
+    val draftNotice: String = "",
 )

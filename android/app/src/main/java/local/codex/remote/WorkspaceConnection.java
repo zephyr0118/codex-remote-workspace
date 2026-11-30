@@ -27,6 +27,7 @@ import local.codex.remote.data.remote.RemoteRepository;
 final class WorkspaceConnection implements RemoteLink.Listener {
     private static final int MAX_THREADS = 800;
     private static final int MAX_EVENTS_DURING_SYNC = 500;
+    private static final int MAX_LIVE_SYNC_BYTES = 4 * 1024 * 1024;
     private static final int MAX_PAGES = 16;
     private static final String SIDEBAR_CACHE = "sidebar-v1";
     private static final String CREATE_PROJECT_RESULT = "remote/project/create/result";
@@ -67,6 +68,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private boolean ready;
     private boolean syncing;
     private boolean syncOverflow;
+    private int syncLiveBytes;
     private boolean loadingThreads;
     private boolean loadingSidebar;
     private boolean loadingSidebarCache;
@@ -273,6 +275,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         loadingSidebar = false;
         sidebarRefreshAgain = false;
         syncOverflow = false;
+        syncLiveBytes = 0;
         duringSync.clear();
         link.call("remote/status", Json.of(), (result, failure) -> {
             if (connection != connectGeneration) return;
@@ -306,7 +309,11 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         JSONArray available = result.optJSONArray("methods");
         if (available != null) for (int i = 0; i < available.length(); i++) methods.add(available.optString(i));
         readFeatures(result.optJSONObject("features"));
-        replay(connection, lastSequence, new ArrayList<>(), 0);
+        if (epoch.isEmpty()) {
+            retrySynchronization(connection, "电脑未返回有效的同步版本。");
+            return;
+        }
+        replay(connection, new ReplayWindow(epoch, lastSequence, MAX_EVENTS_DURING_SYNC), 0);
     }
 
     private void readFeatures(JSONObject features) {
@@ -314,47 +321,134 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         sidebarHasThreadMetadata = sidebar != null && sidebar.optBoolean("threadMetadata");
     }
 
-    private void replay(int connection, long after, List<JSONObject> batch, int page) {
-        link.call("remote/sync", Json.of("after", after, "epoch", epoch), (synced, syncError) -> {
+    private void replay(int connection, ReplayWindow window, int page) {
+        link.call("remote/sync", window.request(), (synced, syncError) -> {
             if (connection != connectGeneration) return;
-            long latest = synced == null ? after : synced.optLong("latest", after);
-            if (synced != null && synced.optBoolean("complete") && !syncOverflow) {
-                batch.addAll(Json.rows(synced.optJSONArray("events")));
-                long next = synced.optLong("nextAfter", latest);
-                if (next > after && next < latest && page + 1 < MAX_PAGES && batch.size() < MAX_EVENTS_DURING_SYNC) {
-                    replay(connection, next, batch, page + 1);
-                    return;
-                }
-            } else if (synced != null) {
-                batch.clear();
-                lastSequence = Math.max(lastSequence, latest);
+            try {
+                if (syncError != null || syncOverflow) throw new IllegalArgumentException();
+                if (window.append(synced)) completeSynchronization(window.finish(duringSync));
+                else if (page + 1 < MAX_PAGES) replay(connection, window, page + 1);
+                else rebuildSynchronization(connection);
+            } catch (IllegalArgumentException invalid) {
+                rebuildSynchronization(connection);
             }
-            batch.addAll(duringSync);
-            duringSync.clear();
-            syncing = false;
-            batch.sort(Comparator.comparingLong(event -> event.optLong("seq", Long.MAX_VALUE)));
-            for (JSONObject event : batch) handleEvent(event);
-            ready = true;
-            repository.publishSynchronization(epoch, lastSequence, true);
-            homeError = "";
-            refreshHome();
-            refreshPending();
         });
+    }
+
+    private void rebuildSynchronization(int connection) {
+        homeError = "正在重新同步电脑目录、会话与待处理请求。";
+        duringSync.clear();
+        syncLiveBytes = 0;
+        syncOverflow = false;
+        queueHome();
+        // Both protocol revisions return an empty page and the current watermark for a future cursor.
+        link.call("remote/sync", Json.of("after", 9_007_199_254_740_991L, "epoch", epoch), (checkpoint, error) -> {
+            if (connection != connectGeneration) return;
+            long sequence = checkpoint == null ? -1 : checkpoint.optLong("latest", -1);
+            if (error != null || sequence < lastSequence || !epoch.equals(Json.string(checkpoint, "epoch"))) {
+                retrySynchronization(connection, "无法建立同步位置，正在等待重试。");
+                return;
+            }
+            readRecoveryCatalog(connection, sequence);
+        });
+    }
+
+    private void readRecoveryCatalog(int connection, long sequence) {
+        String method = supports(DesktopSidebar.GET) && sidebarHasThreadMetadata ? DesktopSidebar.GET
+            : supports("thread/list") ? "thread/list" : "";
+        if (method.isEmpty()) { readRecoveryPending(connection, sequence); return; }
+        JSONObject options = method.equals(DesktopSidebar.GET) ? Json.of() : Json.of("limit", 80);
+        link.call(method, options, (response, error) -> {
+            if (connection != connectGeneration) return;
+            try {
+                if (error != null || response == null || syncOverflow) throw new IllegalArgumentException();
+                if (method.equals(DesktopSidebar.GET)) {
+                    desktopSidebar = DesktopSidebar.apply(null, response);
+                    sidebarVerified = true;
+                    persistSidebarSoon();
+                } else {
+                    JSONArray entries = response.optJSONArray("data");
+                    if (entries == null) throw new IllegalArgumentException();
+                    threads.clear();
+                    for (JSONObject thread : Json.rows(entries)) appendThread(thread);
+                }
+                readRecoveryPending(connection, sequence);
+            } catch (IllegalArgumentException invalid) {
+                retrySynchronization(connection, "目录尚未同步，正在等待重试。");
+            }
+        });
+    }
+
+    private void readRecoveryPending(int connection, long sequence) {
+        if (!supports("remote/pending/list")) {
+            finishRecovery(connection, sequence, new JSONArray());
+            return;
+        }
+        link.call("remote/pending/list", Json.of(), (response, error) -> {
+            if (connection != connectGeneration) return;
+            JSONArray pending = response == null ? null : response.optJSONArray("data");
+            if (error != null || pending == null) retrySynchronization(connection, "待处理请求尚未同步，正在等待重试。");
+            else finishRecovery(connection, sequence, pending);
+        });
+    }
+
+    private void finishRecovery(int connection, long sequence, JSONArray pending) {
+        try {
+            if (syncOverflow) throw new IllegalArgumentException();
+            List<JSONObject> merged = new ReplayWindow(epoch, sequence, 0).finish(duringSync);
+            lastSequence = sequence;
+            statuses.clear();
+            prompts.clear();
+            for (JSONObject entry : Json.rows(pending)) {
+                String id = Json.string(entry, "requestId");
+                if (!id.isEmpty()) prompts.put(id, entry);
+            }
+            completeSynchronization(merged);
+        } catch (IllegalArgumentException invalid) {
+            retrySynchronization(connection, "收到不连续的同步数据，正在等待重试。");
+        }
+    }
+
+    private void retrySynchronization(int connection, String detail) {
+        homeError = detail;
+        queueHome();
+        main.postDelayed(() -> {
+            if (connection == connectGeneration && link.state() == RemoteLink.State.ONLINE) establish();
+        }, 3_000);
+    }
+
+    private void completeSynchronization(List<JSONObject> batch) {
+        duringSync.clear();
+        syncLiveBytes = 0;
+        syncing = false;
+        for (JSONObject event : batch) handleEvent(event);
+        ready = true;
+        repository.publishSynchronization(epoch, lastSequence, true);
+        homeError = "";
+        refreshHome();
+        refreshPending();
     }
 
     @Override public void onEvent(JSONObject event) {
         if (syncing) {
-            if (duringSync.size() < MAX_EVENTS_DURING_SYNC) duringSync.add(event);
-            else syncOverflow = true;
+            if (!syncOverflow && duringSync.size() < MAX_EVENTS_DURING_SYNC) {
+                int bytes = event.toString().length() * 2;
+                if (bytes <= MAX_LIVE_SYNC_BYTES - syncLiveBytes) {
+                    syncLiveBytes += bytes;
+                    duringSync.add(event);
+                    return;
+                }
+            }
+            syncOverflow = true;
             return;
         }
         String incoming = Json.string(event, "epoch");
         long seq = event.optLong("seq");
         boolean changedEpoch = !incoming.isEmpty() && !epoch.isEmpty() && !incoming.equals(epoch);
-        boolean gap = ready && lastSequence > 0 && seq > lastSequence + 1;
+        boolean gap = ready && seq > lastSequence + 1;
         if (changedEpoch || gap) {
             establish();
-            duringSync.add(event);
+            onEvent(event);
             return;
         }
         handleEvent(event);

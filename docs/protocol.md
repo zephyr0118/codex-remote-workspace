@@ -30,3 +30,12 @@
 4. 放弃发送时调用 `remote/attachment/cancel`。桥接也会清理未完成的暂存文件。
 
 支持分块图片预览时，`remote/status.methods` 声明 `remote/image/info` 和 `remote/image/chunk`。先用 `{threadId,turnId,itemId}` 调用 `remote/image/info`，读取 `name`、`mime`、`bytes`、`revision` 和 `chunkBytes`。再逐块传入同一组 ID、`revision` 和 `offset` 调用 `remote/image/chunk`，按返回的 `offset` 和 Base64 `data` 组装图片。上限为 2 MiB，文件变化后需要重新获取元数据。仍使用 `remote/image/read` 的客户端继续使用原有的单次预览接口。
+## V3 操作回执与信任边界补充
+
+新版桥接在 `remote/status.methods` 声明 `remote/operation/status`。请求含 `operationId` 和 `operationEpoch`。可能返回 `missing`、`pending`、`accepted`、`rejected`、`unknown` 或 `differentEpoch`。仍在回执缓存中的成功结果可能附带 `receipt`。桥接按同一 epoch、账户和规范化请求指纹保护副作用。同一编号携带不同输入会被拒绝。应用应在传输前持久化操作编号，并在结果未知时核对权威回执。跨 epoch 禁止自动重放。
+
+事件同步的 `complete` 在旧客户端仍表示回放窗口可用。新版可以发送 `through` 固定目标序号，并用返回的 `windowAvailable`、`target`、`nextAfter`、`hasMore` 和 `fullResyncRequired` 判断是否完成。客户端校验序号连续性。窗口过期时，重新取得目录、待处理请求和底部水位，然后按会话补读历史。
+
+用法上的信任边界是已配对的 Windows 和手机。公网使用带证书校验的 WSS。局域网明文仅用于受支持的私网地址且需通过角色质询，业务通道继续使用 AES-GCM。中转只转发密文、限制消息和队列体积，掌握同一配对凭据的多台手机属于同一信任域。撤销或轮换需替换对应配对的中转凭据，同时更新可信端，审查中转和端点的控制权。发现手机丢失时应按部署的配对管理入口撤销。生成新配对时应重新生成共享密钥和角色令牌。
+
+审批保持原生权限边界。通知栏快捷操作需主动开启。高风险的执行命令和授予权限要在请求详情中批准。日志只保存允许的元数据，排查应使用合成主题、假令牌和隔离测试实例。桥接不提供任意 shell RPC，文件读取仍受项目根目录和路径校验限制。

@@ -5,7 +5,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-class RemoteException(message: String) : Exception(message)
+open class RemoteException(message: String, val code: String = "RPC_REJECTED") : Exception(message)
+
+internal suspend fun <T : Any> awaitCancellableReply(dispatch: ((T?, String?, String?) -> Unit) -> Runnable): T =
+    suspendCancellableCoroutine { continuation ->
+        if (!continuation.isActive) return@suspendCancellableCoroutine
+        val completed = AtomicBoolean()
+        try {
+            val cancel = dispatch { result, error, code ->
+                if (completed.compareAndSet(false, true) && continuation.isActive) {
+                    if (error == null && result != null) continuation.resume(result)
+                    else continuation.resumeWithException(RemoteException(error ?: "电脑没有返回操作结果。", code ?: "RPC_REJECTED"))
+                }
+            }
+            continuation.invokeOnCancellation { cancel.run() }
+        } catch (error: RuntimeException) {
+            if (completed.compareAndSet(false, true) && continuation.isActive) continuation.resumeWithException(error)
+        }
+    }
 
 internal suspend fun <T : Any> awaitRemoteReply(dispatch: ((T?, String?) -> Unit) -> Unit): T =
     suspendCancellableCoroutine { continuation ->

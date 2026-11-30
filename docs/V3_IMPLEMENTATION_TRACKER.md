@@ -6,16 +6,16 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 
 | 阶段 | ID | 优先级 / 证据 | 状态 | 整改任务 | 当前源码入口 | 验收用例 | 实际证据 / 变更 | 验收 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| S1 | REL-01 | P0 / C | OPEN | 普通文本消息回执丢失后可被误判为发送失败，并产生重复操作 | `ChatViewModel.kt`、`RemoteLink.java`、`controller.mjs` | T03 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-02 | P0 / C | OPEN | 排队、归档、项目创建、审批等非幂等动作缺少统一结果确认策略 | `ChatViewModel.kt`、`ChatScreen.kt`、`RemoteLink.java` | T04/T10 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-03 | P0 / C | OPEN | 重放达到页数/条数上限时可能未完整补齐就进入 ready | `WorkspaceConnection.java`、`controller.mjs` | T12 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-04 | P0 / R | OPEN | SharedFlow 丢旧事件与缓存加载期间事件截断可能导致控制事件遗漏 | `RemoteRepository.kt`、`ChatViewModel.kt`、`HomeViewModel.kt` | T05/T12/T17 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-05 | P0 / C | OPEN | 离开当前会话会清理 ViewModel、取消附件工作并删除已准备文件 | `DashboardHost.kt`、`ChatViewModel.kt`、`DraftStore.java` | T07/T08/T16/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-06 | P0 / R | OPEN | 搜索、文件预览等异步结果必须绑定电脑与 epoch | `GlobalSearchViewModel.kt`、`WorkspaceInspectorScreen.kt`、`DashboardHost.kt` | T11 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-07 | P0 / R | OPEN | 取消、超时和远程 RPC 的资源生命周期不一致 | `RemoteRepository.kt`、`RemoteLink.java`、`ProtocolClient.kt` | T11/T13/T15 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-08 | P0 / R | OPEN | 审批风险提示、操作目标和确认结果需要端到端收口 | `ApprovalSheet.kt`、`WorkspaceAlerts.kt`、`controller.mjs` | T09/T10/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | REL-09 | P0 / C | OPEN | 会话导出可能把截断文本作为完整内容输出 | `Timeline.java`、`ChatViewModel.kt`、`ChatExport.kt` | T19 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S1 | SEC-01 | P0 / R | OPEN | 对认证与远程控制建立明确威胁模型，不弱化现有加密 | `protocol.md`、`ConnectionConfig.java`、`EncryptedCache.java` | T02/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-01 | P0 / C | FIXED | 普通文本消息回执丢失后可被误判为发送失败，并产生重复操作 | `ChatViewModel.kt`、`RemoteLink.java`、`controller.mjs` | T03 | 同一 ID 和载荷可查回执，变更载荷拒绝。Android 丢成功回执后又查回执，桌面仅执行一轮。仍需覆盖插队及桥接重启。 | T03 普通发送通过 |
+| S1 | REL-02 | P0 / C | FIXED | 排队、归档、项目创建、审批等非幂等动作缺少统一结果确认策略 | `ChatViewModel.kt`、`ChatScreen.kt`、`RemoteLink.java` | T04/T10 | 队列、审批、归档和项目等走持久发送记录。仍需覆盖各类非幂等操作的退出与断线。 | NOT_RUN |
+| S1 | REL-03 | P0 / C | FIXED | 重放达到页数/条数上限时可能未完整补齐就进入 ready | `WorkspaceConnection.java`、`controller.mjs` | T12 | 冻结目标水位、检测序号间隙和窗口耗尽，未补齐则重建快照后开放操作。Node 501 事件与 JVM 3 个回放用例通过。 | T12 单测通过，断线矩阵 NOT_RUN |
+| S1 | REL-04 | P0 / R | FIXED | SharedFlow 丢旧事件与缓存加载期间事件截断可能导致控制事件遗漏 | `RemoteRepository.kt`、`ChatViewModel.kt`、`HomeViewModel.kt` | T05/T12/T17 | 消费者积压时触发缺口刷新，会话用权威历史恢复，完成通知使用独立状态。1000 条合成控制帧压力及重放哈希仍待测。 | NOT_RUN |
+| S1 | REL-05 | P0 / C | FIXED | 离开当前会话会清理 ViewModel、取消附件工作并删除已准备文件 | `DashboardHost.kt`、`ChatViewModel.kt`、`DraftStore.java` | T07/T08/T16/T22 | 按电脑与会话保留 ViewModel，加密保存编辑器及附件引用。模拟器文字草稿经返回及强制重启恢复，附件引用有 JVM 用例。 | T16 文字通过，T07/T08/T22 NOT_RUN |
+| S1 | REL-06 | P0 / R | FIXED | 搜索、文件预览等异步结果必须绑定电脑与 epoch | `GlobalSearchViewModel.kt`、`WorkspaceInspectorScreen.kt`、`DashboardHost.kt` | T11 | 读写和搜索结果绑定电脑与 epoch，文件检查器切换后失效。桌面账号切换中迟到读取回归通过，仍需双电脑模拟器矩阵。 | T11 迟到读取单测通过 |
+| S1 | REL-07 | P0 / R | FIXED | 取消、超时和远程 RPC 的资源生命周期不一致 | `RemoteRepository.kt`、`RemoteLink.java`、`ProtocolClient.kt` | T11/T13/T15 | 只读本地等待可取消并释放 pending，高优先级控制预留请求槽位，写请求保留结果核对。仍需连续 100 次搜索及控制压力。 | NOT_RUN |
+| S1 | REL-08 | P0 / R | FIXED | 审批风险提示、操作目标和确认结果需要端到端收口 | `ApprovalSheet.kt`、`WorkspaceAlerts.kt`、`controller.mjs` | T09/T10/T23 | 默认关闭通知快捷审批，高风险操作需打开详情查看目标、时间和内容。现有审批单测保留，锁屏与多端竞争仍待测。 | T09/T10/T23 完整矩阵, NOT_RUN |
+| S1 | REL-09 | P0 / C | FIXED | 会话导出可能把截断文本作为完整内容输出 | `Timeline.java`、`ChatViewModel.kt`、`ChatExport.kt` | T19 | 区分快速导出与加载更多，逐项标明截断及未加载内容，附件仅导出元数据。导出纯文本回归通过。 | T19 渲染单测通过，80 页流程 NOT_RUN |
+| S1 | SEC-01 | P0 / R | FIXED | 对认证与远程控制建立明确威胁模型，不弱化现有加密 | `protocol.md`、`ConnectionConfig.java`、`EncryptedCache.java` | T02/T23 | 协议补充现有端到端加密、旧桥接兼容、授权及身份隔离边界。已有加密、TLS 地址筛选、路径限制回归通过。 | T02/T23 完整安全矩阵 NOT_RUN |
 | S2 | UI-01 | P1 / R | OPEN | 窄屏与键盘弹起时，输入栏被多种横排控件挤占 | `ChatComposer.kt`、`ChatScreen.kt` | T06/T20 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S2 | UI-02 | P1 / E | OPEN | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S2 | UI-03 | P1 / R | OPEN | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 基准规范索引，等待该项实验 | NOT_RUN |
