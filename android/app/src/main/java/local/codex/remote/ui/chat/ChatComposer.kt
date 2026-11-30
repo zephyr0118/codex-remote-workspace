@@ -79,6 +79,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -97,6 +99,7 @@ import local.codex.remote.ui.theme.FullScreenDialogBars
 @Immutable
 data class ChatComposerActions(
     val onTextChange: (String) -> Unit,
+    val readDraft: () -> String,
     val onClearQuote: () -> Unit,
     val onAttachments: () -> Unit,
     val onRemoveAttachment: (String) -> Unit,
@@ -162,6 +165,16 @@ internal fun ChatComposer(
     val focused by interaction.collectIsFocusedAsState()
     val border by animateColorAsState(if (focused) colors.accentPrimary else colors.borderSubtle, tween(180), label = "输入框轮廓")
     val keyboard = LocalSoftwareKeyboardController.current
+    var editor by remember(threadId) { mutableStateOf(TextFieldValue(composer.text, TextRange(composer.text.length))) }
+    LaunchedEffect(composer.text, threadId) {
+        val latest = actions.readDraft()
+        if (editor.text != latest) editor = TextFieldValue(latest, TextRange(latest.length))
+    }
+    fun editField(value: TextFieldValue) {
+        val textChanged = value.text != editor.text
+        if (value.text.length <= maxDraftCharacters) editor = value
+        if (textChanged) actions.onTextChange(value.text)
+    }
     var observedSubmission by remember(threadId) { mutableStateOf(composer.acceptedSubmissions) }
     LaunchedEffect(composer.acceptedSubmissions) {
         if (observedSubmission != composer.acceptedSubmissions) {
@@ -255,8 +268,8 @@ internal fun ChatComposer(
                     Icon(Icons.Rounded.Add, "添加附件", Modifier.size(23.dp))
                 }
                 BasicTextField(
-                    value = composer.text,
-                    onValueChange = actions.onTextChange,
+                    value = editor,
+                    onValueChange = ::editField,
                     modifier = Modifier.weight(1f).focusRequester(editorFocus).semantics { contentDescription = "给 Codex 发消息" },
                     textStyle = CodexTypography.bodyChat.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accentPrimary),
@@ -268,7 +281,7 @@ internal fun ChatComposer(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = CodexSpacing.small),
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            if (composer.text.isEmpty()) {
+                            if (editor.text.isEmpty()) {
                                 Text(
                                     "给 Codex 发消息…",
                                     color = colors.textSecondary, style = CodexTypography.bodyDefault,
@@ -311,7 +324,7 @@ internal fun ChatComposer(
             }
         }
     }
-    if (expanded) ExpandedDraft(composer, actions.onTextChange) { expanded = false }
+    if (expanded) ExpandedDraft(composer, editor, ::editField) { expanded = false }
 }
 
 private fun SendMode.label() = when (this) {
@@ -321,7 +334,7 @@ private fun SendMode.label() = when (this) {
 }
 
 @Composable
-private fun ExpandedDraft(composer: ComposerUiState, onChange: (String) -> Unit, onClose: () -> Unit) {
+private fun ExpandedDraft(composer: ComposerUiState, editor: TextFieldValue, onChange: (TextFieldValue) -> Unit, onClose: () -> Unit) {
     val colors = CodexTheme.colors
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -338,7 +351,7 @@ private fun ExpandedDraft(composer: ComposerUiState, onChange: (String) -> Unit,
                     TextButton(onClick = onClose) { Text("完成") }
                 }
                 androidx.compose.material3.OutlinedTextField(
-                    composer.text, onChange, Modifier.fillMaxWidth().weight(1f).focusRequester(focus),
+                    editor, onChange, Modifier.fillMaxWidth().weight(1f).focusRequester(focus),
                     label = { Text("消息草稿") },
                     isError = composer.validation.isNotBlank(),
                 )

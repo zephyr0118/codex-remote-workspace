@@ -2,7 +2,9 @@ package local.codex.remote
 
 import android.graphics.Rect
 import android.graphics.Bitmap
+import android.content.ClipData
 import android.content.ClipboardManager
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -130,6 +132,71 @@ class WorkspaceUiTest {
         capture("stopped-stream")
     }
 
+    @Test fun selectExplicitLocalPairingFixture() {
+        val file = InstrumentationRegistry.getArguments().getString("pairFixtureFile").orEmpty()
+        assumeTrue(file == "codex-local-format-qa.json")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            tap("打开导航")
+            tap("连接设置")
+            tap("选择配对文件")
+            if (findNow(file) == null) {
+                val roots = findNow("Show roots") ?: findNow("显示根目录")
+                if (roots != null) {
+                    tapNode(roots)
+                    tap("Android SDK built for x86_64")
+                    tap("Download")
+                }
+            }
+            tap(file)
+            await("电脑在线", exact = false)
+        }
+    }
+
+    @Test fun realDesktopReplyCanBeReadAndContinued() {
+        val parameters = InstrumentationRegistry.getArguments()
+        val title = parameters.getString("liveChat").orEmpty()
+        assumeTrue(title == "未命名会话MobileChatQA-1130")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            await("本机 Codex UI 验证", exact = false)
+            if (findNow(title) == null) {
+                tap("搜索会话")
+                runInput("input text MobileChatQA-1130")
+            }
+            tap(title)
+            await("桌面已连接", exact = false)
+            await("DESKTOP-RENDER-QA-READY")
+            await("表格 · 2 行")
+            capture("real-desktop-rich-reply")
+            tap("引用回复")
+            await("移除引用")
+            val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
+            val prompt = "Return only MOBILE-ACK-133."
+            replaceEditorText(editor, prompt)
+            await(prompt)
+            tap("发送消息")
+            await("MOBILE-ACK-133")
+            awaitNode("收到回执后清空输入") {
+                it.isEditable && it.isVisibleToUser && it.text.isNullOrEmpty()
+            }
+            assertTrue(findNow("核对结果") == null)
+            capture("real-mobile-follow-up")
+        }
+    }
+
+    private fun replaceEditorText(editor: AccessibilityNodeInfo, text: String) {
+        val set = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        if (editor.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, set)) return
+        tapNode(editor)
+        val selection = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, editor.text?.length ?: 0)
+        }
+        assertTrue(editor.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selection))
+        val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+        runner.runOnMainSync { clipboard.setPrimaryClip(ClipData.newPlainText("QA", text)) }
+        runInput("input keyevent 279")
+    }
+
     private fun withRenderingFixture(block: () -> Unit) {
         val parameters = InstrumentationRegistry.getArguments()
         val profile = parameters.getString("fixtureProfile").orEmpty()
@@ -148,7 +215,9 @@ class WorkspaceUiTest {
     private fun enterFixturePrompt(prompt: String) {
         require(prompt.matches(Regex("preview-format-[a-z]+")))
         tap("给 Codex 发消息")
-        runInput("input text $prompt")
+        val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
+        replaceEditorText(editor, prompt)
+        await(prompt)
         tap("发送消息")
     }
 
@@ -196,6 +265,9 @@ class WorkspaceUiTest {
 
     private fun await(label: String, exact: Boolean = true) = awaitNode(label) { matches(it, label, exact) }
 
+    private fun findNow(label: String): AccessibilityNodeInfo? =
+        automation.rootInActiveWindow?.let { root -> find(root) { matches(it, label, true) && it.isVisibleToUser } }
+
     private fun runInput(command: String) {
         automation.executeShellCommand(command).use { result ->
             FileInputStream(result.fileDescriptor).use { it.readBytes() }
@@ -211,9 +283,11 @@ class WorkspaceUiTest {
         throw AssertionError("Missing UI control: $label")
     }
 
-    private fun tap(label: String) {
+    private fun tap(label: String) = tapNode(await(label))
+
+    private fun tapNode(node: AccessibilityNodeInfo) {
         val area = Rect()
-        await(label).getBoundsInScreen(area)
+        node.getBoundsInScreen(area)
         assertTrue(!area.isEmpty)
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {

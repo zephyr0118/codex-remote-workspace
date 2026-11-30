@@ -263,6 +263,7 @@ internal fun ChatScreen(
     val composer = remember(viewModel, focus, voice) {
         ChatComposerActions(
             onTextChange = viewModel::editDraft,
+            readDraft = { viewModel.uiState.value.composer.text },
             onClearQuote = { viewModel.quote("") },
             onAttachments = { openSheet(ChatOverlay.Attach) },
             onRemoveAttachment = viewModel::removeAttachment,
