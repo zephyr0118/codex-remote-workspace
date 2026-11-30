@@ -36,6 +36,13 @@ public final class LanTransportTest {
         assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.RETRYING, 40, true));
     }
 
+    @Test public void aSingleMissedPublicProbeDoesNotDropInFlightOperations() {
+        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, 0));
+        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, 1));
+        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(false, 2));
+        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(true, 1));
+    }
+
     @Test public void oldPairingAndNewProfilesRetainTheirOwnIdentityAndRoute() throws Exception {
         String token = "fixture-phone-token-for-test-only";
         String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);

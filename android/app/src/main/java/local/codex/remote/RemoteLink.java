@@ -63,7 +63,8 @@ public final class RemoteLink {
     private static final int INBOUND_CHARS = 4 * 1024 * 1024;
     static final long FAST_LAN_TIMEOUT_MS = 1_800;
     private static final long FOREGROUND_STALE_MS = 30_000;
-    private static final long FOREGROUND_PROBE_MS = 1_500;
+    private static final long LAN_PROBE_MS = 1_500;
+    private static final long PUBLIC_PROBE_MS = 5_000;
     private static final long PROBE_INTERVAL_MS = 15_000;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String ALGORITHM = "AES/GCM/NoPadding";
@@ -93,7 +94,7 @@ public final class RemoteLink {
     private boolean wifi;
     private RelayEndpoint activeTarget;
     private final Runnable handshake = () -> lose(socket, "配对验证超时。", true);
-    private final Runnable probeTimeout = this::forceReconnect;
+    private final Runnable probeTimeout = this::probeTimedOut;
     private final Runnable heartbeat = this::heartbeat;
     private State state = State.UNPAIRED;
     private boolean ready;
@@ -101,6 +102,7 @@ public final class RemoteLink {
     private boolean relayHeartbeat;
     private boolean gzip;
     private long probeStarted = -1;
+    private int consecutiveMissedProbes;
     private long attemptStarted;
     private long roundTrip = -1;
     private long lastFrameAt;
@@ -183,13 +185,35 @@ public final class RemoteLink {
         if (!ready || !relayHeartbeat || socket == null || probeStarted >= 0) return;
         probeStarted = SystemClock.elapsedRealtime();
         if (!socket.send("{\"type\":\"ping\"}")) forceReconnect();
-        else main.postDelayed(probeTimeout, FOREGROUND_PROBE_MS);
+        else main.postDelayed(probeTimeout, lanProbe() ? LAN_PROBE_MS : PUBLIC_PROBE_MS);
+    }
+
+    private boolean lanProbe() {
+        return activeTarget != null && activeTarget.mode() == RelayEndpoint.Mode.LAN;
+    }
+
+    private void probeTimedOut() {
+        if (probeStarted < 0 || !ready) return;
+        boolean trafficAfterProbe = lastFrameAt > probeStarted;
+        probeStarted = -1;
+        if (trafficAfterProbe) {
+            consecutiveMissedProbes = 0;
+        } else if (reconnectAfterMissedProbes(lanProbe(), ++consecutiveMissedProbes)) {
+            forceReconnect();
+        } else {
+            probe();
+        }
+    }
+
+    static boolean reconnectAfterMissedProbes(boolean lan, int misses) {
+        return misses >= (lan ? 1 : 2);
     }
 
     private void receivePong() {
         if (probeStarted < 0) return;
         long sample = Math.max(0, SystemClock.elapsedRealtime() - probeStarted);
         probeStarted = -1;
+        consecutiveMissedProbes = 0;
         main.removeCallbacks(probeTimeout);
         roundTrip = roundTrip < 0 ? sample : (roundTrip * 3 + sample + 2) / 4;
         listener.onRoundTrip(roundTrip);
@@ -572,6 +596,7 @@ public final class RemoteLink {
         relayHeartbeat = false;
         gzip = false;
         probeStarted = -1;
+        consecutiveMissedProbes = 0;
         if (roundTrip >= 0) listener.onRoundTrip(-1);
         roundTrip = -1;
         lastFrameAt = 0;
