@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,6 +85,41 @@ test("a reopened desktop takes ownership once the previous bridge releases it", 
     await assert.rejects(readFile(lock), { code: "ENOENT" });
   } finally {
     timeout.abort();
+    close();
+  }
+});
+
+test("app server exit releases ownership with open pipes and a pending log flush", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-bridge-exit-test-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const original = globalThis.WebSocket;
+  let socketClosed = false;
+  class TestSocket extends EventTarget {
+    close() { socketClosed = true; }
+  }
+  globalThis.WebSocket = TestSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+
+  const stdin = new PassThrough();
+  const desktop = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  let finishLogging;
+  const logging = new Promise((resolve) => { finishLogging = resolve; });
+  const close = wireDesktop(desktop, {
+    streams: { stdin, stdout: new PassThrough(), stderr: new PassThrough() },
+    lockFolder: folder,
+    config: { relayUrl: "wss://example.invalid", token: "synthetic-role-token-for-testing", key: randomBytes(32).toString("base64") },
+    logger: { recordBridge() {}, flush: () => logging },
+  });
+  try {
+    const lock = join(folder, "desktop-owner.lock");
+    stdin.write('{"method":"initialized"}\n');
+    assert.equal(await readFile(lock, "utf8"), String(process.pid));
+    desktop.emit("exit", 0);
+    assert.equal(desktop.stdout.readableEnded, false);
+    assert.equal(socketClosed, true);
+    await assert.rejects(readFile(lock), { code: "ENOENT" });
+  } finally {
+    finishLogging();
     close();
   }
 });

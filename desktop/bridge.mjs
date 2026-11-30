@@ -391,15 +391,19 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     const statusFinished = relays.length ? publishStatus(false) : undefined;
     controller?.close();
     for (const { link } of relays.splice(0)) link.close();
-    if (logger || statusFinished) {
-      logger?.recordBridge("bridge_closed");
-      void Promise.allSettled([logger?.flush(), statusFinished]).finally(() => release?.());
-    } else release?.();
+    if (logger) {
+      logger.recordBridge("bridge_closed");
+      void logger.flush();
+    }
+    if (statusFinished) void Promise.allSettled([statusFinished]).then(() => release?.());
+    else release?.();
     for (const item of additions.splice(0)) {
       clearTimeout(item.timer);
       item.reject(new Error("Codex 桌面连接已关闭"));
     }
   }
+  // The app server can exit while its output pipes remain open.
+  child.once?.("exit", cleanup);
   streams.stdin.once("end", () => { child.stdin.end(); cleanup(); });
   return cleanup;
 }
