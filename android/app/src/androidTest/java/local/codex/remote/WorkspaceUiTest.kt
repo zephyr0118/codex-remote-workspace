@@ -157,6 +157,12 @@ class WorkspaceUiTest {
         val title = parameters.getString("liveChat").orEmpty()
         assumeTrue(title == "未命名会话MobileChatQA-1130")
         ActivityScenario.launch(MainActivity::class.java).use {
+            if (parameters.getString("switchLiveProfile") == "true") {
+                tap("打开导航")
+                tap("切换电脑")
+                tap("本机 Codex UI 验证")
+                await("打开导航")
+            }
             await("本机 Codex UI 验证", exact = false)
             if (findNow(title) == null) {
                 tap("搜索会话")
@@ -166,7 +172,7 @@ class WorkspaceUiTest {
             await("桌面已连接", exact = false)
             await("DESKTOP-RENDER-QA-READY")
             await("表格 · 2 行")
-            capture("real-desktop-rich-reply")
+            if (parameters.getString("skipInitialCapture") != "true") capture("real-desktop-rich-reply")
             tap("引用回复")
             await("移除引用")
             val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }

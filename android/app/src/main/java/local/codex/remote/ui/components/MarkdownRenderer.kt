@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -245,10 +246,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
     } }
     val available = maxWidth
     val widths = remember(preferredWidths, available) {
-        val occupied = preferredWidths.reduce { left, right -> left + right } +
-            CodexSpacing.hairline * (preferredWidths.size - 1)
-        val extra = if (available > occupied) (available - occupied) / preferredWidths.size else 0.dp
-        preferredWidths.map { it + extra }
+        fitTableColumns(preferredWidths, available)
     }
     var full by rememberSaveable { mutableStateOf(false) }
     val rows = remember(table) { listOf(table.header) + table.rows }
@@ -283,10 +281,13 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
                         }) { Icon(Icons.Rounded.ContentCopy, "复制已加载表格为 TSV") }
                     }
                     SelectionContainer(Modifier.weight(1f)) {
-                        Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
-                            LazyColumn(Modifier.width(widths.fold(0.dp) { total, value -> total + value } +
-                                CodexSpacing.hairline * (widths.size - 1))) {
-                                itemsIndexed(rows) { index, row -> MarkdownTableRow(row, index, table, widths, false) }
+                        BoxWithConstraints(Modifier.fillMaxSize()) {
+                            val fullWidth = maxWidth
+                            val fullColumns = remember(preferredWidths, fullWidth) { fitTableColumns(preferredWidths, fullWidth) }
+                            Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
+                                LazyColumn(Modifier.width(tableWidth(fullColumns))) {
+                                    itemsIndexed(rows) { index, row -> MarkdownTableRow(row, index, table, fullColumns, false) }
+                                }
                             }
                         }
                     }
@@ -296,12 +297,22 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
     }
 }
 
+private fun tableWidth(columns: List<Dp>): Dp =
+    columns.fold(0.dp) { width, column -> width + column } + CodexSpacing.hairline * (columns.size - 1)
+
+private fun fitTableColumns(columns: List<Dp>, available: Dp): List<Dp> {
+    val occupied = tableWidth(columns)
+    if (available <= occupied) return columns
+    val extra = (available - occupied) / columns.size
+    return columns.map { it + extra }
+}
+
 @Composable
 private fun MarkdownTableRow(
     row: List<String>,
     rowIndex: Int,
     table: MarkdownBlock.Table,
-    widths: List<androidx.compose.ui.unit.Dp>,
+    widths: List<Dp>,
     streaming: Boolean,
 ) {
     val colors = CodexTheme.colors
