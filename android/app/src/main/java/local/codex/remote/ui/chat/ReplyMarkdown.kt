@@ -22,28 +22,42 @@ internal data class MarkdownRequest(val rowId: String, val source: String)
 internal data class PreparedReply(val source: String, val blocks: List<MarkdownBlock>)
 
 internal class ReplyMarkdownCache {
-    private data class Entry(val value: PreparedReply, val parser: StreamingMarkdownDocument)
+    private class Lane {
+        val lock = Mutex()
+        val parser = StreamingMarkdownDocument()
+        var users = 0
+    }
 
-    private val mutex = Mutex()
-    private val entries = linkedMapOf<String, Entry>()
+    private val worker = Dispatchers.Default.limitedParallelism(2)
+    private val lanes = mutableMapOf<String, Lane>()
+    private val entries = linkedMapOf<String, PreparedReply>()
     var documents by mutableStateOf<Map<String, PreparedReply>>(emptyMap())
         private set
 
-    suspend fun prepare(request: MarkdownRequest, keep: (String) -> Boolean) = mutex.withLock {
-        val previous = entries[request.rowId]
-        if (previous?.value?.source == request.source) return@withLock
-
-        val parser = previous?.parser ?: StreamingMarkdownDocument()
-        val blocks = withContext(Dispatchers.Default) { parser.update(request.source) }
-        entries.remove(request.rowId)
-        entries[request.rowId] = Entry(PreparedReply(request.source, blocks), parser)
-        var characters = entries.values.sumOf { it.value.source.length }
-        while (entries.size > CachedReplies || characters > CachedCharacters) {
-            val evicted = entries.keys.firstOrNull { it != request.rowId && !keep(it) }
-                ?: entries.keys.firstOrNull { it != request.rowId } ?: break
-            characters -= entries.remove(evicted)?.value?.source?.length ?: 0
+    suspend fun prepare(request: MarkdownRequest, keep: (String) -> Boolean) {
+        val id = request.rowId
+        if (entries[id]?.source == request.source) return
+        val lane = lanes.getOrPut(id, ::Lane)
+        lane.users++
+        try {
+            lane.lock.withLock {
+                if (entries[id]?.source == request.source) return@withLock
+                val blocks = withContext(worker) { lane.parser.update(request.source) }
+                entries.remove(id)
+                entries[id] = PreparedReply(request.source, blocks)
+                var characters = entries.values.sumOf { it.source.length }
+                while (entries.size > CachedReplies || characters > CachedCharacters) {
+                    val evicted = entries.keys.firstOrNull { it != id && !keep(it) }
+                        ?: entries.keys.firstOrNull { it != id } ?: break
+                    characters -= entries.remove(evicted)?.source?.length ?: 0
+                    if (lanes[evicted]?.users == 0) lanes.remove(evicted)
+                }
+                documents = entries.toMap()
+            }
+        } finally {
+            lane.users--
+            if (lane.users == 0 && id !in entries) lanes.remove(id)
         }
-        documents = entries.mapValues { it.value.value }
     }
 }
 

@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +72,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import local.codex.remote.ui.theme.CodexColors
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -83,9 +86,14 @@ internal val LocalMarkdownFileLink = staticCompositionLocalOf<MarkdownFileLinks?
 
 @Composable
 fun MarkdownRenderer(source: String, streaming: Boolean = false, modifier: Modifier = Modifier) {
-    val document = remember { StreamingMarkdownDocument() }
-    val blocks = remember(document, source) { document.update(source) }
-    SelectableMarkdownReply(blocks, streaming, modifier)
+    val parsed by produceState<Pair<String, List<MarkdownBlock>>?>(null, source) {
+        value = source to withContext(Dispatchers.Default) { StreamingMarkdownDocument().update(source) }
+    }
+    val blocks = parsed?.takeIf { it.first == source }?.second
+    if (blocks == null) {
+        Text(source.take(800).dropLastWhile { it.isHighSurrogate() }, modifier = modifier.fillMaxWidth(),
+            style = CodexTypography.bodyChat, color = CodexTheme.colors.textSecondary, maxLines = 8)
+    } else SelectableMarkdownReply(blocks, streaming, modifier)
 }
 
 @Composable
@@ -173,17 +181,26 @@ private fun StyledText(
 ) {
     val colors = CodexTheme.colors
     val openFile = LocalMarkdownFileLink.current
-    val styled = remember(source, streaming, colors, openFile) { spanMarkdown(source, streaming, colors, openFile) }
+    val tokens = if (source.length <= 384) remember(source, streaming) { inlineMarkdown(source, streaming) }
+    else {
+        val parsed by produceState<Triple<String, Boolean, List<MarkdownInline>>?>(null, source, streaming) {
+            value = Triple(source, streaming, withContext(Dispatchers.Default) { inlineMarkdown(source, streaming) })
+        }
+        parsed?.takeIf { it.first == source && it.second == streaming }?.third
+    }
+    val styled = remember(tokens, source, streaming, colors, openFile) {
+        if (tokens == null) AnnotatedString(source) else spanMarkdown(tokens, streaming, colors, openFile)
+    }
     Text(styled, modifier = modifier, style = style, color = color)
 }
 
 private fun spanMarkdown(
-    source: String,
+    tokens: List<MarkdownInline>,
     streaming: Boolean,
     colors: CodexColors,
     openFile: MarkdownFileLinks?,
 ): AnnotatedString = buildAnnotatedString {
-    appendTokens(inlineMarkdown(source, streaming), colors, openFile)
+    appendTokens(tokens, colors, openFile)
     if (streaming) {
         pushStyle(SpanStyle(color = colors.accentPrimary))
         append("▏")

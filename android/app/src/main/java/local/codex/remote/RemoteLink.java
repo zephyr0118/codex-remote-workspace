@@ -12,6 +12,7 @@ import java.net.Proxy;
 import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -57,7 +58,9 @@ public final class RemoteLink {
 
     private record Pending(DetailedResult callback, Runnable expiry, String method, AtomicBoolean cancelled) {}
 
-    private static final int LIMIT = 16 * 1024 * 1024;
+    private static final int LIMIT = ((WirePayload.MAX_PLAIN_BYTES + 28 + 2) / 3) * 4 + 4_096;
+    private static final int INBOUND_COUNT = 128;
+    private static final int INBOUND_CHARS = 4 * 1024 * 1024;
     static final long FAST_LAN_TIMEOUT_MS = 1_800;
     private static final long FOREGROUND_STALE_MS = 30_000;
     private static final long FOREGROUND_PROBE_MS = 1_500;
@@ -254,6 +257,58 @@ public final class RemoteLink {
         Request.Builder request = new Request.Builder().url(target.socketUrl());
         if (target.mode() != RelayEndpoint.Mode.TLS) request.header("Host", target.uri().getRawAuthority());
         socket = socketClient(target).newWebSocket(request.build(), new WebSocketListener() {
+            private record Packet(JSONObject frame, boolean encrypted, int chars) {}
+            private final ArrayDeque<Packet> inbound = new ArrayDeque<>();
+            private int queuedChars;
+            private boolean posted;
+            private boolean overrun;
+
+            private void enqueue(WebSocket ws, Packet packet) {
+                synchronized (inbound) {
+                    if (overrun) return;
+                    if (inbound.size() >= INBOUND_COUNT || packet.chars() > INBOUND_CHARS - queuedChars) {
+                        overrun = true;
+                        inbound.clear();
+                        queuedChars = 0;
+                    } else {
+                        inbound.addLast(packet);
+                        queuedChars += packet.chars();
+                    }
+                    if (posted) return;
+                    posted = true;
+                }
+                main.post(() -> drain(ws));
+            }
+
+            private void drain(WebSocket ws) {
+                long until = SystemClock.elapsedRealtime() + 4;
+                for (int count = 0; count < 24; count++) {
+                    Packet packet;
+                    boolean missed;
+                    synchronized (inbound) {
+                        if (ws != socket) {
+                            inbound.clear();
+                            queuedChars = 0;
+                            posted = false;
+                            return;
+                        }
+                        missed = overrun;
+                        packet = inbound.pollFirst();
+                        if (packet == null) posted = false;
+                        else queuedChars -= packet.chars();
+                    }
+                    if (missed) {
+                        lose(ws, "消息积压，正在重新同步。", true);
+                        return;
+                    }
+                    if (packet == null) return;
+                    lastFrameAt = SystemClock.elapsedRealtime();
+                    receive(ws, packet.frame(), packet.encrypted());
+                    if (SystemClock.elapsedRealtime() >= until) break;
+                }
+                main.post(() -> drain(ws));
+            }
+
             @Override public void onOpen(WebSocket ws, Response response) {
                 main.post(() -> {
                     if (ws != socket) {
@@ -275,11 +330,7 @@ public final class RemoteLink {
                     JSONObject frame = new JSONObject(text);
                     boolean encrypted = frame.has("sealed");
                     JSONObject decoded = encrypted ? unseal(frame, candidate.wireKey) : frame;
-                    main.post(() -> {
-                        if (ws != socket) return;
-                        lastFrameAt = SystemClock.elapsedRealtime();
-                        receive(ws, decoded, encrypted);
-                    });
+                    enqueue(ws, new Packet(decoded, encrypted, encrypted ? decoded.toString().length() : text.length()));
                 } catch (Exception malformed) {
                     main.post(() -> {
                         if (ws == socket) lose(ws, "端到端解密失败。请检查配对密钥。", false);

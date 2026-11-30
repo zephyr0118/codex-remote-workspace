@@ -227,6 +227,9 @@ internal fun ChatScreen(
             viewModel.clearActionError()
         }
     }
+    LaunchedEffect(state.history.cacheNotice) {
+        if (state.history.cacheNotice.isNotBlank()) snackbar.showSnackbar(state.history.cacheNotice)
+    }
 
     val messages = remember(viewModel, operations, scope, focus) {
         val onFork: (String) -> Unit = { turn -> runAction { openThread(operations.fork(turn)) } }

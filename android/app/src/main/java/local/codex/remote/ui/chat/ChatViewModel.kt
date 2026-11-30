@@ -121,6 +121,9 @@ class ChatViewModel(
     private var draftEdited = false
     private var cacheReady = cache == null
     private var cacheDirty = false
+    private var cacheRevision = 0L
+    private var cacheWriteInFlight = false
+    private var cacheFailures = 0
     private var cacheJob: Job? = null
     private var closed = false
     private val composerRecord = "composer-$threadId"
@@ -352,19 +355,37 @@ class ChatViewModel(
         cacheJob?.cancel()
         cacheJob = null
         val storage = cache ?: return
-        if (!cacheReady || !cacheDirty || !timeline.hasNativeItems()) return
-        cacheDirty = false
+        if (!cacheReady || !cacheDirty || cacheWriteInFlight || !timeline.hasNativeItems()) return
+        cacheWriteInFlight = true
+        val writer = generation
+        val capturedRevision = cacheRevision
         val snapshot = timeline.snapshot()
         val record = history.checkpoint(snapshot).put("version", 1).put("threadId", threadId).put("title", uiState.value.title)
             .put("seenEpoch", epoch).put("seenSequence", seenSequence)
-        storage.write(cacheRecord) { record.put("history", snapshot.json()) }
+        storage.writeConfirmed(cacheRecord, { record.put("history", snapshot.json()) }) { saved ->
+            if (writer != generation) return@writeConfirmed
+            cacheWriteInFlight = false
+            if (saved) {
+                cacheFailures = 0
+                cacheDirty = capturedRevision != cacheRevision
+            } else cacheFailures++
+            if (closed) return@writeConfirmed
+            mutableState.update { state -> state.copy(history = state.history.copy(cacheNotice =
+                if (saved) "" else "手机暂时无法保存离线历史。")) }
+            if (cacheDirty && cacheFailures <= 2) scheduleCache(if (saved) 950L else 1_500L * cacheFailures)
+        }
     }
 
     private fun cacheChanged() {
         if (cache == null || !cacheReady || closed) return
+        cacheRevision++
         cacheDirty = true
-        if (cacheJob?.isActive != true) cacheJob = viewModelScope.launch {
-            delay(950)
+        if (cacheFailures <= 2) scheduleCache(950L)
+    }
+
+    private fun scheduleCache(waitMs: Long) {
+        if (!cacheWriteInFlight && cacheJob?.isActive != true) cacheJob = viewModelScope.launch {
+            delay(waitMs)
             cacheJob = null
             flushCache()
         }
@@ -670,6 +691,8 @@ class ChatViewModel(
         history.reset()
         threadStatus = ""
         cacheJob?.cancel()
+        cacheWriteInFlight = false
+        cacheFailures = 0
         cacheDirty = false
         cache?.remove(cacheRecord)
         mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null,

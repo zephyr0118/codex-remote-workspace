@@ -4,14 +4,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import local.codex.remote.DesktopSidebar
 import local.codex.remote.Json
 import local.codex.remote.data.model.HomeDestination
@@ -61,29 +64,50 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             }
         }
         viewModelScope.launch {
-            combine(repository.catalog, repository.pending) { catalog, pending -> catalog to pending }.collect { (catalog, pending) ->
-                if (catalog !== repository.catalog.value || pending !== repository.pending.value) return@collect
+            repository.catalog.collectLatest { catalog ->
+                val owner = repository.peerScope()
                 val connection = repository.connection.value
                 val sync = repository.synchronization.value.copy(sequence = 0)
                 if (shouldResetHomeDesktop(uiState.value, connection, sync)) {
                     updateConnection(connection, sync, repository.capabilities.value.methods)
                 }
-                if (catalog.snapshot != catalogSnapshot) {
-                    catalogSnapshot = catalog.snapshot
-                    sidebar = catalog.snapshot?.toJson()?.let { snapshot ->
+                val existingSidebar = sidebar.takeIf { catalog.snapshot == catalogSnapshot }
+                val savedArchive = fetchedArchive
+                val (parsed, normalized) = withContext(Dispatchers.Default) {
+                    val current = existingSidebar ?: catalog.snapshot?.toJson()?.let { snapshot ->
                         runCatching { DesktopSidebar.parse(snapshot) }.getOrNull()
                     }
+                    current to normalize(current, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
+                        catalog.projects.map { it.toJson() }, emptyList(), savedArchive)
                 }
-                val active = catalog.threads.map { it.toJson() }
-                val archived = catalog.archivedThreads.map { it.toJson() }
-                val projects = catalog.projects.map { it.toJson() }
-                val requests = pending.mapNotNull { PendingRequestUiState.from(it.toJson()) }
-                val normalized = normalize(sidebar, active, archived, projects, requests, fetchedArchive)
+                if (owner != repository.peerScope() || catalog !== repository.catalog.value) return@collectLatest
+                sidebar = parsed
+                catalogSnapshot = catalog.snapshot
                 mutableState.update { state ->
-                    state.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, archivedThreads = normalized.archived,
-                        desktopFolders = normalized.folders, projects = normalized.projects, pending = normalized.pending,
-                        loading = catalog.loading, verifiedCatalog = catalog.verified, warning = sidebar?.warning().orEmpty(),
+                    val counts = state.pending.groupingBy { it.threadId }.eachCount()
+                    val active = normalized.active.map { row ->
+                        val preview = latestPreview[row.id] ?: row.preview
+                        val count = counts[row.id] ?: 0
+                        if (preview == row.preview && count == row.pendingCount) row else row.copy(preview = preview, pendingCount = count)
+                    }
+                    state.copy(threads = active, archivedThreads = fetchedArchive ?: normalized.archived,
+                        desktopFolders = normalized.folders, projects = normalized.projects,
+                        loading = catalog.loading, verifiedCatalog = catalog.verified, warning = parsed?.warning().orEmpty(),
                         catalogError = catalog.error.orEmpty())
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.pending.collectLatest { pending ->
+                val owner = repository.peerScope()
+                val requests = withContext(Dispatchers.Default) { pending.mapNotNull { PendingRequestUiState.from(it.toJson()) } }
+                if (owner != repository.peerScope() || pending !== repository.pending.value) return@collectLatest
+                val counts = requests.groupingBy { it.threadId }.eachCount()
+                mutableState.update { state ->
+                    state.copy(pending = requests, threads = state.threads.map { row ->
+                        val count = counts[row.id] ?: 0
+                        if (count == row.pendingCount) row else row.copy(pendingCount = count)
+                    })
                 }
             }
         }
@@ -171,13 +195,22 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             try {
                 val response = repository.call(DesktopSidebar.GET)
                 if (!isCurrentDesktop(profile, epoch)) return@launch
-                val current = DesktopSidebar.parse(response)
-                sidebar = current
                 val catalog = repository.catalog.value
-                val normalized = normalize(current, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
-                    catalog.projects.map { it.toJson() }, uiState.value.pending, fetchedArchive)
-                mutableState.update { it.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, desktopFolders = normalized.folders,
-                    projects = normalized.projects, verifiedCatalog = true, warning = current.warning()) }
+                val initialPending = uiState.value.pending
+                val archive = fetchedArchive
+                val (current, normalized) = withContext(Dispatchers.Default) {
+                    val parsed = DesktopSidebar.parse(response)
+                    parsed to normalize(parsed, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
+                        catalog.projects.map { it.toJson() }, initialPending, archive)
+                }
+                if (!isCurrentDesktop(profile, epoch) || catalog !== repository.catalog.value) return@launch
+                sidebar = current
+                mutableState.update { state ->
+                    val counts = state.pending.groupingBy { it.threadId }.eachCount()
+                    state.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview,
+                        pendingCount = counts[it.id] ?: 0) }, desktopFolders = normalized.folders,
+                        projects = normalized.projects, verifiedCatalog = true, warning = current.warning())
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "无法刷新桌面目录。") }
             finally { if (profile == repository.connection.value.profileId) mutableState.update { it.copy(refreshing = false) } }

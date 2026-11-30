@@ -77,6 +77,7 @@ data class HistoryUiState(
     val canLoadEarlier: Boolean = false,
     val hasGap: Boolean = false,
     val error: String = "",
+    val cacheNotice: String = "",
 )
 
 data class UploadProgress(val sentBytes: Long, val totalBytes: Long) {

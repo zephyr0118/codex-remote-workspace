@@ -165,10 +165,24 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val entries = remember(state.rows) { conversationEntries(state.rows) }
+    val entries = if (state.rows.size <= 256) remember(state.rows) { conversationEntries(state.rows) }
+    else {
+        val prepared by produceState(emptyList<ConversationEntry>(), state.rows) {
+            value = withContext(Dispatchers.Default) { conversationEntries(state.rows) }
+        }
+        prepared
+    }
     val markdown = remember(state.threadId) { ReplyMarkdownCache() }
+    val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
     val documents = markdown.documents
-    val listItems = remember(entries, state.activeTurn, documents) { conversationListItems(entries, state.activeTurn, documents) }
+    val listItems = if (entries.size <= 256) remember(entries, state.activeTurn, documents) {
+        conversationListItems(entries, state.activeTurn, documents)
+    } else {
+        val prepared by produceState(emptyList<ConversationListItem>(), entries, state.activeTurn, documents) {
+            value = withContext(Dispatchers.Default) { conversationListItems(entries, state.activeTurn, documents) }
+        }
+        prepared
+    }
     val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
         state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
     })
@@ -359,7 +373,7 @@ fun ChatMessageList(
                                 state.responseStartedAt, state.completedThinking)
                             is ConversationEntry.Message -> {
                                 val row = entry.row
-                                if (row.type() == "userMessage") UserBubble(row, actions)
+                                if (row.type() == "userMessage") UserBubble(row, thumbnails, actions)
                                 else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                                     val streaming = row.isStreamingReply(state.activeTurn)
                                     if (!row.questionFallback() && (row.text().isNotBlank() || streaming)) MarkdownRenderer(row.text(), streaming)
@@ -420,7 +434,7 @@ private fun ThinkingStatus(started: Long, reasoning: String) {
     val elapsed by produceState(0L, started) {
         while (true) {
             value = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0) / 1_000
-            delay(250)
+            delay(1_000)
         }
     }
     Column(Modifier.fillMaxWidth().padding(vertical = CodexSpacing.small),
@@ -456,7 +470,7 @@ private fun ConversationDate(epochMs: Long) {
 
 @Suppress("DEPRECATION")
 @Composable
-private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
+private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, actions: ChatMessageActions) {
     val colors = CodexTheme.colors
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
@@ -482,10 +496,12 @@ private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
                 }
                 val images = row.media().filter { it.kind() == "image" && it.imageData().isNotEmpty() }
                 if (images.isNotEmpty()) {
-                    images.chunked(3).forEach { cluster ->
+                    images.chunked(3).forEachIndexed { index, cluster ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                            cluster.forEach { image ->
-                                MessageThumbnail(image, Modifier.weight(1f)) { actions.onOpenAttachedImage(image) }
+                            cluster.forEachIndexed { position, image ->
+                                MessageThumbnail(image, thumbnails, row.id(), row.revision(), index * 3 + position, Modifier.weight(1f)) {
+                                    actions.onOpenAttachedImage(image)
+                                }
                             }
                             repeat(3 - cluster.size) { Box(Modifier.weight(1f)) }
                         }
@@ -514,10 +530,11 @@ private fun UserBubble(row: Timeline.RenderRow, actions: ChatMessageActions) {
 }
 
 @Composable
-private fun MessageThumbnail(media: Timeline.MessageMedia, modifier: Modifier, onClick: () -> Unit) {
+private fun MessageThumbnail(media: Timeline.MessageMedia, cache: MessageThumbnails, row: String, revision: Long,
+    index: Int, modifier: Modifier, onClick: () -> Unit) {
     val colors = CodexTheme.colors
-    val thumbnail by produceState<ImageBitmap?>(null, media.imageData()) {
-        value = withContext(Dispatchers.Default) { cachedThumbnail(media.imageData()) }
+    val thumbnail by produceState<ImageBitmap?>(null, cache, media.imageData()) {
+        value = cache.decode(row, revision, index, media.imageData())
     }
     Surface(onClick = onClick, modifier = modifier.aspectRatio(1f), shape = CodexShapes.card,
         color = colors.surfaceElevated, enabled = thumbnail != null) {
@@ -528,14 +545,18 @@ private fun MessageThumbnail(media: Timeline.MessageMedia, modifier: Modifier, o
     }
 }
 
-private val thumbnails = object : android.util.LruCache<String, ImageBitmap>(16 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
-}
+private class MessageThumbnails {
+    private data class Key(val item: String, val revision: Long, val index: Int, val source: String)
+    private val decoded = object : android.util.LruCache<Key, ImageBitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: Key, value: ImageBitmap): Int = value.width * value.height * 4 + key.source.length * 2
+    }
+    private val worker = Dispatchers.Default.limitedParallelism(1)
 
-private fun cachedThumbnail(data: String): ImageBitmap? {
-    val key = java.util.Base64.getEncoder().encodeToString(
-        java.security.MessageDigest.getInstance("SHA-256").digest(data.toByteArray(Charsets.UTF_8)))
-    return thumbnails.get(key) ?: decodeThumbnail(data)?.asImageBitmap()?.also { thumbnails.put(key, it) }
+    suspend fun decode(item: String, revision: Long, index: Int, source: String): ImageBitmap? =
+        withContext(worker) {
+            val key = Key(item, revision, index, source)
+            decoded.get(key) ?: decodeThumbnail(source)?.asImageBitmap()?.also { decoded.put(key, it) }
+        }
 }
 
 private fun decodeThumbnail(data: String): Bitmap? = try {

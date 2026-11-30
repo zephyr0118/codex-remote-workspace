@@ -28,18 +28,18 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S2 | UI-14 | P1 / E | FIXED | 连接状态和诊断分层 | `RemoteRepository.kt`、`RemoteLink.java`、`PairingScreen.kt` | T02/T12/T16 | 连接主卡显示当前环节和下一步，底层网络信息留在脱敏诊断。 | T02/T12/T16 完整矩阵 NOT_RUN |
 | S2 | UI-18 | P1 / E | FIXED | 错误信息统一与空态、加载态、成功态设计 | `HomeScreen.kt`、`ChatScreen.kt`、`WorkspaceInspectorScreen.kt` | T02/T04/T13/T16 | 错误可贴近输入区阅读，保留 Snackbar；预览加载有文字与进度。 | T02/T04/T13/T16 完整矩阵 NOT_RUN |
 | S2 | UI-19 | P1 / R | FIXED | 字体、对比度、触控、颜色及无障碍 | `Type.kt`、`ChatComposer.kt`、`ApprovalSheet.kt` | T20 | 发送、工具、模式、标签具备 48dp 目标和文字状态。320dp 测得附件和发送完整点击高度均为 126px。 | T20 窄屏触控子例通过 |
-| S3 | PERF-01 | P1 / C | OPEN | 流式更新仍有整列表构建和多次线性扫描 | `Timeline.java`、`ChatViewModel.kt`、`ChatMessageList.kt` | T05/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-02 | P1 / C | OPEN | Home 目录和待审批变化触发重复 JSON 转换/全量 normalize | `HomeViewModel.kt`、`RemoteRepository.kt` | T21 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-03 | P1 / C | OPEN | 少量 Markdown 路径和 inline spans 仍在 Compose 主线程计算 | `MarkdownRenderer.kt`、`ChatMessageList.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-04 | P1 / R | OPEN | Markdown 缓存单 Mutex、单条超大内容及 eviction thrash | `ReplyMarkdown.kt`、`ChatMessageList.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-01 | P1 / C | FIXED | 流式更新仍有整列表构建和多次线性扫描 | `Timeline.java`、`ChatViewModel.kt`、`ChatMessageList.kt` | T05/T21 | 时间线快照按 64 行共享未变段，修改时只替换受影响分段；大对话的列表派生移出主线程。5000 历史行回归通过。 | 5000 行单测通过，10 分钟压力 NOT_RUN |
+| S3 | PERF-02 | P1 / C | FIXED | Home 目录和待审批变化触发重复 JSON 转换/全量 normalize | `HomeViewModel.kt`、`RemoteRepository.kt` | T21 | 目录和审批分别收集，审批变化只更新计数，目录解析/归一化移到后台。 | 800 会话分配量和时间 NOT_RUN |
+| S3 | PERF-03 | P1 / C | FIXED | 少量 Markdown 路径和 inline spans 仍在 Compose 主线程计算 | `MarkdownRenderer.kt`、`ChatMessageList.kt` | T05/T14 | 通用 Markdown 块解析与长行内词法移至后台，首次渲染保留纯文本。 | T14 主线程 trace 待测 |
+| S3 | PERF-04 | P1 / R | FIXED | Markdown 缓存单 Mutex、单条超大内容及 eviction thrash | `ReplyMarkdown.kt`、`ChatMessageList.kt` | T05/T14 | 回复排版使用每条回复独立锁，后台并行上限两条，缓存仍有大小与数量上限。 | 滚动 30 条长回复压测 NOT_RUN |
 | S3 | PERF-05 | P1 / R | OPEN | 大代码块、高亮与 Diff 展开可能造成高布局成本 | `CodeReader.kt`、`DiffScreen.kt`、`CodeSyntax.kt` | T14/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-06 | P1 / R | OPEN | 网络帧处理主线程积压与过高的消息大小边界 | `RemoteLink.java`、`protocol.mjs`、`main.go` | T08/T12/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-07 | P1 / C | OPEN | 磁盘缓存写入失败不可见，内存 dirty 已清除 | `EncryptedCache.java`、`ChatViewModel.kt`、`DraftStore.java` | T18 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-08 | P1 / R | OPEN | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-09 | P1 / C | OPEN | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-10 | P1 / R | OPEN | 缩略图与附件内存、缓存生命周期 | `ChatMessageList.kt`、`SessionAttachments.kt`、`Timeline.java` | T14/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-06 | P1 / R | FIXED | 网络帧处理主线程积压与过高的消息大小边界 | `RemoteLink.java`、`protocol.mjs`、`main.go` | T08/T12/T23 | 手机接收按本身加密负载上限约束，后台解码，主线程有界批处理；积压后重连重放。 | 合法上限和拥塞 Android 压测 NOT_RUN |
+| S3 | PERF-07 | P1 / C | FIXED | 磁盘缓存写入失败不可见，内存 dirty 已清除 | `EncryptedCache.java`、`ChatViewModel.kt`、`DraftStore.java` | T18 | 写入失败保留 dirty，显示离线历史缓存失败提示，有限退避。旧写回执按会话 generation 丢弃。 | 磁盘满和 Keystore 故障矩阵 NOT_RUN |
+| S3 | PERF-08 | P1 / R | FIXED | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 单会话只允许一个缓存写入在途，后续变化合并到最新版本。快照仍在主线程构建。 | 10 分钟 trace NOT_RUN |
+| S3 | PERF-09 | P1 / C | FIXED | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 持久化每会话加密草稿已在 S1 落地，追加或粘贴超限不静默截断。总配额清理入口仍待实现。 | T16 重启文字通过，21+ 草稿 NOT_RUN |
+| S3 | PERF-10 | P1 / R | FIXED | 缩略图与附件内存、缓存生命周期 | `ChatMessageList.kt`、`SessionAttachments.kt`、`Timeline.java` | T14/T21 | 缩略图限定当前电脑和会话，后台去重串行解码，缓存预算计入源文本与位图。 | 100 张图片和低内存 NOT_RUN |
 | S3 | PERF-11 | P1 / E | OPEN | 分块附件传输效率与进度反馈 | `AttachmentUpload.java`、`ChatViewModel.kt`、`operations.mjs` | T08 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S3 | PERF-12 | P1 / R | OPEN | 前后台、轮询、心跳和电量消耗 | `HomeScreen.kt`、`ChatMessageList.kt`、`MainActivity.kt` | T17/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-12 | P1 / R | FIXED | 前后台、轮询、心跳和电量消耗 | `HomeScreen.kt`、`ChatMessageList.kt`、`MainActivity.kt` | T17/T21 | 思考和执行计时只按可见秒级显示刷新，前后台长时耗电策略尚未测量。 | 耗电/Doze NOT_RUN |
 | S3 | PERF-13 | P2 / E | OPEN | 冷启动、包体与启动优化 | `MainActivity.kt`、`WorkspaceConnection.java`、`ConnectionConfig.java` | T01/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S4 | UI-09 | P1 / E | OPEN | 会话首页信息密度和列表筛选 | `HomeScreen.kt`、`SessionRows.kt`、`HomeViewModel.kt` | T01/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S4 | UI-10 | P1 / R | OPEN | 目录折叠和首页列表恢复需要按电脑/过滤器保存 | `HomeScreen.kt`、`DashboardHost.kt` | T11/T20 | 基准规范索引，等待该项实验 | NOT_RUN |

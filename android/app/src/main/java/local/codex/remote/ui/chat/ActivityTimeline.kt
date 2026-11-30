@@ -137,7 +137,7 @@ internal fun TimelineActivityGroup(
         if (ongoing && startedAt != null) {
             while (true) {
                 value = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0) / 1_000
-                delay(400)
+                delay(1_000)
             }
         }
     }

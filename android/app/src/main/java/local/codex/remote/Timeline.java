@@ -5,12 +5,18 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.RandomAccess;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 public final class Timeline {
@@ -99,6 +105,10 @@ public final class Timeline {
     }
 
     private final LinkedHashMap<String, Item> items = new LinkedHashMap<>();
+    private final Map<String, Integer> rowOffsets = new HashMap<>();
+    private final Set<String> changedRows = new HashSet<>();
+    private RowView rowView = new RowView(Collections.emptyList(), 0);
+    private boolean changedOrder = true;
     private long revision;
     private long turnChanged;
     String activeTurn = "";
@@ -132,13 +142,87 @@ public final class Timeline {
 
     /** Freezes the mutable reducer for UI observers without copying unchanged output. */
     public View view() {
-        List<RenderRow> rows = new ArrayList<>();
-        for (Item item : items.values()) {
-            if (item.type.equals("reasoning") && item.text.length() == 0 && !item.outputDeferred) continue;
-            rows.add(item.render());
+        if (!changedOrder) {
+            for (String id : changedRows) {
+                if (visible(items.get(id)) != rowOffsets.containsKey(id)) {
+                    changedOrder = true;
+                    break;
+                }
+            }
         }
-        return new View(Collections.unmodifiableList(rows), activeTurn, latestTurn, latestStatus, diff, totalTokens,
+        if (changedOrder) {
+            rowOffsets.clear();
+            List<RenderRow[]> chunks = new ArrayList<>();
+            int size = 0;
+            for (Item item : items.values()) {
+                if (!visible(item)) continue;
+                int index = size % RowView.CHUNK_SIZE;
+                if (index == 0) chunks.add(new RenderRow[RowView.CHUNK_SIZE]);
+                chunks.get(chunks.size() - 1)[index] = item.render();
+                rowOffsets.put(item.id, size++);
+            }
+            rowView = new RowView(chunks, size);
+            changedOrder = false;
+        } else if (!changedRows.isEmpty()) {
+            List<RenderRow[]> chunks = new ArrayList<>(rowView.chunks);
+            for (String id : changedRows) {
+                Integer offset = rowOffsets.get(id);
+                if (offset == null) continue;
+                int chunk = offset / RowView.CHUNK_SIZE;
+                RenderRow[] rows = chunks.get(chunk);
+                if (rows == rowView.chunks.get(chunk)) {
+                    rows = rows.clone();
+                    chunks.set(chunk, rows);
+                }
+                rows[offset % RowView.CHUNK_SIZE] = items.get(id).render();
+            }
+            rowView = new RowView(chunks, rowView.size());
+        }
+        changedRows.clear();
+        return new View(rowView, activeTurn, latestTurn, latestStatus, diff, totalTokens,
             latestRequestTokens, contextWindow);
+    }
+
+    private static boolean visible(Item item) {
+        return item != null && (!item.type.equals("reasoning") || item.text.length() > 0 || item.outputDeferred);
+    }
+
+    private void putItem(Item item) {
+        if (items.put(item.id, item) == null) changedOrder = true;
+        changedRows.add(item.id);
+    }
+
+    private void markItem(Item item) {
+        item.changed = ++revision;
+        changedRows.add(item.id);
+    }
+
+    private static final class RowView extends AbstractList<RenderRow> implements RandomAccess {
+        private static final int CHUNK_SIZE = 64;
+        private final List<RenderRow[]> chunks;
+        private final int size;
+
+        private RowView(List<RenderRow[]> chunks, int size) {
+            this.chunks = chunks;
+            this.size = size;
+        }
+
+        @Override public RenderRow get(int index) {
+            if (index < 0 || index >= size) throw new IndexOutOfBoundsException(index + " of " + size);
+            return chunks.get(index / CHUNK_SIZE)[index % CHUNK_SIZE];
+        }
+
+        @Override public int size() { return size; }
+
+        @Override public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof RowView rows)) return super.equals(other);
+            if (size != rows.size) return false;
+            for (int i = 0; i < chunks.size(); i++) {
+                if (!Arrays.equals(chunks.get(i), rows.chunks.get(i))) return false;
+            }
+            return true;
+        }
     }
 
     public boolean accept(String method, JSONObject params) {
@@ -240,6 +324,7 @@ public final class Timeline {
         saved.putAll(items);
         items.clear();
         items.putAll(saved);
+        changedOrder = true;
         if (turnChanged == 0) {
             activeTurn = Json.string(cache, "activeTurn");
             latestTurn = Json.string(cache, "latestTurn");
@@ -253,6 +338,7 @@ public final class Timeline {
 
     public void clear() {
         items.clear();
+        changedOrder = true;
         activeTurn = latestTurn = latestStatus = diff = "";
         totalTokens = latestRequestTokens = contextWindow = 0;
         turnChanged = ++revision;
@@ -287,7 +373,10 @@ public final class Timeline {
         while (iter.hasNext()) {
             Item item = iter.next();
             if (item.turn.equals(id)) reached = true;
-            else if (reached) iter.remove();
+            else if (reached) {
+                iter.remove();
+                changedOrder = true;
+            }
         }
         diff = "";
     }
@@ -339,6 +428,7 @@ public final class Timeline {
         if (!inserted) merged.putAll(fetched);
         items.clear();
         items.putAll(merged);
+        changedOrder = true;
         boundRetainedImageData();
         return new Merge(fetched.keySet().iterator().next(), overlap, fetched.size(), changed);
     }
@@ -351,7 +441,7 @@ public final class Timeline {
             Item existing = items.get(incoming.id);
             Item merged = reconcile(incoming, existing, requested);
             changed |= !equalItem(existing, merged);
-            items.put(merged.id, merged);
+            putItem(merged);
         }
         if (changed) boundRetainedImageData();
         return changed;
@@ -467,7 +557,7 @@ public final class Timeline {
             if (existing.type.equals("userMessage") && !media.isEmpty()) {
                 existing.media = Collections.unmodifiableList(new ArrayList<>(media));
                 existing.body = body;
-                existing.changed = ++revision;
+                markItem(existing);
                 boundRetainedImageData();
             }
             return;
@@ -480,7 +570,7 @@ public final class Timeline {
             item.media = Collections.unmodifiableList(new ArrayList<>(media));
             item.body = body;
         }
-        items.put(userId, item);
+        putItem(item);
         if (!media.isEmpty()) boundRetainedImageData();
     }
 
@@ -530,8 +620,8 @@ public final class Timeline {
                 if (read.text.length() == 0) read.append(old.text.toString());
                 inheritMedia(read, old);
             }
-            read.changed = ++revision;
-            items.put(read.id, read);
+            markItem(read);
+            putItem(read);
             if (!read.media.isEmpty()) boundRetainedImageData();
             return read;
         }
@@ -541,12 +631,12 @@ public final class Timeline {
             Item item = items.get(id);
             if (item == null) {
                 item = new Item(id, turnId, "fileChange", "文件变更");
-                items.put(id, item);
+                putItem(item);
             }
             item.fileChanges = patches(params.optJSONArray("changes"));
             item.put(patchText(item.fileChanges));
             if (!item.settled) item.status = "inProgress";
-            item.changed = ++revision;
+            markItem(item);
             return item;
         }
         if (method.equals("turn/plan/updated")) {
@@ -554,7 +644,7 @@ public final class Timeline {
             Item plan = items.get(id);
             if (plan == null) {
                 plan = new Item(id, turnId, "plan", "执行计划");
-                items.put(id, plan);
+                putItem(plan);
             }
             StringBuilder body = new StringBuilder(Json.string(params, "explanation"));
             for (JSONObject step : Json.rows(params.optJSONArray("plan"))) {
@@ -567,7 +657,7 @@ public final class Timeline {
                     .append(Json.string(step, "step"));
             }
             plan.put(body.toString().trim());
-            plan.changed = ++revision;
+            markItem(plan);
             return plan;
         }
         String contribution = method.equals("item/mcpToolCall/progress")
@@ -594,7 +684,7 @@ public final class Timeline {
         if (item == null) {
             item = new Item(itemId, turnId, type, label(type));
             item.deltaOnly = true;
-            items.put(itemId, item);
+            putItem(item);
         }
         if (item.settled) return null;
         if (method.equals("item/reasoning/summaryTextDelta")) {
@@ -602,7 +692,7 @@ public final class Timeline {
             item.summarizedPart = Math.max(summaryIndex, item.summarizedPart);
         }
         item.append(contribution);
-        item.changed = ++revision;
+        markItem(item);
         return item;
     }
 
@@ -839,6 +929,7 @@ public final class Timeline {
             if (adjusted != null) {
                 row.media = Collections.unmodifiableList(adjusted);
                 row.rendered = null;
+                changedRows.add(row.id);
             }
         }
     }
