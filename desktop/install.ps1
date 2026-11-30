@@ -1,14 +1,22 @@
 param(
     [Parameter(Mandatory)][string]$ConfigFile,
-    [switch]$ChainPrevious
+    [switch]$ChainPrevious,
+    [string]$NodePath
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
 $bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 foreach ($name in $bundle) {
+    if ($name -eq 'codex-remote-launcher.exe') { continue }
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "The Windows release is missing $name." }
 }
-$node = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$architecture = if ($cpu -eq 'ARM64') { 'arm64' } else { 'x64' }
+$launcher = Join-Path $PSScriptRoot "$architecture/codex-remote-launcher.exe"
+if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { $launcher = Join-Path $PSScriptRoot 'codex-remote-launcher.exe' }
+if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'The Windows release is missing the launcher.' }
+$node = if ($NodePath) { Get-Command $NodePath -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
+        else { Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (!$node) { throw 'Install Node.js 22 or later before enabling this bridge.' }
 $nodeVersion = & $node.Source '--version'
 if ($LASTEXITCODE -or $nodeVersion -notmatch '^v([0-9]+)\.' -or [int]$Matches[1] -lt 22) { throw 'The bridge requires Node.js 22 or later.' }
@@ -66,7 +74,13 @@ if ($ChainPrevious -and (!$previous -or $previous -notmatch '^(?:[a-z]:\\|\\\\)'
     throw 'The previous Codex executable override is unavailable for chaining.'
 }
 if ($PSScriptRoot -ne $destination) {
-    foreach ($name in $bundle) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destination -Force }
+    foreach ($name in $bundle) {
+        $source = if ($name -eq 'codex-remote-launcher.exe') { $launcher } else { Join-Path $PSScriptRoot $name }
+        $target = Join-Path $destination $name
+        if ($name -eq 'codex-remote-launcher.exe' -and (Test-Path -LiteralPath $target) -and
+            (Get-FileHash -LiteralPath $target).Hash -eq (Get-FileHash -LiteralPath $source).Hash) { continue }
+        Copy-Item -LiteralPath $source -Destination $target -Force
+    }
 }
 $settings = @{relayUrl = $pairing.relayUrl; token = $pairing.token; key = $pairing.key}
 if ($pairing.lanMode -is [bool] -and $pairing.lanMode) { $settings.lanMode = $true }

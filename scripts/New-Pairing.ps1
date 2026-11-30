@@ -4,7 +4,8 @@ param(
     [uri]$FallbackRelayUrl,
     [ValidateRange(1, 65535)][int]$LanPort = 18765,
     [ValidateLength(1, 64)][string]$ComputerName = $env:COMPUTERNAME,
-    [string]$Destination = (Join-Path $env:LOCALAPPDATA 'CodexRemotePairing')
+    [string]$Destination = (Join-Path $env:LOCALAPPDATA 'CodexRemotePairing'),
+    [switch]$DeviceOnly
 )
 $ErrorActionPreference = 'Stop'
 
@@ -79,7 +80,6 @@ function Get-TokenHash([string]$Token) {
 
 $desktopToken = New-Token
 $phoneToken = New-Token
-$downloadToken = New-Token
 $key = [Convert]::ToBase64String((New-KeyBytes))
 $wsOrigin = [UriBuilder]::new($RelayUrl)
 $wsOrigin.Scheme = if ($lanMode) { 'ws' } else { 'wss' }
@@ -109,15 +109,17 @@ if ($fallbackOrigin) {
 $sharedConfig = @(
     'DESKTOP_TOKEN_SHA256=' + (Get-TokenHash $desktopToken)
     'PHONE_TOKEN_SHA256=' + (Get-TokenHash $phoneToken)
-    'DOWNLOAD_TOKEN_SHA256=' + (Get-TokenHash $downloadToken)
 )
+if (!$DeviceOnly) {
+    $downloadToken = New-Token
+    $sharedConfig += 'DOWNLOAD_TOKEN_SHA256=' + (Get-TokenHash $downloadToken)
+    [IO.File]::WriteAllText((Join-Path $Destination 'download.txt'), "username=download`npassword=$downloadToken`n")
+}
 $config = if ($lanMode) { $sharedConfig + 'RELAY_REQUIRE_CHALLENGE=true' } else { $sharedConfig }
-$download = "username=download`npassword=$downloadToken`n"
 [IO.File]::WriteAllText((Join-Path $Destination 'pairing-desktop.json'), ($desktop | ConvertTo-Json -Compress))
 [IO.File]::WriteAllText((Join-Path $Destination 'pairing-phone.json'), ($phone | ConvertTo-Json -Compress))
 [IO.File]::WriteAllLines((Join-Path $Destination 'relay.env'), [string[]]$config)
 if ($fallbackOrigin) {
     [IO.File]::WriteAllLines((Join-Path $Destination 'relay-fallback.env'), [string[]]$sharedConfig)
 }
-[IO.File]::WriteAllText((Join-Path $Destination 'download.txt'), $download)
 Write-Output $Destination

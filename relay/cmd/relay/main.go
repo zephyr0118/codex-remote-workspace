@@ -75,6 +75,7 @@ type relay struct {
 	closing          bool
 	tokens           [2][sha256.Size]byte
 	additionalPairs  []*relay
+	setup            *deviceSetup
 	handshakes       chan struct{}
 	upgrader         websocket.Upgrader
 	queueEntries     int
@@ -262,6 +263,11 @@ func (h *relay) shutdown() {
 	var pending sync.WaitGroup
 	for _, pair := range h.additionalPairs {
 		pending.Go(pair.shutdown)
+	}
+	if h.setup != nil {
+		for _, pair := range h.setup.pairs() {
+			pending.Go(pair.shutdown)
+		}
 	}
 	for _, s := range sockets {
 		pending.Go(func() { s.close(websocket.CloseGoingAway, "relay stopping") })
@@ -537,6 +543,13 @@ func (h *relay) matchPair(which role, verify func([sha256.Size]byte) bool) *rela
 			match = pair
 		}
 	}
+	if h.setup != nil {
+		for _, pair := range h.setup.pairs() {
+			if verify(pair.tokens[which]) {
+				match = pair
+			}
+		}
+	}
 	return match
 }
 
@@ -596,6 +609,7 @@ func validBase64[T ~[]byte | ~string](value T) bool {
 
 var downloadFiles = map[string]string{
 	"codex-remote-android.apk": "application/vnd.android.package-archive",
+	"codex-remote-windows.zip": "application/zip",
 	"user-guide.md":            "text/markdown; charset=utf-8",
 	"sha256.txt":               "text/plain; charset=utf-8",
 }
@@ -613,7 +627,10 @@ func router(h *relay, artifactDir string, downloadToken *[sha256.Size]byte) http
 	mux.HandleFunc("GET /v1/phone", func(w http.ResponseWriter, req *http.Request) {
 		h.websocket(phone, w, req)
 	})
-	if artifactDir != "" && downloadToken != nil {
+	if h.setup != nil {
+		h.setup.routes(mux)
+	}
+	if artifactDir != "" && (downloadToken != nil || h.setup != nil) {
 		mux.HandleFunc("GET /downloads/{file}", func(w http.ResponseWriter, req *http.Request) {
 			name := req.PathValue("file")
 			contentType, allowed := downloadFiles[name]
@@ -623,7 +640,12 @@ func router(h *relay, artifactDir string, downloadToken *[sha256.Size]byte) http
 			}
 			user, token, ok := req.BasicAuth()
 			hash := sha256.Sum256([]byte(token))
-			if !ok || user != "download" || subtle.ConstantTimeCompare(hash[:], downloadToken[:]) != 1 {
+			publicSetup := h.setup != nil && name == "codex-remote-windows.zip"
+			if !publicSetup && downloadToken == nil {
+				http.NotFound(w, req)
+				return
+			}
+			if !publicSetup && (!ok || user != "download" || subtle.ConstantTimeCompare(hash[:], downloadToken[:]) != 1) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Codex Remote downloads", charset="UTF-8"`)
 				http.Error(w, "Authentication required", http.StatusUnauthorized)
 				return
@@ -888,6 +910,20 @@ func main() {
 	}
 	if err := hub.configureAdditionalPairs(os.Getenv("RELAY_ADDITIONAL_PAIRS"), downloadToken); err != nil {
 		log.Fatal(err)
+	}
+	admin, err := secretDigest("RELAY_SETUP_ADMIN_TOKEN", "RELAY_SETUP_ADMIN_SHA256", false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	registry := os.Getenv("RELAY_SETUP_REGISTRY")
+	if (admin == nil) != (registry == "") {
+		log.Fatal("self-service setup requires an admin digest and registry path")
+	}
+	if admin != nil {
+		hub.setup, err = openDeviceSetup(hub, registry, *admin, downloadToken)
+		if err != nil {
+			log.Fatal("could not open setup registry: ", err)
+		}
 	}
 	server := &http.Server{
 		Addr:              addr,

@@ -44,6 +44,14 @@ RELAY_ADDITIONAL_PAIRS='[{"desktopTokenSha256":"<新电脑的 DESKTOP_TOKEN_SHA2
 
 将签名安装包保存为 `artifacts/codex-remote-android.apk`，手册保存为 `artifacts/user-guide.md`，校验值可保存为 `artifacts/sha256.txt`。使用下载令牌作为密码和用户名 `download`，在浏览器经 HTTPS 访问 `/downloads/codex-remote-android.apk` 或 `/downloads/user-guide.md`。下载支持 Range 请求，可继续中断的下载。服务容器仅以只读方式挂载该目录。
 
+## 自助添加电脑
+
+为管理页单独生成一个随机 32 字节以上的口令。将小写十六进制 SHA-256 摘要设置为 `RELAY_SETUP_ADMIN_SHA256`，或通过 `RELAY_SETUP_ADMIN_TOKEN_FILE` 提供口令文件。同时设置独立可写的 `RELAY_SETUP_REGISTRY`。Docker 部署可叠加 `compose.setup.yaml`，预先创建 `RELAY_SETUP_STATE_DIR` 并授予容器用户 65532 写入权限。将该目录加入私有备份。自助注册成功后新档案即时可用，已有静态配对保留，总共最多 16 台电脑。
+
+在 Windows 运行 `desktop/Package-Setup.ps1 -RelayOrigin https://你的域名`，把生成的 `codex-remote-windows.zip` 放入 `artifacts` 目录。启用自助接入后这个安装包可直接通过 HTTPS 下载，包里只有通用程序和中转地址。管理页面在 `/v1/setup`，用户名 `setup`，密码是单独生成的管理口令。只通过有效证书的 HTTPS 暴露页面和注册接口。Nginx 示例文件已包含所需路由。
+
+中转盘上只保存角色令牌摘要和设备名称。桌面令牌、手机令牌及端到端密钥在电脑上生成。管理页生成的一次性邀请只能注册一台电脑，撤销后该电脑和手机档案将断开。
+
 ## Linux ARM64 本机检查
 
 用 Go 1.26 构建独立二进制，在 Oracle ARM64 主机用普通用户验证回环服务。测试复用上节的密钥配置，在测试完成后退出进程。

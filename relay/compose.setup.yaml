@@ -1,0 +1,10 @@
+services:
+  relay:
+    environment:
+      RELAY_SETUP_REGISTRY: /device-state/devices.json
+    volumes:
+      - type: bind
+        source: ${RELAY_SETUP_STATE_DIR:-./device-state}
+        target: /device-state
+        bind:
+          create_host_path: false

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>远程工作台 · 电脑管理</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.6 system-ui,"Microsoft YaHei",sans-serif;--border:color-mix(in srgb, CanvasText 16%,Canvas)}
+body{margin:0;padding:36px 20px;background:Canvas;color:CanvasText}
+main{max-width:640px;margin:auto}h1{font-size:2rem;margin:0}h2{font-size:1.1rem;margin:0}
+p{margin:.7rem 0}section{margin:24px 0;padding:20px;border:1px solid var(--border);border-radius:16px}
+button,a,input{font:inherit}a{color:LinkText}button{padding:6px 13px;border-radius:8px;border:1px solid var(--border);cursor:pointer}
+.primary{color:#fff;background:#24564a;border:1px solid #24564a}
+input{box-sizing:border-box;width:100%;padding:8px;border:1px solid var(--border);border-radius:6px;overflow:auto;font-family:ui-monospace,monospace}
+#invitation{margin-top:16px}#copy{margin-top:8px}
+ul{list-style:none;padding:0;margin:8px 0 0}li{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--border);padding:9px 0}
+li span{overflow-wrap:anywhere}#status{min-height:1.6em}
+</style>
+<main>
+<h1>电脑管理</h1>
+<p>在新电脑解压安装包，运行「添加电脑」，输入一次性接入码。电脑显示二维码后，用安卓端「新增电脑」扫码。</p>
+<p><a href="/downloads/codex-remote-windows.zip">下载 Windows 安装包</a></p>
+<section>
+<h2>添加电脑</h2>
+<p>接入码有效 10 分钟，可以注册一台电脑。</p>
+<button class="primary" id="generate" type="button">生成接入码</button>
+<div id="invitation" hidden>
+<label for="code">接入码</label>
+<input id="code" type="text" readonly autocomplete="off" spellcheck="false">
+<button type="button" id="copy">复制</button>
+</div>
+</section>
+<section>
+<h2>已添加的电脑</h2>
+<p id="capacity"></p>
+<ul id="devices"></ul>
+</section>
+<p role="status" id="status"></p>
+</main>
+<script src="/v1/setup/ui.js" defer></script>
+</html>

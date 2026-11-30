@@ -4,3 +4,4 @@ artifacts/*
 !artifacts/.gitkeep
 dist/
 /relay.exe
+device-state/
