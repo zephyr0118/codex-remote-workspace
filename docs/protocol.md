@@ -8,6 +8,8 @@
 4. 连接恢复可调用 `remote/sync`。参数 `after` 为客户端已处理的最后序号，`epoch` 为上一次桥接进程发布的标识。返回 `epoch`、`latest`、`complete` 和 `events`。回放缺失时重新校验目录版本和当前会话的历史锚点。
 5. 请求方法由 Windows 桥接显式支持。App Server 接口可用情况通过 remote/status 返回。审批请求由 remote/pending/list 读取，回应通过 remote/pending/respond 绑定到原 App Server 请求，实际审批结果以原会话事件为准。中转不执行 RPC。
 
+启用额外配对时，服务端根据已验证的角色凭据选择对应配对。地址和首帧格式保持一致。在线状态、转发队列和重连替换只作用于所在配对，每套配对各有一台电脑。
+
 认证完成后，中转发送 `{"type":"ready"}`。带有 `heartbeat: true` 的中转还支持客户端发送 `{"type":"ping"}`，由中转直接回应 `{"type":"pong"}`。对端状态变化时，中转发送 `{"type":"peer","online":true}` 或 `false`。这些控制帧不进入应用层回放。
 
 `remote/sidebar/get` 可传 `revision`。目录一致时返回 `unchanged: true`。桥接仍保留客户端版本时，返回 `baseRevision` 和 `patches`。每项补丁按 `path` 定位父目录，以 `order` 重排子项，并从 `nodes` 应用新增与变更项。客户端无法校验版本或完整应用时，重新请求目录。会话历史可在已知轮次和条目后继续读取，流式事件仍在长连接中实时到达。

@@ -5,10 +5,12 @@ import local.codex.remote.ConversationQuestions
 import local.codex.remote.DesktopSidebar
 import local.codex.remote.Json
 import local.codex.remote.Timeline
+import local.codex.remote.ownsSavedDesktopState
 import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.data.remote.RemoteException
 import local.codex.remote.data.remote.SynchronizationState
 import local.codex.remote.ui.home.normalize
+import local.codex.remote.ui.home.shouldResetHomeDesktop
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -17,6 +19,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScreenStateTest {
+    @Test fun `switching computers sharing an origin resets home even if connecting state was coalesced`() {
+        val original = ConnectionState(endpoint = "wss://relay.example.test", profileId = "desktop-a")
+        val originalSync = SynchronizationState(epoch = "epoch-a", ready = true)
+        val state = HomeUiState(original, originalSync, filter = HomeFilter.ARCHIVED)
+        val selected = original.copy(profileId = "desktop-b")
+        assertTrue(shouldResetHomeDesktop(state, selected, SynchronizationState(epoch = "epoch-b", ready = true)))
+        assertFalse(shouldResetHomeDesktop(state, original.copy(rttMs = 42L), originalSync))
+    }
+
+    @Test fun `saved projects and chats restore only for the selected desktop`() {
+        assertTrue(ownsSavedDesktopState("desktop-a", "desktop-a"))
+        assertFalse(ownsSavedDesktopState("desktop-a", "desktop-b"))
+        assertFalse(ownsSavedDesktopState(null, "desktop-b"))
+        assertFalse(ownsSavedDesktopState("", ""))
+    }
+
     @Test fun `running and project filters use the same normalized thread identity`() {
         val shell = DesktopSidebar.parse(Json.of("version", 1, "revision", "r9", "roots", JSONArray()
             .put(Json.of("kind", "folder", "key", "pinned", "label", "置顶", "expanded", true, "children", JSONArray()

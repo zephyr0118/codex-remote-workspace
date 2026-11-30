@@ -31,15 +31,16 @@ import (
 )
 
 const (
-	authTimeout     = 5 * time.Second
-	pongTimeout     = 75 * time.Second
-	pingInterval    = 25 * time.Second
-	writeTimeout    = 8 * time.Second
-	maxHandshake    = 2048
-	maxWireBytes    = 8 << 20
-	maxQueueBytes   = 16 << 20
-	maxQueueEntries = 512
-	maxPhones       = 4
+	authTimeout        = 5 * time.Second
+	pongTimeout        = 75 * time.Second
+	pingInterval       = 25 * time.Second
+	writeTimeout       = 8 * time.Second
+	maxHandshake       = 2048
+	maxWireBytes       = 8 << 20
+	maxQueueBytes      = 16 << 20
+	maxQueueEntries    = 512
+	maxPhones          = 4
+	maxAdditionalPairs = 15
 )
 
 var (
@@ -73,6 +74,7 @@ type relay struct {
 	sockets          map[*socket]struct{}
 	closing          bool
 	tokens           [2][sha256.Size]byte
+	additionalPairs  []*relay
 	handshakes       chan struct{}
 	upgrader         websocket.Upgrader
 	queueEntries     int
@@ -237,6 +239,16 @@ func (h *relay) unregister(s *socket) {
 	h.mu.Unlock()
 }
 
+func (h *relay) moveAuthenticatedSocket(s *socket, pair *relay) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing || !pair.register(s) {
+		return false
+	}
+	delete(h.sockets, s)
+	return true
+}
+
 func (h *relay) shutdown() {
 	h.mu.Lock()
 	h.closing = true
@@ -248,6 +260,9 @@ func (h *relay) shutdown() {
 	clear(h.phones)
 	h.mu.Unlock()
 	var pending sync.WaitGroup
+	for _, pair := range h.additionalPairs {
+		pending.Go(pair.shutdown)
+	}
 	for _, s := range sockets {
 		pending.Go(func() { s.close(websocket.CloseGoingAway, "relay stopping") })
 	}
@@ -360,8 +375,9 @@ func (h *relay) forward(source *socket, data []byte) {
 }
 
 func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) {
+	handshakes := h.handshakes
 	select {
-	case h.handshakes <- struct{}{}:
+	case handshakes <- struct{}{}:
 	default:
 		http.Error(w, "Too many connection attempts", http.StatusServiceUnavailable)
 		return
@@ -369,7 +385,7 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	release := true
 	defer func() {
 		if release {
-			<-h.handshakes
+			<-handshakes
 		}
 	}()
 
@@ -382,18 +398,29 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 		s.close(websocket.CloseGoingAway, "relay stopping")
 		return
 	}
-	defer h.unregister(s)
+	registered := h
+	defer func() { registered.unregister(s) }()
 	defer s.close(websocket.CloseGoingAway, "connection closed")
 	conn.SetReadLimit(maxHandshake)
 	deadline := time.Now().Add(authTimeout)
 	_ = conn.SetReadDeadline(deadline)
 	_ = conn.SetWriteDeadline(deadline)
-	if !h.authenticate(s) {
+	pair := h.authenticate(s)
+	if pair == nil {
 		s.close(websocket.ClosePolicyViolation, "authentication failed")
 		return
 	}
-	<-h.handshakes
+	if pair != h {
+		if !h.moveAuthenticatedSocket(s, pair) {
+			s.close(websocket.CloseGoingAway, "relay stopping")
+			return
+		}
+		registered = pair
+		s.logger = pair.logger
+	}
+	<-handshakes
 	release = false
+	h = pair
 	_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
 	conn.SetReadLimit(maxWireBytes)
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(pongTimeout)) })
@@ -450,46 +477,67 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	}
 }
 
-func (h *relay) authenticate(s *socket) bool {
+func (h *relay) authenticate(s *socket) *relay {
 	frame, data, err := s.conn.ReadMessage()
 	if err != nil || frame != websocket.TextMessage {
-		return false
+		return nil
 	}
-	secret := h.tokens[s.role]
 	if kind, ok := decodeField(data, "type"); ok && kind == "hello" {
 		var random [32]byte
 		if _, err := rand.Read(random[:]); err != nil {
-			return false
+			return nil
 		}
 		nonce := base64.RawURLEncoding.EncodeToString(random[:])
 		if s.conn.WriteJSON(map[string]string{"type": "challenge", "nonce": nonce}) != nil {
-			return false
+			return nil
 		}
 		frame, data, err = s.conn.ReadMessage()
 		if err != nil || frame != websocket.TextMessage {
-			return false
+			return nil
 		}
 		var response struct {
 			Type  string `json:"type"`
 			Proof string `json:"proof"`
 		}
 		if json.Unmarshal(data, &response) != nil || response.Type != "authenticate" || len(response.Proof) != sha256.Size*2 {
-			return false
+			return nil
 		}
 		proof, err := hex.DecodeString(response.Proof)
 		if err != nil {
-			return false
+			return nil
 		}
-		mac := hmac.New(sha256.New, secret[:])
-		_, _ = io.WriteString(mac, "codex-remote-lan-v1:"+s.role.String()+":"+nonce)
-		return hmac.Equal(proof, mac.Sum(nil))
+		challenge := "codex-remote-lan-v1:" + s.role.String() + ":" + nonce
+		return h.matchPair(s.role, func(secret [sha256.Size]byte) bool {
+			mac := hmac.New(sha256.New, secret[:])
+			_, _ = io.WriteString(mac, challenge)
+			return hmac.Equal(proof, mac.Sum(nil))
+		})
 	}
 	if h.requireChallenge {
-		return false
+		return nil
 	}
 	token, valid := decodeField(data, "token")
+	if !valid {
+		return nil
+	}
 	provided := sha256.Sum256([]byte(token))
-	return valid && subtle.ConstantTimeCompare(provided[:], secret[:]) == 1
+	return h.matchPair(s.role, func(secret [sha256.Size]byte) bool {
+		return subtle.ConstantTimeCompare(provided[:], secret[:]) == 1
+	})
+}
+
+func (h *relay) matchPair(which role, verify func([sha256.Size]byte) bool) *relay {
+	var match *relay
+	if verify(h.tokens[which]) {
+		match = h
+	}
+	// Always check every configured pair rather than returning at the first match.
+	for _, pair := range h.additionalPairs {
+		if verify(pair.tokens[which]) {
+			match = pair
+		}
+	}
+	return match
 }
 
 func decodeField(data []byte, key string) (string, bool) {
@@ -658,13 +706,101 @@ func secretDigest(name, digestEnv string, required bool) (*[sha256.Size]byte, er
 		}
 		return nil, nil
 	}
-	decoded, err := hex.DecodeString(stored)
-	if err != nil || len(decoded) != sha256.Size || strings.ToLower(stored) != stored {
+	digest, valid := decodeTokenDigest(stored)
+	if !valid {
 		return nil, fmt.Errorf("%s must be a lowercase hex SHA-256 digest", digestEnv)
 	}
-	var digest [sha256.Size]byte
-	copy(digest[:], decoded)
 	return &digest, nil
+}
+
+func decodeTokenDigest(value string) ([sha256.Size]byte, bool) {
+	var digest [sha256.Size]byte
+	if len(value) != sha256.Size*2 || strings.ToLower(value) != value {
+		return digest, false
+	}
+	_, err := hex.Decode(digest[:], []byte(value))
+	return digest, err == nil
+}
+
+func readPairTokens(decoder *json.Decoder) (tokens [2][sha256.Size]byte, valid bool) {
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return tokens, false
+	}
+	var seen [2]bool
+	for range 2 {
+		field, err := decoder.Token()
+		if err != nil {
+			return tokens, false
+		}
+		var which role
+		switch field {
+		case "desktopTokenSha256":
+			which = desktop
+		case "phoneTokenSha256":
+			which = phone
+		default:
+			return tokens, false
+		}
+		var value string
+		if seen[which] || decoder.Decode(&value) != nil {
+			return tokens, false
+		}
+		digest, ok := decodeTokenDigest(value)
+		if !ok {
+			return tokens, false
+		}
+		tokens[which], seen[which] = digest, true
+	}
+	end, err := decoder.Token()
+	return tokens, err == nil && end == json.Delim('}')
+}
+
+func (h *relay) configureAdditionalPairs(raw string, downloadToken *[sha256.Size]byte) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 8<<10 {
+		return errors.New("RELAY_ADDITIONAL_PAIRS is too large")
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	invalidArray := errors.New("RELAY_ADDITIONAL_PAIRS must be a single JSON array")
+	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
+		return invalidArray
+	}
+	seen := map[[sha256.Size]byte]struct{}{h.tokens[desktop]: {}, h.tokens[phone]: {}}
+	if downloadToken != nil {
+		seen[*downloadToken] = struct{}{}
+	}
+	var pairs []*relay
+	for decoder.More() {
+		if len(pairs) >= maxAdditionalPairs {
+			return fmt.Errorf("RELAY_ADDITIONAL_PAIRS supports at most %d additional pairs", maxAdditionalPairs)
+		}
+		tokens, valid := readPairTokens(decoder)
+		if !valid {
+			return fmt.Errorf("RELAY_ADDITIONAL_PAIRS entry %d must contain exactly one desktopTokenSha256 and one phoneTokenSha256 with lowercase hex SHA-256 digests", len(pairs)+1)
+		}
+		for _, digest := range tokens {
+			if _, duplicate := seen[digest]; duplicate {
+				return errors.New("relay tokens must be distinct across all pairs and downloads")
+			}
+			seen[digest] = struct{}{}
+		}
+		pair := newRelay(tokens[desktop], tokens[phone])
+		pair.queueEntries = h.queueEntries
+		pair.allowMultiPhone = h.allowMultiPhone
+		pair.requireChallenge = h.requireChallenge
+		pair.logger = h.logger.With("pair_index", len(pairs)+2)
+		pairs = append(pairs, pair)
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim(']') {
+		return invalidArray
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return invalidArray
+	}
+	h.additionalPairs = pairs
+	return nil
 }
 
 func (h *relay) configure() error {
@@ -750,6 +886,9 @@ func main() {
 	if err := hub.configure(); err != nil {
 		log.Fatal(err)
 	}
+	if err := hub.configureAdditionalPairs(os.Getenv("RELAY_ADDITIONAL_PAIRS"), downloadToken); err != nil {
+		log.Fatal(err)
+	}
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           router(hub, os.Getenv("RELAY_ARTIFACT_DIR"), downloadToken),
@@ -763,7 +902,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	hub.logger.Info("relay listening", "address", addr, "queue_entries", hub.queueEntries, "queue_bytes", maxQueueBytes)
+	hub.logger.Info("relay listening", "address", addr, "queue_entries", hub.queueEntries, "queue_bytes", maxQueueBytes, "pairs", 1+len(hub.additionalPairs))
 	if err := serve(ctx, server, listener, hub); err != nil {
 		log.Fatal(err)
 	}

@@ -55,6 +55,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.CreationExtras
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,6 +110,9 @@ internal class DashboardHost(
             GlobalSearchViewModel(repository) as T
     })[GlobalSearchViewModel::class.java]
     private val preferences = PreferencesStore.get(activity)
+    private val restoredDesktop = restored?.takeIf {
+        ownsSavedDesktopState(it.getString("desktop-profile"), workspace.pairing()?.id())
+    }
     private val sheet = MutableStateFlow<Sheet?>(null)
     private val pairing = MutableStateFlow(PairingValues())
     private val pairingError = MutableStateFlow("")
@@ -123,7 +127,7 @@ internal class DashboardHost(
     }
 
     private val device = WorkspaceDeviceRequests(
-        activity, workspace, restored,
+        activity, workspace, restoredDesktop,
         onPair = { config -> applyPairing(config).takeIf { it.isNotEmpty() }?.let(::notify) },
         onAttachment = { threadId, uris, images, cleanup ->
             val chat = navigation.chat.value?.viewModel
@@ -131,29 +135,31 @@ internal class DashboardHost(
         },
         notify = ::notify,
     )
-    private var startingThread = false
-    private var waitingForDesktop = false
+    private var desktopGeneration = 0L
+    private var startThreadJob: Job? = null
+    private var desktopFolderJob: Job? = null
 
     init {
-        val project = restored?.getString("selected-project").orEmpty()
-        val filter = HomeFilter.entries.firstOrNull { it.name == restored?.getString("home-filter") }
-            ?: when (restored?.getInt("home-view")) {
+        val project = restoredDesktop?.getString("selected-project").orEmpty()
+        val filter = HomeFilter.entries.firstOrNull { it.name == restoredDesktop?.getString("home-filter") }
+            ?: when (restoredDesktop?.getInt("home-view")) {
                 2 -> HomeFilter.DESKTOP
                 3 -> HomeFilter.ARCHIVED
                 else -> HomeFilter.ALL
             }
-        if (restored != null && !navigation.restored) {
+        if (restoredDesktop != null && !navigation.restored) {
             if (project.isNotEmpty()) home.selectProject(project) else home.selectFilter(filter)
-            val restoredThread = restored.getString("chat-thread").orEmpty()
+            val restoredThread = restoredDesktop.getString("chat-thread").orEmpty()
             if (restoredThread.isNotEmpty()) {
-                val seed = Json.of("id", restoredThread, "projectId", restored.getString("chat-project").orEmpty())
-                showChat(seed, restored.getBoolean("chat-archived"))
+                val seed = Json.of("id", restoredThread, "projectId", restoredDesktop.getString("chat-project").orEmpty())
+                showChat(seed, restoredDesktop.getBoolean("chat-archived"))
             }
         }
         navigation.restored = true
         activity.lifecycleScope.launch {
             workspace.draftsVersion.collect {
                 val chat = navigation.chat.value?.viewModel ?: return@collect
+                if (navigation.chat.value?.desktopProfile != workspace.pairing()?.id()) return@collect
                 chat.restoreDraft(workspace.draft(chat.threadId))
             }
         }
@@ -168,9 +174,14 @@ internal class DashboardHost(
     }
 
     fun save(state: Bundle) {
-        state.putString("home-filter", home.uiState.value.filter.name)
-        state.putString("selected-project", home.uiState.value.selectedProject)
-        navigation.chat.value?.let { chat ->
+        val desktop = workspace.pairing()?.id()
+        state.putString("desktop-profile", desktop)
+        val homeState = home.uiState.value
+        if (homeState.connection.profileId == desktop) {
+            state.putString("home-filter", homeState.filter.name)
+            state.putString("selected-project", homeState.selectedProject)
+        }
+        navigation.chat.value?.takeIf { it.desktopProfile == desktop }?.let { chat ->
             state.putString("chat-thread", chat.viewModel.threadId)
             state.putString("chat-project", Json.string(chat.record, "projectId"))
             state.putBoolean("chat-archived", workspace.isArchived(chat.viewModel.threadId))
@@ -190,6 +201,11 @@ internal class DashboardHost(
     }
 
     private fun resetPairingContext() {
+        desktopGeneration++
+        startThreadJob?.cancel()
+        desktopFolderJob?.cancel()
+        startThreadJob = null
+        desktopFolderJob = null
         navigation.closeChat()
         sheet.value = null
         home.editQuery("")
@@ -280,27 +296,35 @@ internal class DashboardHost(
 
     private fun showThread(id: String, pending: Boolean = false, requestId: String? = null) {
         val state = home.uiState.value
-        val thread = (state.threads + state.archivedThreads).firstOrNull { it.id == id }
+        val thread = if (state.connection.profileId == workspace.pairing()?.id()) {
+            (state.threads + state.archivedThreads).firstOrNull { it.id == id }
+        } else null
         val seed = thread?.threadRecord() ?: Json.of("id", id)
         showChat(seed, thread?.archived == true, pending, requestId)
     }
 
     private fun showChat(seed: JSONObject, archived: Boolean = false, pending: Boolean = false, requestId: String? = null) {
         val id = Json.string(seed, "id").ifBlank { return }
+        val profile = workspace.pairing()?.id().orEmpty()
+        val generation = desktopGeneration
         val previous = navigation.chat.value
-        if (previous?.viewModel?.threadId == id) {
+        if (previous != null && previous.viewModel.threadId == id && previous.desktopProfile == profile) {
             if (pending) navigation.chat.value = previous.copy(openRequest = previous.openRequest + 1, openRequestId = requestId)
         } else {
             val record = workspace.threadRecord(seed, archived)
             val name = Json.first(Json.string(seed, "name"), WorkspaceConnection.threadName(record))
-            val project = home.uiState.value.projects.firstOrNull { it.id == Json.string(record, "projectId") }?.title
+            val homeState = home.uiState.value
+            val project = homeState.projects.takeIf { homeState.connection.profileId == profile }
+                ?.firstOrNull { it.id == Json.string(record, "projectId") }?.title
                 ?: workspace.projectName(record)
             val factory = ChatViewModel.factory(
                 repository = repository, threadId = id, title = name, projectName = project,
-                initialDraft = workspace.draft(id), persistDraft = { workspace.rememberDraft(id, it) },
+                initialDraft = workspace.draft(id), persistDraft = {
+                    if (desktopGeneration == generation && workspace.pairing()?.id() == profile) workspace.rememberDraft(id, it)
+                },
                 attachmentContext = activity.applicationContext, cache = workspace.cache(),
             )
-            navigation.openChat(record, factory, pending, requestId)
+            navigation.openChat(record, factory, profile, pending, requestId)
         }
         home.navigate(HomeDestination.HOME)
         home.editQuery("")
@@ -323,7 +347,7 @@ internal class DashboardHost(
     }
 
     private fun ensureReady(message: String): Boolean {
-        if (workspace.ready()) return true
+        if (workspace.ready() && home.uiState.value.connection.profileId == workspace.pairing()?.id()) return true
         if (workspace.pairing() == null) showPairing() else notify(message)
         return false
     }
@@ -352,16 +376,18 @@ internal class DashboardHost(
     }
 
     private fun startThread(projectId: String, initialDraft: String = "") {
-        if (!ensureReady("电脑上线后即可新建会话。") || startingThread) return
+        if (!ensureReady("电脑上线后即可新建会话。") || startThreadJob?.isActive == true) return
         if (!workspace.supports("thread/start")) {
             notify("这台电脑的桥接暂不支持新建会话。")
             return
         }
         val source = navigation.revision
-        startingThread = true
-        activity.lifecycleScope.launch {
+        val desktop = desktopGeneration
+        startThreadJob = activity.lifecycleScope.launch {
             try {
+                if (desktop != desktopGeneration) return@launch
                 val result = repository.call("thread/start", Json.of("projectId", projectId))
+                if (desktop != desktopGeneration) return@launch
                 val thread = requireNotNull(result.optJSONObject("thread")) { "电脑未返回新会话。" }
                 workspace.appendThread(thread)
                 val id = Json.string(thread, "id")
@@ -371,16 +397,14 @@ internal class DashboardHost(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                notify(failure.message ?: "无法新建会话。")
-            } finally {
-                startingThread = false
+                if (desktop == desktopGeneration) notify(failure.message ?: "无法新建会话。")
             }
         }
     }
 
     private fun createProject() {
         if (!ensureReady("电脑上线后即可新增项目。")) return
-        if (waitingForDesktop) {
+        if (desktopFolderJob?.isActive == true) {
             notify("请在电脑弹出的窗口中选择文件夹。")
             return
         }
@@ -397,12 +421,13 @@ internal class DashboardHost(
     }
 
     private fun createProjectOnDesktop(name: String) {
-        if (waitingForDesktop || !ensureReady("电脑上线后即可新增项目。")) return
+        if (desktopFolderJob?.isActive == true || !ensureReady("电脑上线后即可新增项目。")) return
         val source = navigation.revision
-        waitingForDesktop = true
-        activity.lifecycleScope.launch {
+        val desktop = desktopGeneration
+        desktopFolderJob = activity.lifecycleScope.launch {
             try {
                 val result = desktopProjectResult(name)
+                if (desktop != desktopGeneration) return@launch
                 when {
                     result == null -> notify("尚未收到项目结果，请在电脑上选择文件夹。")
                     result.optBoolean("ok") -> {
@@ -417,18 +442,19 @@ internal class DashboardHost(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                notify(failure.message ?: "未能在电脑打开文件夹选择器。")
-            } finally {
-                waitingForDesktop = false
+                if (desktop == desktopGeneration) notify(failure.message ?: "未能在电脑打开文件夹选择器。")
             }
         }
     }
 
     private suspend fun desktopProjectResult(name: String): JSONObject? = coroutineScope {
         val results = Channel<JSONObject>(8)
+        val epoch = repository.synchronization.value.epoch
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
             repository.events.collect { event ->
-                if (event is ControlEvent && event.method == "remote/project/create/result") results.trySend(event.params())
+                if (event is ControlEvent && event.method == "remote/project/create/result" && event.epoch == epoch) {
+                    results.trySend(event.params())
+                }
             }
         }
         try {
@@ -449,17 +475,20 @@ internal class DashboardHost(
 
     private fun renameProject(id: String, name: String) {
         if (!ensureReady("电脑上线后即可重命名项目。")) return
+        val desktop = desktopGeneration
         activity.lifecycleScope.launch {
             try {
+                if (desktop != desktopGeneration) return@launch
                 val previous = workspace.projectChoices().firstOrNull { Json.string(it, "id") == id }
                 val result = repository.call("project/update", Json.of("projectId", id, "name", name))
+                if (desktop != desktopGeneration) return@launch
                 val updated = result.optJSONObject("project")?.takeIf { Json.string(it, "id") == id }
                     ?: Json.of("id", id, "name", name, "roots", previous?.optJSONArray("roots"))
                 workspace.rememberProject(updated)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                notify(failure.message ?: "未能重命名项目。")
+                if (desktop == desktopGeneration) notify(failure.message ?: "未能重命名项目。")
             }
         }
     }
@@ -563,6 +592,7 @@ internal class DashboardHost(
             ThemeMode.LIGHT -> false
         }
         val homeState = rememberSaveableStateHolder()
+        val homeScope = "home/${state.connection.profileId}"
         LaunchedEffect(state.filter, state.synchronization.ready, state.methods) {
             if (state.filter == HomeFilter.ARCHIVED && state.synchronization.ready &&
                 "thread/list" in state.methods && state.archivedThreads.isEmpty()) home.loadArchive()
@@ -640,7 +670,7 @@ internal class DashboardHost(
                         BoxWithConstraints(Modifier.fillMaxSize()) {
                             if (maxWidth >= 840.dp) {
                                 Row(Modifier.fillMaxSize()) {
-                                    homeState.SaveableStateProvider("home") {
+                                    homeState.SaveableStateProvider(homeScope) {
                                         HomeScreen(state, homeActions, Modifier.width(340.dp).fillMaxHeight(), activeChat?.viewModel?.threadId)
                                     }
                                     VerticalDivider()
@@ -655,7 +685,7 @@ internal class DashboardHost(
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
                                 if (opened != null) ChatPane(opened, true, appearance)
-                                else homeState.SaveableStateProvider("home") { HomeScreen(state, homeActions) }
+                                else homeState.SaveableStateProvider(homeScope) { HomeScreen(state, homeActions) }
                             }
                         }
                     }
@@ -695,7 +725,7 @@ internal class DashboardHost(
         chat: WorkspaceNavigation.Chat?,
         content: @Composable (WorkspaceNavigation.Chat?) -> Unit,
     ) {
-        AnimatedContent(chat, contentKey = { it?.viewModel?.threadId.orEmpty() }, modifier = Modifier.fillMaxSize(),
+        AnimatedContent(chat, contentKey = { if (it == null) "" else "${it.desktopProfile}/${it.viewModel.threadId}" }, modifier = Modifier.fillMaxSize(),
             transitionSpec = { paneTransition(if (targetState == null) -1 else 1) }, label = "会话切换") { opened ->
             content(opened)
         }
@@ -703,6 +733,7 @@ internal class DashboardHost(
 
     @Composable
     private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences) {
+        if (opened.desktopProfile != workspace.pairing()?.id()) return
         val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
         val projectId = Json.string(opened.record, "projectId")
         ChatScreen(
@@ -713,7 +744,12 @@ internal class DashboardHost(
             onConsumeRequest = { navigation.consumeRequest(opened.viewModel.threadId, opened.openRequest) },
             onBack = ::showHome,
             onNewThread = ::createThread,
-            onOpenThread = { thread -> workspace.appendThread(thread); showChat(thread) },
+            onOpenThread = { thread ->
+                if (opened.desktopProfile == workspace.pairing()?.id()) {
+                    workspace.appendThread(thread)
+                    showChat(thread)
+                }
+            },
             onCamera = { device.photo(opened.viewModel.threadId) },
             onGallery = { device.gallery(opened.viewModel.threadId) },
             onDocuments = { device.documents(opened.viewModel.threadId) },
@@ -756,7 +792,8 @@ internal class DashboardHost(
 
 
 internal class WorkspaceNavigation : ViewModel() {
-    data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val openRequest: Int = 0, val openRequestId: String? = null)
+    data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val desktopProfile: String,
+                    val openRequest: Int = 0, val openRequestId: String? = null)
 
     val chat = MutableStateFlow<Chat?>(null)
     var revision = 0L
@@ -766,10 +803,10 @@ internal class WorkspaceNavigation : ViewModel() {
 
     fun advance() { revision++ }
 
-    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, pending: Boolean, requestId: String?) {
+    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, desktopProfile: String, pending: Boolean, requestId: String?) {
         closeChat()
         val model = ViewModelProvider(session, factory)[ChatViewModel::class.java]
-        chat.value = Chat(record, model, if (pending) 1 else 0, requestId)
+        chat.value = Chat(record, model, desktopProfile, if (pending) 1 else 0, requestId)
     }
 
     fun consumeRequest(threadId: String, request: Int) {
@@ -786,6 +823,9 @@ internal class WorkspaceNavigation : ViewModel() {
 
     override fun onCleared() { session.clear() }
 }
+
+internal fun ownsSavedDesktopState(savedProfile: String?, activeProfile: String?): Boolean =
+    !savedProfile.isNullOrEmpty() && savedProfile == activeProfile
 
 private fun paneTransition(direction: Int) =
     (fadeIn(tween(165)) + slideInHorizontally(tween(220)) { it * direction / 10 })

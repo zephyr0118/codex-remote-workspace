@@ -10,6 +10,24 @@ import java.util.List;
 import org.junit.Test;
 
 public final class LanTransportTest {
+    @Test public void sameRelayOriginDoesNotMergeIndependentDesktopProfiles() throws Exception {
+        String address = "wss://relay.example.test";
+        String keyA = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        byte[] independent = new byte[32];
+        java.util.Arrays.fill(independent, (byte) 0x5a);
+        String keyB = java.util.Base64.getEncoder().encodeToString(independent);
+        var first = new ConnectionConfig(address, "a".repeat(32), keyA, false, "", "Desktop A");
+        var second = new ConnectionConfig(address, "b".repeat(32), keyB, false, "", "Desktop B");
+        assertEquals(first.endpoint(), second.endpoint());
+        assertEquals(false, first.samePairing(second));
+        var restored = ConnectionConfig.decodeProfiles(ConnectionConfig.encodeProfiles(
+            new ConnectionConfig.Profiles(first.id(), List.of(first, second))));
+        assertEquals(2, restored.entries().size());
+        assertEquals(first.id(), restored.active().id());
+        assertEquals(second.id(), restored.entries().get(1).id());
+        assertEquals(false, restored.entries().get(0).samePairing(restored.entries().get(1)));
+    }
+
     @Test public void networkChangesProbeHealthyConnectionsAndRetryStalledAttempts() {
         assertEquals(RemoteLink.NetworkAction.PROBE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, true));
         assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, false));

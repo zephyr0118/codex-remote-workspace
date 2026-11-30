@@ -9,12 +9,13 @@ internal class SessionThreadActions(
     private val workspace: WorkspaceConnection,
     private val thread: JSONObject,
 ) {
+    private val owner = workspace.pairing()
     val threadId: String = Json.string(thread, "id")
-    val pinned: Boolean get() = workspace.isPinned(threadId)
-    val archived: Boolean get() = workspace.isArchived(threadId)
+    val pinned: Boolean get() = ownsCurrentDesktop() && workspace.isPinned(threadId)
+    val archived: Boolean get() = ownsCurrentDesktop() && workspace.isArchived(threadId)
 
-    fun projects(): List<ThreadDestination> = destinations(workspace.projectChoices())
-    fun sections(): List<ThreadDestination> = destinations(workspace.sectionChoices())
+    fun projects(): List<ThreadDestination> = if (ownsCurrentDesktop()) destinations(workspace.projectChoices()) else emptyList()
+    fun sections(): List<ThreadDestination> = if (ownsCurrentDesktop()) destinations(workspace.sectionChoices()) else emptyList()
 
     suspend fun rename(name: String) {
         call("thread/name/set", "name", name)
@@ -70,7 +71,15 @@ internal class SessionThreadActions(
     }
 
     private suspend fun call(method: String, vararg fields: Any?): JSONObject {
-        return workspace.repository().call(method, Json.of("threadId", threadId, *fields))
+        check(ownsCurrentDesktop()) { "电脑已切换，请重新打开原会话。" }
+        val result = workspace.repository().call(method, Json.of("threadId", threadId, *fields))
+        check(ownsCurrentDesktop()) { "电脑已切换，请回到原会话核对操作。" }
+        return result
+    }
+
+    private fun ownsCurrentDesktop(): Boolean {
+        val active = workspace.pairing() ?: return false
+        return owner != null && owner.id() == active.id() && owner.samePairing(active)
     }
 
     private fun destinations(data: List<JSONObject>): List<ThreadDestination> = data.mapNotNull {

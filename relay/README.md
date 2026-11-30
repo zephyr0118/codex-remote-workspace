@@ -1,6 +1,6 @@
 # Codex Remote 中转服务
 
-Windows 与 Android 分别通过 WebSocket 主动连接，服务按原样转发端到端加密消息。每个角色同时接受一个连接，新连接会替代同角色的旧连接。手机重连后可向 Windows 请求最新会话状态。服务以 JSON 记录角色上下线、关闭码、转发帧数与队列峰值，日志只含连接元数据。
+Windows 与 Android 分别通过 WebSocket 主动连接，服务按原样转发端到端加密消息。每套配对对应一台在线电脑，同套凭据的桌面连接会彼此顶替。使用不同配对的电脑可以共用中转地址，同时保持在线。手机重连后可向对应电脑请求最新会话状态。服务以 JSON 记录角色上下线、关闭码、转发帧数与队列峰值，日志只含连接元数据。
 
 ## Docker Compose 部署
 
@@ -26,8 +26,17 @@ curl --fail --silent --show-error http://127.0.0.1:18765/healthz
 | `RELAY_ARTIFACT_DIR` | 安装包和手册目录，可选 |
 | `RELAY_MAX_QUEUE_ENTRIES` | 每个连接的待转发帧数上限，默认 512，可配置 1–4096。待发送数据和正在写入的帧共用 16 MiB 上限 |
 | `RELAY_REQUIRE_CHALLENGE` | 设为 `true` 后两种角色都必须采用挑战认证。适用于专用局域网服务 |
+| `RELAY_ADDITIONAL_PAIRS` | 同一中转上最多 15 套额外配对，由角色令牌摘要组成的 JSON 数组 |
 
 裸令牌也可通过对应的 `_FILE` 变量读取。每个角色只需一种配置，三种令牌必须各不相同。启用容器后可执行 `docker compose -p codex-remote-relay ps` 查看健康状态。
+
+给新电脑生成一套新的配对，保留首台电脑现有的角色令牌配置。将新配对 `relay.env` 里的 `DESKTOP_TOKEN_SHA256` 和 `PHONE_TOKEN_SHA256` 加到服务端 `RELAY_ADDITIONAL_PAIRS`。例如将下面两个占位符替换成各自的 64 位小写十六进制摘要。
+
+```dotenv
+RELAY_ADDITIONAL_PAIRS='[{"desktopTokenSha256":"<新电脑的 DESKTOP_TOKEN_SHA256>","phoneTokenSha256":"<新电脑的 PHONE_TOKEN_SHA256>"}]'
+```
+
+每套配对的角色凭据须与其他配对及下载凭据不同。配置生效后，两台电脑可以使用相同 WSS 地址。手机分别导入两份手机配对资料，通过连接设置切换。新增电脑沿用服务原有的安装包下载账号。
 
 局域网部署可将 `RELAY_BIND_IP` 设为中转主机的私网地址，并把配对脚本生成的 `relay.env` 作为 `RELAY_ENV_FILE` 传给 Compose。使用该地址和映射端口生成手机与桌面配对信息。启用挑战认证后，角色令牌摘要也是认证凭据，应按密钥保管。通过公网代理部署时继续使用 `wss://`。
 

@@ -392,6 +392,7 @@ func TestBurstWhilePhoneIsNotReading(t *testing.T) {
 
 func TestGracefulShutdownClosesBothRolesAndPendingHandshakes(t *testing.T) {
 	hub := testRelay()
+	configureSecondPair(t, hub)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -409,11 +410,18 @@ func TestGracefulShutdownClosesBothRolesAndPendingHandshakes(t *testing.T) {
 	receive(t, mobile, readyMessage)
 	receive(t, mobile, onlineMessage)
 	receive(t, pc, onlineMessage)
+	otherPC := connect(t, url, "desktop", secondDesktop)
+	receive(t, otherPC, readyMessage)
+	receive(t, otherPC, offlineMessage)
+	otherMobile := connect(t, url, "phone", secondPhone)
+	receive(t, otherMobile, readyMessage)
+	receive(t, otherMobile, onlineMessage)
+	receive(t, otherPC, onlineMessage)
 	pending, _ := challenge(t, url, "phone")
 
 	started := time.Now()
 	stop()
-	for _, conn := range []*websocket.Conn{pc, mobile, pending} {
+	for _, conn := range []*websocket.Conn{pc, mobile, otherPC, otherMobile, pending} {
 		expectClose(t, conn, websocket.CloseGoingAway)
 	}
 	if time.Since(started) >= time.Second {

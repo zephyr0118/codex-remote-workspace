@@ -23,6 +23,8 @@ import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.data.remote.JsonSnapshot
 import local.codex.remote.data.remote.RemoteRepository
 import local.codex.remote.data.remote.ControlEvent
+import local.codex.remote.data.remote.ConnectionState
+import local.codex.remote.data.remote.SynchronizationState
 import org.json.JSONObject
 
 class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
@@ -54,23 +56,18 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             combine(repository.connection, synchronization, repository.capabilities) { connection, sync, capabilities ->
                 Triple(connection, sync, capabilities.methods)
             }.collect { (connection, sync, methods) ->
-                val old = uiState.value
-                val pairingReset = (old.synchronization.epoch.isNotEmpty() && sync.epoch.isEmpty()) ||
-                    (old.connection.endpoint != null && old.connection.endpoint != connection.endpoint)
-                if (pairingReset) {
-                    sidebar = null
-                    catalogSnapshot = null
-                    fetchedArchive = null
-                    latestPreview.clear()
-                    archiveCursor = ""
-                    archiveJob?.cancel()
-                    refreshJob?.cancel()
-                    mutableState.value = HomeUiState(connection, sync, methods, destination = old.destination)
-                } else mutableState.update { it.copy(connection = connection, synchronization = sync, methods = methods) }
+                if (connection.profileId != repository.connection.value.profileId) return@collect
+                updateConnection(connection, sync, methods)
             }
         }
         viewModelScope.launch {
-            combine(repository.catalog, repository.pending) { catalog, pending ->
+            combine(repository.catalog, repository.pending) { catalog, pending -> catalog to pending }.collect { (catalog, pending) ->
+                if (catalog !== repository.catalog.value || pending !== repository.pending.value) return@collect
+                val connection = repository.connection.value
+                val sync = repository.synchronization.value.copy(sequence = 0)
+                if (shouldResetHomeDesktop(uiState.value, connection, sync)) {
+                    updateConnection(connection, sync, repository.capabilities.value.methods)
+                }
                 if (catalog.snapshot != catalogSnapshot) {
                     catalogSnapshot = catalog.snapshot
                     sidebar = catalog.snapshot?.toJson()?.let { snapshot ->
@@ -82,8 +79,6 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val projects = catalog.projects.map { it.toJson() }
                 val requests = pending.mapNotNull { PendingRequestUiState.from(it.toJson()) }
                 val normalized = normalize(sidebar, active, archived, projects, requests, fetchedArchive)
-                Pair(catalog, normalized)
-            }.collect { (catalog, normalized) ->
                 mutableState.update { state ->
                     state.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, archivedThreads = normalized.archived,
                         desktopFolders = normalized.folders, projects = normalized.projects, pending = normalized.pending,
@@ -95,6 +90,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         viewModelScope.launch {
             repository.events.collect { event ->
                 if (event !is ControlEvent) return@collect
+                if (uiState.value.connection.profileId != repository.connection.value.profileId ||
+                    event.epoch.isNotEmpty() && event.epoch != repository.synchronization.value.epoch) return@collect
                 val params = event.params()
                 val threadId = Json.string(params, "threadId")
                 if (event.method == "item/started" || event.method == "item/completed") {
@@ -127,6 +124,22 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         }
     }
 
+    private fun updateConnection(connection: ConnectionState, sync: SynchronizationState, methods: Set<String>) {
+        val old = uiState.value
+        if (shouldResetHomeDesktop(old, connection, sync)) {
+            sidebar = null
+            catalogSnapshot = null
+            fetchedArchive = null
+            latestPreview.clear()
+            archiveCursor = ""
+            archiveJob?.cancel()
+            refreshJob?.cancel()
+            archiveJob = null
+            refreshJob = null
+            mutableState.value = HomeUiState(connection, sync, methods, destination = old.destination)
+        } else mutableState.update { it.copy(connection = connection, synchronization = sync, methods = methods) }
+    }
+
     fun selectFilter(filter: HomeFilter) {
         mutableState.update { it.copy(filter = filter, selectedProject = "", drawerOpen = false) }
         if (filter == HomeFilter.ARCHIVED && fetchedArchive == null) loadArchive()
@@ -149,12 +162,14 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     fun refreshCatalog() {
         if (uiState.value.filter == HomeFilter.ARCHIVED) { loadArchive(); return }
         if (refreshJob?.isActive == true || !readyFor(DesktopSidebar.GET)) return
+        val profile = repository.connection.value.profileId
+        val epoch = repository.synchronization.value.epoch
         refreshJob = viewModelScope.launch {
+            if (!isCurrentDesktop(profile, epoch)) return@launch
             mutableState.update { it.copy(refreshing = true, actionError = "") }
             try {
-                val connection = repository.synchronization.value.epoch
                 val response = repository.call(DesktopSidebar.GET)
-                if (connection != repository.synchronization.value.epoch) return@launch
+                if (!isCurrentDesktop(profile, epoch)) return@launch
                 val current = DesktopSidebar.parse(response)
                 sidebar = current
                 val catalog = repository.catalog.value
@@ -163,22 +178,24 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 mutableState.update { it.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview) }, desktopFolders = normalized.folders,
                     projects = normalized.projects, verifiedCatalog = true, warning = current.warning()) }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { fail(failure, "无法刷新桌面目录。") }
-            finally { mutableState.update { it.copy(refreshing = false) } }
+            catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "无法刷新桌面目录。") }
+            finally { if (profile == repository.connection.value.profileId) mutableState.update { it.copy(refreshing = false) } }
         }
     }
 
     fun loadArchive(earlier: Boolean = false) {
         if (!readyFor("thread/list") || archiveJob?.isActive == true || (earlier && archiveCursor.isEmpty())) return
+        val profile = repository.connection.value.profileId
+        val epoch = repository.synchronization.value.epoch
         archiveJob = viewModelScope.launch {
+            if (!isCurrentDesktop(profile, epoch)) return@launch
             val cursor = if (earlier) archiveCursor else ""
-            val epoch = repository.synchronization.value.epoch
             val args = Json.of("limit", 80, "archived", true)
             if (cursor.isNotEmpty()) args.put("cursor", cursor)
             mutableState.update { it.copy(loadingArchive = true, actionError = "") }
             try {
                 val response = repository.call("thread/list", args)
-                if (epoch != repository.synchronization.value.epoch) return@launch
+                if (!isCurrentDesktop(profile, epoch)) return@launch
                 val data = response.optJSONArray("data") ?: error("电脑返回的归档列表格式无效。")
                 val labels = uiState.value.projects.associate { it.id to it.title }
                 val rows = Json.rows(data).mapNotNull { fromNative(it, labels, archived = true) }
@@ -188,8 +205,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 fetchedArchive = combined
                 mutableState.update { it.copy(archivedThreads = combined, hasOlderArchive = archiveCursor.isNotEmpty()) }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { fail(failure, "无法读取已归档的会话。") }
-            finally { mutableState.update { it.copy(loadingArchive = false) } }
+            catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "无法读取已归档的会话。") }
+            finally { if (profile == repository.connection.value.profileId) mutableState.update { it.copy(loadingArchive = false) } }
         }
     }
 
@@ -217,15 +234,26 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
 
     private fun runAction(method: String, args: JSONObject, completed: (JSONObject) -> Unit) {
         if (!readyFor(method)) return
+        val profile = repository.connection.value.profileId
+        val epoch = repository.synchronization.value.epoch
         viewModelScope.launch {
+            if (!isCurrentDesktop(profile, epoch)) return@launch
             mutableState.update { it.copy(actionError = "") }
-            try { completed(repository.call(method, args)) }
+            try {
+                val result = repository.call(method, args)
+                if (isCurrentDesktop(profile, epoch)) completed(result)
+            }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { fail(failure, "会话操作未完成。") }
+            catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "会话操作未完成。") }
         }
     }
 
-    private fun readyFor(method: String) = repository.synchronization.value.ready && method in repository.capabilities.value.methods
+    private fun isCurrentDesktop(profile: String, epoch: String) =
+        repository.connection.value.profileId == profile && repository.synchronization.value.epoch == epoch
+
+    private fun readyFor(method: String) = repository.synchronization.value.ready &&
+        isCurrentDesktop(uiState.value.connection.profileId, uiState.value.synchronization.epoch) &&
+        method in repository.capabilities.value.methods
 
     private fun fail(failure: Exception, fallback: String) {
         mutableState.update { it.copy(actionError = failure.message?.take(800) ?: fallback) }
@@ -241,6 +269,11 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         }
     }
 }
+
+internal fun shouldResetHomeDesktop(old: HomeUiState, connection: ConnectionState, sync: SynchronizationState): Boolean =
+    old.connection.profileId != connection.profileId ||
+        old.synchronization.epoch.isNotEmpty() && sync.epoch.isEmpty() ||
+        old.connection.endpoint != null && old.connection.endpoint != connection.endpoint
 
 internal data class NormalizedHomeCatalog(
     val active: List<ThreadUiState>,
