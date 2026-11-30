@@ -1,0 +1,67 @@
+# V3 整改跟踪清单
+
+工作基准为 `cbfbbc3dcdce747424bd68b9ee9f3f9dbd8233d2`，Android 1.3.2（12）。原规范及完整验收标准见 [V3 审查规范](../CODEX_REMOTE_MOBILE_AUDIT_V3.md)。
+
+C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态采用 OPEN、REPRODUCED、FIXED、VERIFIED、NOT_REPRODUCED、BLOCKED、NOT_RUN。每项独立标记，源码修复和验收通过分别记录。
+
+| 阶段 | ID | 优先级 / 证据 | 状态 | 整改任务 | 当前源码入口 | 验收用例 | 实际证据 / 变更 | 验收 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| S1 | REL-01 | P0 / C | OPEN | 普通文本消息回执丢失后可被误判为发送失败，并产生重复操作 | `ChatViewModel.kt`、`RemoteLink.java`、`controller.mjs` | T03 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-02 | P0 / C | OPEN | 排队、归档、项目创建、审批等非幂等动作缺少统一结果确认策略 | `ChatViewModel.kt`、`ChatScreen.kt`、`RemoteLink.java` | T04/T10 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-03 | P0 / C | OPEN | 重放达到页数/条数上限时可能未完整补齐就进入 ready | `WorkspaceConnection.java`、`controller.mjs` | T12 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-04 | P0 / R | OPEN | SharedFlow 丢旧事件与缓存加载期间事件截断可能导致控制事件遗漏 | `RemoteRepository.kt`、`ChatViewModel.kt`、`HomeViewModel.kt` | T05/T12/T17 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-05 | P0 / C | OPEN | 离开当前会话会清理 ViewModel、取消附件工作并删除已准备文件 | `DashboardHost.kt`、`ChatViewModel.kt`、`DraftStore.java` | T07/T08/T16/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-06 | P0 / R | OPEN | 搜索、文件预览等异步结果必须绑定电脑与 epoch | `GlobalSearchViewModel.kt`、`WorkspaceInspectorScreen.kt`、`DashboardHost.kt` | T11 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-07 | P0 / R | OPEN | 取消、超时和远程 RPC 的资源生命周期不一致 | `RemoteRepository.kt`、`RemoteLink.java`、`ProtocolClient.kt` | T11/T13/T15 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-08 | P0 / R | OPEN | 审批风险提示、操作目标和确认结果需要端到端收口 | `ApprovalSheet.kt`、`WorkspaceAlerts.kt`、`controller.mjs` | T09/T10/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | REL-09 | P0 / C | OPEN | 会话导出可能把截断文本作为完整内容输出 | `Timeline.java`、`ChatViewModel.kt`、`ChatExport.kt` | T19 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S1 | SEC-01 | P0 / R | OPEN | 对认证与远程控制建立明确威胁模型，不弱化现有加密 | `protocol.md`、`ConnectionConfig.java`、`EncryptedCache.java` | T02/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-01 | P1 / R | OPEN | 窄屏与键盘弹起时，输入栏被多种横排控件挤占 | `ChatComposer.kt`、`ChatScreen.kt` | T06/T20 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-02 | P1 / E | OPEN | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-03 | P1 / R | OPEN | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-04 | P1 / C | OPEN | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-05 | P1 / R | OPEN | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-06 | P1 / C | OPEN | Markdown 首次解析期间显示空白，占位缺少内容反馈 | `ChatMessageList.kt`、`ReplyMarkdown.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-07 | P1 / E | OPEN | 富文本阅读能力：代码、数学、表格、可复制内容 | `MarkdownDocument.kt`、`MarkdownRenderer.kt`、`CodeReader.kt` | T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-08 | P1 / R | OPEN | 图片、截图、附件预览与压缩质量反馈 | `SessionAttachments.kt`、`ChatMessageList.kt`、`DesktopImageDownload.java` | T07/T08/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-13 | P1 / E | OPEN | 配对首次使用流程过于技术化的风险 | `PairingScreen.kt` | T01/T02 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-14 | P1 / E | OPEN | 连接状态和诊断分层 | `RemoteRepository.kt`、`RemoteLink.java`、`PairingScreen.kt` | T02/T12/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-18 | P1 / E | OPEN | 错误信息统一与空态、加载态、成功态设计 | `HomeScreen.kt`、`ChatScreen.kt`、`WorkspaceInspectorScreen.kt` | T02/T04/T13/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-19 | P1 / R | OPEN | 字体、对比度、触控、颜色及无障碍 | `Type.kt`、`ChatComposer.kt`、`ApprovalSheet.kt` | T20 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-01 | P1 / C | OPEN | 流式更新仍有整列表构建和多次线性扫描 | `Timeline.java`、`ChatViewModel.kt`、`ChatMessageList.kt` | T05/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-02 | P1 / C | OPEN | Home 目录和待审批变化触发重复 JSON 转换/全量 normalize | `HomeViewModel.kt`、`RemoteRepository.kt` | T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-03 | P1 / C | OPEN | 少量 Markdown 路径和 inline spans 仍在 Compose 主线程计算 | `MarkdownRenderer.kt`、`ChatMessageList.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-04 | P1 / R | OPEN | Markdown 缓存单 Mutex、单条超大内容及 eviction thrash | `ReplyMarkdown.kt`、`ChatMessageList.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-05 | P1 / R | OPEN | 大代码块、高亮与 Diff 展开可能造成高布局成本 | `CodeReader.kt`、`DiffScreen.kt`、`CodeSyntax.kt` | T14/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-06 | P1 / R | OPEN | 网络帧处理主线程积压与过高的消息大小边界 | `RemoteLink.java`、`protocol.mjs`、`main.go` | T08/T12/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-07 | P1 / C | OPEN | 磁盘缓存写入失败不可见，内存 dirty 已清除 | `EncryptedCache.java`、`ChatViewModel.kt`、`DraftStore.java` | T18 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-08 | P1 / R | OPEN | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-09 | P1 / C | OPEN | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-10 | P1 / R | OPEN | 缩略图与附件内存、缓存生命周期 | `ChatMessageList.kt`、`SessionAttachments.kt`、`Timeline.java` | T14/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-11 | P1 / E | OPEN | 分块附件传输效率与进度反馈 | `AttachmentUpload.java`、`ChatViewModel.kt`、`operations.mjs` | T08 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-12 | P1 / R | OPEN | 前后台、轮询、心跳和电量消耗 | `HomeScreen.kt`、`ChatMessageList.kt`、`MainActivity.kt` | T17/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S3 | PERF-13 | P2 / E | OPEN | 冷启动、包体与启动优化 | `MainActivity.kt`、`WorkspaceConnection.java`、`ConnectionConfig.java` | T01/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-09 | P1 / E | OPEN | 会话首页信息密度和列表筛选 | `HomeScreen.kt`、`SessionRows.kt`、`HomeViewModel.kt` | T01/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-10 | P1 / R | OPEN | 目录折叠和首页列表恢复需要按电脑/过滤器保存 | `HomeScreen.kt`、`DashboardHost.kt` | T11/T20 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-11 | P1 / E | OPEN | 全局搜索体验：结果数量、搜索范围与定位 | `GlobalSearchViewModel.kt`、`GlobalSearchScreen.kt`、`NavigationDrawer.kt` | T13 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-12 | P1 / C | OPEN | 全局搜索一侧失败导致另一侧有效结果一起丢失 | `GlobalSearchViewModel.kt` | T13 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-15 | P1 / E | OPEN | 会话活动、任务进度与错误定位 | `ActivityTimeline.kt`、`ChatMessageList.kt`、`ChatScreen.kt` | T09/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-16 | P1 / R | OPEN | Diff 页面大文件/长行及变更摘要的可读性 | `DiffScreen.kt`、`SessionDiff.kt`、`ChatViewModel.kt` | T14 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-17 | P1 / C | OPEN | 工作区浏览存在显式尺寸限制与分页导航缺口待核对 | `workspace.mjs`、`WorkspaceInspectorScreen.kt` | T15 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-20 | P1 / E | OPEN | 大屏、横屏、折叠屏与单手体验 | `DashboardHost.kt`、`ChatScreen.kt`、`PairingScreen.kt` | T20 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-21 | P2 / E | OPEN | 组织模型、推理强度、速度、队列、模板等高级功能 | `ChatComposer.kt`、`ChatPickerSheets.kt`、`ChatQueueSheet.kt` | T04/T06/T09 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-01 | P1 / R | OPEN | 心跳、网络切换和主备切换需覆盖实际掉线时序 | `RemoteLink.java`、`WorkspaceConnection.java` | T08/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-02 | P1 / E | OPEN | 同步完成度、目录/历史分页与缓存一致性 | `WorkspaceConnection.java`、`SessionHistory.kt`、`HomeViewModel.kt` | T12/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-03 | P1 / R | OPEN | 桥接版本、Codex 原生能力和旧客户端的兼容性 | `controller.mjs`、`operations.mjs`、`RemoteRepository.kt` | T02/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-04 | P1 / C | OPEN | 后台服务被系统杀死后不是自动恢复策略 | `BackgroundConnectionService.kt`、`MainActivity.kt` | T17 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-05 | P1 / R | OPEN | 任务完成通知依赖实时流，重连/切账号需去重与补偿 | `WorkspaceAlerts.kt` | T09/T17 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-06 | P1 / E | OPEN | 多设备同时操作的一致性与误操作防护 | `main.go`、`controller.mjs`、`ChatViewModel.kt` | T10 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | CON-07 | P1 / C | OPEN | 档案读取/解密失败被表现为没有档案 | `ConnectionConfig.java` | T18/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | SEC-02 | P1 / C | OPEN | 临时上传文件与导出 Markdown 以明文缓存，清理主要在后续使用时触发 | `SessionAttachments.kt`、`ChatExport.kt`、`EncryptedCache.java` | T07/T18/T19 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | SEC-03 | P1 / R | OPEN | 诊断日志、通知、屏幕及剪贴板隐私 | `WorkspaceAlerts.kt`、`bridge-logger.mjs`、`PairingScreen.kt` | T09/T19/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-01 | P1 / C | OPEN | Android 缺少真实 UI instrumentation、benchmark 和 CI 门禁 | `build.gradle` | T01–T24 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-02 | P1 / E | OPEN | 统一操作状态、错误与异步生命周期架构 | `DashboardHost.kt`、`ChatViewModel.kt`、`Timeline.java` | T03/T07/T11/T12 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-03 | P1 / E | OPEN | 数据协议契约、版本及类型安全 | `protocol.md`、`controller.mjs`、`operations.mjs` | T02/T12/T22/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-04 | P1 / E | OPEN | 构建可复现、签名和发布流程 | `build.gradle`、`README.md` | T01/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-05 | P1 / E | OPEN | 故障观测与性能埋点需可复现、可脱敏 | `bridge-logger.mjs`、`bridge-status.mjs`、`RemoteLink.java` | T03/T12/T18/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S5 | ENG-06 | P2 / E | OPEN | 用户文档、可发现性与回归防止 | `user-guide.md`、`protocol.md` | T01/T16/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
