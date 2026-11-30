@@ -139,11 +139,12 @@ public final class ConnectionConfig {
 
     String encodedKey() { return Base64.getEncoder().encodeToString(key); }
 
-    private static SecretKey localKey() throws Exception {
+    private static SecretKey localKey(boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         SecretKey existing = (SecretKey) store.getKey(KEY_ALIAS, null);
         if (existing != null) return existing;
+        if (!create) throw new VaultKeyUnavailable();
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
@@ -152,7 +153,13 @@ public final class ConnectionConfig {
         return generator.generateKey();
     }
 
-    static record Profiles(String activeId, List<ConnectionConfig> entries) {
+    private static final class VaultKeyUnavailable extends Exception {}
+
+    enum VaultState { EMPTY, READY, MIGRATION_PENDING, KEY_UNAVAILABLE, CORRUPT }
+    static record VaultReading(VaultState state, List<ConnectionConfig> entries, ConnectionConfig active) {}
+
+    static record Profiles(String activeId, List<ConnectionConfig> entries, boolean legacyMigrationPending) {
+        Profiles(String activeId, List<ConnectionConfig> entries) { this(activeId, entries, false); }
         ConnectionConfig active() {
             return entries.stream().filter(profile -> profile.id.equals(activeId)).findFirst().orElse(null);
         }
@@ -166,14 +173,16 @@ public final class ConnectionConfig {
 
     static Profiles decodeProfiles(String stored) throws org.json.JSONException {
         var json = new JSONObject(stored);
+        var encoded = json.getJSONArray("profiles");
         var values = new ArrayList<ConnectionConfig>();
-        for (JSONObject item : Json.rows(json.optJSONArray("profiles"))) {
+        for (JSONObject item : Json.rows(encoded)) {
             if (values.size() == MAX_PROFILES) break;
             String id = Json.string(item, "id");
             if (id.length() != 36 || values.stream().anyMatch(profile -> profile.id.equals(id))) continue;
             try { values.add(fromJson(item).withIdentity(UUID.fromString(id).toString())); }
             catch (IllegalArgumentException ignored) {}
         }
+        if (encoded.length() > 0 && values.isEmpty()) throw new org.json.JSONException("No readable profile");
         String active = Json.string(json, "activeId");
         if (values.stream().noneMatch(profile -> profile.id.equals(active))) {
             return new Profiles(values.isEmpty() ? "" : values.get(0).id, java.util.Collections.unmodifiableList(values));
@@ -189,7 +198,10 @@ public final class ConnectionConfig {
         String[] pieces = stored.split(":", 2);
         var decoder = Base64.getDecoder();
         var cipher = Cipher.getInstance(AES);
-        cipher.init(Cipher.DECRYPT_MODE, localKey(),
+        SecretKey key;
+        try { key = localKey(false); }
+        catch (Exception unavailable) { throw new VaultKeyUnavailable(); }
+        cipher.init(Cipher.DECRYPT_MODE, key,
             new javax.crypto.spec.GCMParameterSpec(128, decoder.decode(pieces[0])));
         byte[] plain = cipher.doFinal(decoder.decode(pieces[1]));
         try { return new String(plain, StandardCharsets.UTF_8); }
@@ -198,7 +210,7 @@ public final class ConnectionConfig {
 
     private static void writeProfiles(Context context, Profiles current) throws Exception {
         Cipher cipher = Cipher.getInstance(AES);
-        cipher.init(Cipher.ENCRYPT_MODE, localKey());
+        cipher.init(Cipher.ENCRYPT_MODE, localKey(true));
         byte[] plain = encodeProfiles(current).getBytes(StandardCharsets.UTF_8);
         var encoder = Base64.getEncoder();
         try {
@@ -220,6 +232,7 @@ public final class ConnectionConfig {
             legacy.edit().remove(PREF_VALUE).apply();
         } catch (Exception ignored) {
             // Keep the earlier encrypted record available if migration could not be committed.
+            return new Profiles(migrated.activeId, migrated.entries, true);
         }
         return migrated;
     }
@@ -258,13 +271,16 @@ public final class ConnectionConfig {
         return updated.active();
     }
 
-    static synchronized List<ConnectionConfig> list(Context context) {
-        try { return readProfiles(context).entries; }
-        catch (Exception invalid) { return java.util.Collections.emptyList(); }
-    }
-
-    public static synchronized ConnectionConfig load(Context context) {
-        try { return readProfiles(context).active(); }
-        catch (Exception invalid) { return null; }
+    static synchronized VaultReading readVault(Context context) {
+        try {
+            var profiles = readProfiles(context);
+            VaultState state = profiles.legacyMigrationPending ? VaultState.MIGRATION_PENDING :
+                profiles.entries.isEmpty() ? VaultState.EMPTY : VaultState.READY;
+            return new VaultReading(state, profiles.entries, profiles.active());
+        } catch (VaultKeyUnavailable unavailable) {
+            return new VaultReading(VaultState.KEY_UNAVAILABLE, java.util.Collections.emptyList(), null);
+        } catch (Exception invalid) {
+            return new VaultReading(VaultState.CORRUPT, java.util.Collections.emptyList(), null);
+        }
     }
 }

@@ -650,6 +650,19 @@ test("an in-flight read cannot return data after a desktop account switch", asyn
   } finally { bridge.controller.close(); }
 });
 
+test("concurrent starts from separate phones cannot both reach native execution", async () => {
+  const bridge = fixture();
+  const args = { threadId: randomUUID(), input: [{ type: "text", text: "synthetic concurrent start" }] };
+  try {
+    const { epoch } = (await bridge.request("remote/status")).result;
+    const first = bridge.request("turn/start", args, epoch);
+    const second = await bridge.request("turn/start", args, epoch);
+    assert.equal(second.code, "BRIDGE_BUSY");
+    assert.equal((await first).ok, true);
+    assert.equal(bridge.calls.filter((frame) => frame.method === "turn/start").length, 1);
+  } finally { bridge.controller.close(); }
+});
+
 test("adjacent deltas are grouped without crossing item, part, turn, or completion boundaries", async () => {
   const bridge = fixture();
   const threadId = randomUUID();

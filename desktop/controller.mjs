@@ -75,10 +75,11 @@ function removeUnpublishedDetails(value) {
 
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
   selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {} }) {
-  const epoch = randomUUID();
+  let epoch = randomUUID();
   const unavailable = new Set();
   const waiting = new Map();
   const pending = new Map();
+  const threadWrites = new Map();
   const settled = new Map();
   const rpcCalls = new Map();
   const operations = new Map();
@@ -107,12 +108,25 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   function resetAccountViews() {
     accountRevision += 1;
+    epoch = randomUUID();
+    seq = 0;
+    replay.length = 0;
+    replayBytes = 0;
+    clearTimeout(deltaTimer);
+    deltaTimer = undefined;
+    queuedDelta = undefined;
+    pending.clear();
+    waiting.clear();
+    settled.clear();
+    operations.clear();
+    threadWrites.clear();
     projectSelection?.abort();
     workspaceSession.abort();
     workspaceSession = new AbortController();
     uploads.reset();
     sidebarHistory.clear();
     invalidateSidebar(true);
+    event("remote/account/changed", {});
   }
 
   function invalidateSidebar(catalogChanged = false) {
@@ -405,9 +419,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return { pending: true, requestId: id };
   }
 
-  async function handle(method, params, id) {
+  async function handle(method, params, id, scopedRpc) {
     if (method === "remote/status") return {
-      protocol: 1, epoch, connected: true,
+      protocol: 1, epoch, connected: true, accountChanged: accountRevision > 0,
       methods: remoteMethods.filter((name) => name !== "project/create" && !unavailable.has(name) &&
         (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
         (name !== workspaceProject || supportsWorkspaceProject())),
@@ -435,13 +449,13 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === "remote/pending/respond") return answer(params);
     if (method === projectCreate) return requestProjectSelection(params, id);
     if (method === workspaceList) return workspace.list(params);
-    if (projectFileMethods.includes(method)) return inspectProject(method, params, rpc);
+    if (projectFileMethods.includes(method)) return inspectProject(method, params, scopedRpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
-    if (method === "remote/attachment/start") return uploads.start(params, rpc);
+    if (method === "remote/attachment/start") return uploads.start(params, scopedRpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
-    const result = await execute(method, params, id, rpc, uploads);
+    const result = await execute(method, params, id, scopedRpc, uploads);
     if (catalogMutations.has(method)) invalidateSidebar(true);
     return result;
   }
@@ -478,20 +492,36 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return;
     }
     if (waitingCommands.has(id)) return;
+    const lane = typeof params.threadId === "string" && ["turn/start", "turn/steer", "review/start", "thread/compact/start"].includes(method)
+      ? params.threadId : "";
+    if (lane && threadWrites.has(lane)) {
+      reject("BRIDGE_BUSY", "此会话正在确认另一项发送。请查看最新状态后再试");
+      return;
+    }
     const capacity = readOnly.has(method) && method !== "remote/operation/status" ? 20 : 24;
     if (waitingCommands.size >= capacity || (remember && operations.size >= 64_000)) {
       reject("BRIDGE_BUSY", "电脑端忙，请稍后刷新");
       return;
     }
     if (operation) operations.set(id, operation);
+    if (lane) threadWrites.set(lane, id);
     waitingCommands.add(id);
     const owner = accountRevision;
     const started = performance.now();
     let failureCode;
     let applied = false;
-    Promise.resolve().then(async () => {
+    function checkOwner() {
       if (owner !== accountRevision) throw operationError("桌面已切换账号", "OPERATION_SCOPE_CHANGED");
-      const native = await handle(method, params, id);
+    }
+    async function scopedRpc(method, parameters, alias) {
+      checkOwner();
+      const result = await rpc(method, parameters, alias);
+      checkOwner();
+      return result;
+    }
+    Promise.resolve().then(async () => {
+      checkOwner();
+      const native = await handle(method, params, id, scopedRpc);
       applied = true;
       const result = removeUnpublishedDetails(native);
       const response = { type: "result", id, ok: true, result };
@@ -503,16 +533,17 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return { type: "result", id, ok: false, code, error: short(error?.message, 640) || "操作失败" };
     }).then((response) => {
       waitingCommands.delete(id);
+      if (lane && threadWrites.get(lane) === id) threadWrites.delete(lane);
       try { onRpc({ method, durationMs: Math.round(performance.now() - started), ok: response.ok, code: failureCode }); }
       catch { /* Diagnostics must not block the application response. */ }
+      if (owner !== accountRevision) {
+        reject("OPERATION_SCOPE_CHANGED", "桌面已切换账号，请先核对原操作");
+        return;
+      }
       if (operation) {
         operation.state = applied || response.ok ? "accepted" : diagnosticErrors.has(failureCode) ? "unknown" : "rejected";
         settled.set(id, response);
         if (settled.size > 128) settled.delete(settled.keys().next().value);
-      }
-      if (owner !== accountRevision) {
-        reject("OPERATION_SCOPE_CHANGED", "桌面已切换账号，请先核对原操作");
-        return;
       }
       reply(response);
     });

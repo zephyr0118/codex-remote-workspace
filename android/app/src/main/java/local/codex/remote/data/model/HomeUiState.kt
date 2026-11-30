@@ -50,6 +50,8 @@ data class HomeUiState(
     val verifiedCatalog: Boolean = false,
     val warning: String = "",
     val catalogError: String = "",
+    val catalogLimited: Boolean = false,
+    val lastVerifiedAt: Long = 0L,
     val actionError: String = "",
 ) {
     val visibleThreads: List<ThreadUiState>

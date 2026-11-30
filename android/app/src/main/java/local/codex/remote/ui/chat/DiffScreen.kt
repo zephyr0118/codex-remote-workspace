@@ -52,9 +52,15 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
     val list = rememberLazyListState()
     var expansion by rememberSaveable(state.latestTurn) { mutableStateOf(hashMapOf<String, Boolean>()) }
     var expandAll by rememberSaveable(state.latestTurn) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(focusFile, data.files) {
+    var query by rememberSaveable(state.latestTurn) { mutableStateOf("") }
+    val visibleFiles = remember(data.files, query) { data.files.filter { it.path.contains(query.trim(), ignoreCase = true) } }
+    LaunchedEffect(focusFile, visibleFiles) {
         if (focusFile == null) return@LaunchedEffect
-        val index = data.files.indexOfFirst { it.path == focusFile }
+        if (query.isNotBlank() && data.files.any { it.path == focusFile } && visibleFiles.none { it.path == focusFile }) {
+            query = ""
+            return@LaunchedEffect
+        }
+        val index = visibleFiles.indexOfFirst { it.path == focusFile }
         if (index >= 0) {
             expansion = HashMap(expansion).apply { put(focusFile, true) }
             list.scrollToItem(index)
@@ -71,11 +77,14 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
         Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                Text("${data.files.size} 个文件", Modifier.weight(1f),
+                Text("本轮 · ${data.files.size} 个文件", Modifier.weight(1f),
                     style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold))
                 DiffCounts(data.added, data.removed)
                 if (data.patch.isNotEmpty()) CopyPatch(data.patch, "复制全部 Patch")
             }
+            if (data.files.size >= 5) androidx.compose.material3.OutlinedTextField(
+                query, { query = it.take(240) }, Modifier.fillMaxWidth(),
+                label = { Text("筛选变更路径") }, singleLine = true)
             val total = data.added + data.removed
             if (total > 0) Row(Modifier.fillMaxWidth().height(5.dp).clip(CodexShapes.pill)) {
                 if (data.added > 0) Box(Modifier.weight(data.added.toFloat()).fillMaxHeight().background(colors.diffAddText))
@@ -88,7 +97,8 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
         }
         LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-            itemsIndexed(data.files, key = { index, file -> "${file.path}#$index" }) { index, file ->
+            if (visibleFiles.isEmpty()) item { Text("没有匹配的变更路径", color = colors.textSecondary) }
+            itemsIndexed(visibleFiles, key = { index, file -> "${file.path}#$index" }) { index, file ->
                 val expanded = expansion[file.path] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400)
                 DiffFileCard(file, expanded, onToggle = { expansion = HashMap(expansion).apply { put(file.path, !expanded) } })
             }

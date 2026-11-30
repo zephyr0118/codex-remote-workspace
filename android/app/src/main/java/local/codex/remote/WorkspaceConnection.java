@@ -56,6 +56,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private Network defaultNetwork;
     private boolean defaultWifi;
     private ConnectionConfig config;
+    private boolean directoryLimited;
     private EncryptedCache encryptedCache;
     private String homeError = "";
     private String sidebarError = "";
@@ -88,7 +89,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         application = context;
         repository = RemoteRepository.get(application);
         link = repository.getLink();
-        config = repository.loadSavedPairing();
+        vault = ConnectionConfig.readVault(application);
+        config = vault.active();
         loadSidebarCache();
         repository.connect(config);
         repository.attachSessionCoordinator(this);
@@ -149,7 +151,16 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         } else if (link.state() != RemoteLink.State.ONLINE) repository.reconnect();
     }
 
-    List<ConnectionConfig> pairings() { return ConnectionConfig.list(application); }
+    private ConnectionConfig.VaultReading vault;
+    List<ConnectionConfig> pairings() { return vault.entries(); }
+    String pairingProblem() {
+        return switch (vault.state()) {
+            case MIGRATION_PENDING -> "旧配对仍可使用，但档案迁移尚未写入手机。";
+            case KEY_UNAVAILABLE -> "手机安全存储暂时不可用，原配对档案已保留。";
+            case CORRUPT -> "手机无法读取保存的配对档案。原加密记录已保留。";
+            default -> "";
+        };
+    }
 
     void applyPairing(ConnectionConfig next) throws Exception {
         activatePairing(ConnectionConfig.upsert(application, next), false);
@@ -165,6 +176,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     private void activatePairing(ConnectionConfig next, boolean removePrevious) {
+        vault = ConnectionConfig.readVault(application);
         ConnectionConfig previous = config;
         boolean changed = previous == null || next == null || !previous.samePairing(next);
         if (changed) {
@@ -201,6 +213,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         epoch = "";
         lastSequence = 0;
         loadingThreads = false;
+        directoryLimited = false;
         desktopSidebar = null;
         loadingSidebar = false;
         loadingSidebarCache = false;
@@ -296,6 +309,21 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         if (connection != connectGeneration) return;
         String current = Json.string(result, "epoch");
         if (!epoch.equals(current)) {
+            if (result.optBoolean("accountChanged")) {
+                threads.clear();
+                cachedThreads.clear();
+                projects.clear();
+                sections.clear();
+                archive.clear();
+                desktopSidebar = null;
+                sidebarVerified = false;
+                sidebarCacheDirty = false;
+                sidebarGeneration++;
+                catalogGeneration++;
+                listGeneration++;
+                if (encryptedCache != null) encryptedCache.remove("sidebar-v1");
+                repository.publishAccountChange();
+            }
             lastSequence = 0;
             statuses.clear();
             prompts.clear();
@@ -588,7 +616,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                 publishedSidebarJson = desktopSidebar == null ? null : desktopSidebar.snapshot();
             }
             repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(),
-                sidebarVerified, loadingSidebar || loadingThreads, Json.first(sidebarError, homeError));
+                sidebarVerified, loadingSidebar || loadingThreads, Json.first(sidebarError, homeError), directoryLimited);
             repository.publishPending(prompts.values());
         }, 90);
     }
@@ -687,7 +715,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         }
         if (!nativeMetadata && supports("thread/list")) {
             loadingThreads = true;
-            listThreads("", ++listGeneration, connectGeneration, 0, new LinkedHashMap<>());
+            listThreads("", ++listGeneration, connectGeneration, 0, new LinkedHashMap<>(), new java.util.HashSet<>());
         }
         queueHome();
     }
@@ -767,7 +795,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         });
     }
 
-    private void listThreads(String cursor, int generation, int connection, int page, Map<String, JSONObject> collected) {
+    private void listThreads(String cursor, int generation, int connection, int page, Map<String, JSONObject> collected,
+                             java.util.Set<String> seenCursors) {
         JSONObject args = cursor.isEmpty()
             ? Json.of("limit", 80, "archived", false)
             : Json.of("limit", 80, "archived", false, "cursor", cursor);
@@ -791,13 +820,14 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             }
             if (cacheChanged) persistSidebarSoon();
             String next = Json.string(response, "nextCursor");
-            boolean more = !next.isEmpty() && !next.equals(cursor) && page + 1 < MAX_PAGES && collected.size() < MAX_THREADS;
+            boolean more = !next.isEmpty() && seenCursors.add(next) && page + 1 < MAX_PAGES && collected.size() < MAX_THREADS;
+            directoryLimited = !next.isEmpty() && !more;
             threads.clear();
             threads.putAll(collected);
             homeError = "";
             loadingThreads = more;
             queueHome();
-            if (more) listThreads(next, generation, connection, page + 1, collected);
+            if (more) listThreads(next, generation, connection, page + 1, collected, seenCursors);
         });
     }
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
@@ -184,11 +184,13 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs;
 }
 
-async function readProjectText(root, parts) {
+async function readProjectText(root, parts, requestedRevision) {
   if (!parts.length) throw new Error("请选择项目文件");
   const parent = checkedSelection(root, parts.slice(0, -1));
   const filename = join(parent.path, parts.at(-1));
   const expected = fileSignature(filename);
+  const revision = createHash("sha256").update([expected.dev, expected.ino, expected.size, expected.mtimeNs].join(":")).digest("hex");
+  if (requestedRevision !== undefined && requestedRevision !== revision) throw new Error("文件内容已变化，请刷新后再翻页");
   if (expected.size > BigInt(projectFileLimit)) throw new Error("此文件超过 256 KiB，只读浏览暂不支持");
   if (!parent.verify()) throw new Error("项目目录已经变更，请重新打开");
   const handle = await open(filename, "r");
@@ -208,7 +210,7 @@ async function readProjectText(root, parts) {
     try { content = decoder.decode(bytes); }
     catch { throw new Error("此文件不是 UTF-8 文本"); }
     if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(content)) throw new Error("此文件包含二进制数据");
-    return content.replace(/\r\n/g, "\n");
+    return { content: content.replace(/\r\n/g, "\n"), revision };
   } finally { await handle.close(); }
 }
 
@@ -363,7 +365,7 @@ async function projectGitDiff(root, parts) {
       ["status", "--porcelain=v2", "--untracked-files=all", "-z", "--", file], overrides));
     const untracked = status.changed.some((change) => change.relativePath === file && change.indexStatus === "?");
     if (untracked) {
-      const content = await readProjectText(root, parts);
+      const { content } = await readProjectText(root, parts);
       const lines = content.replace(/\n$/u, "").split("\n");
       patch = ["--- /dev/null", "+++ b/" + file, "@@ -0,0 +1," + lines.length + " @@", ...lines.map((line) => "+" + line)].join("\n");
     }
@@ -394,7 +396,8 @@ export async function inspectProject(method, params, rpc) {
       if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isInteger(lineCount) || lineCount < 1 || lineCount > 500) {
         throw new Error("文件行号范围无效");
       }
-      const lines = (await readProjectText(root, parts)).split("\n");
+      const { content, revision } = await readProjectText(root, parts, params.revision);
+      const lines = content.split("\n");
       const first = Math.min(startLine, lines.length);
       const page = [];
       let size = 0;
@@ -407,7 +410,8 @@ export async function inspectProject(method, params, rpc) {
         page.push(line);
       }
       const endLine = first + page.length - 1;
-      return { relativePath: path, startLine: first, endLine, totalLines: lines.length, text: page.join("\n") };
+      return { relativePath: path, startLine: first, endLine, totalLines: lines.length, text: page.join("\n"),
+        ...(params.includeRevision === true ? { revision } : {}) };
     }
     case "remote/project/git/status": return projectGitStatus(root);
     case "remote/project/git/diff": return projectGitDiff(root, parts);

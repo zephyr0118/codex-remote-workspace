@@ -5,7 +5,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,7 +37,22 @@ data class GlobalSearchState(
     val loading: Boolean = false,
     val canLoadMore: Boolean = false,
     val error: String? = null,
+    val limitReached: Boolean = false,
 )
+
+internal data class SearchRange(
+    val started: Boolean = false,
+    val cursor: String? = null,
+    val used: Set<String> = emptySet(),
+    val failure: Boolean = false,
+) {
+    fun canLoad(retry: Boolean): Boolean = if (retry) failure else !failure && (!started || cursor != null)
+
+    fun advance(next: String?): SearchRange {
+        val consumed = cursor?.let { used + it } ?: used
+        return SearchRange(started = true, cursor = next?.takeUnless(consumed::contains), used = consumed)
+    }
+}
 
 class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewModel() {
     private data class Page(val matches: List<SearchMatch>, val next: String?)
@@ -45,9 +60,8 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
     private val mutableState = MutableStateFlow(GlobalSearchState())
     val uiState: StateFlow<GlobalSearchState> = mutableState.asStateFlow()
     private var loadJob: Job? = null
-    private var activeCursor: String? = null
-    private var archivedCursor: String? = null
-    private var loaded = false
+    private var activeRange = SearchRange()
+    private var archivedRange = SearchRange()
     private var generation = 0L
 
     fun changeQuery(query: String) {
@@ -66,50 +80,52 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
     }
 
     fun retry() {
-        if (mutableState.value.query.isNotBlank() && loadJob?.isActive != true) loadPage(debounce = false)
+        if (mutableState.value.query.isNotBlank() && loadJob?.isActive != true) loadPage(debounce = false, retry = true)
     }
 
     private fun restart(query: String, filter: SearchFilter, debounce: Boolean) {
         generation++
         loadJob?.cancel()
-        activeCursor = null
-        archivedCursor = null
-        loaded = false
+        activeRange = SearchRange()
+        archivedRange = SearchRange()
         mutableState.value = GlobalSearchState(query, filter)
         if (query.isNotBlank()) loadPage(debounce)
     }
 
-    private fun loadPage(debounce: Boolean) {
+    private fun loadPage(debounce: Boolean, retry: Boolean = false) {
         val request = mutableState.value
         val peer = repository.peerScope()
         val owner = generation
-        val first = !loaded
-        val active = activeCursor
-        val archive = archivedCursor
+        val active = activeRange
+        val archive = archivedRange
         mutableState.value = request.copy(loading = true, error = null)
         loadJob = viewModelScope.launch {
             if (debounce) delay(270)
             try {
                 if (repository.peerScope() != peer) return@launch
-                val pages = coroutineScope {
-                    val current = if (request.filter == SearchFilter.ALL && (first || active != null)) {
-                        async { search(request.query, archived = false, cursor = active) }
+                val pages = supervisorScope {
+                    val current = if (request.filter == SearchFilter.ALL && active.canLoad(retry)) {
+                        async { readRange(request.query, archived = false, scope = active) }
                     } else null
-                    val archived = if (first || archive != null) {
-                        async { search(request.query, archived = true, cursor = archive) }
+                    val archived = if (archive.canLoad(retry)) async {
+                        readRange(request.query, archived = true, scope = archive)
                     } else null
                     current?.await() to archived?.await()
                 }
-                if (repository.peerScope() != peer) return@launch
-                loaded = true
-                activeCursor = pages.first?.next
-                archivedCursor = pages.second?.next
-                val matches = (request.matches + pages.first?.matches.orEmpty() + pages.second?.matches.orEmpty())
-                    .distinctBy { it.id }.sortedByDescending { it.updatedAt }.take(160)
+                if (repository.peerScope() != peer || generation != owner) return@launch
+                activeRange = pages.first?.first ?: active
+                archivedRange = pages.second?.first ?: archive
+                val failures = listOfNotNull("未归档".takeIf { activeRange.failure }, "归档".takeIf { archivedRange.failure })
+                val matches = (request.matches + pages.first?.second.orEmpty() + pages.second?.second.orEmpty())
+                    .distinctBy { it.id }.sortedByDescending { it.updatedAt }
+                val remaining = request.filter == SearchFilter.ALL && activeRange.canLoad(false) || archivedRange.canLoad(false)
+                val cap = 160
                 mutableState.value = request.copy(
-                    matches = matches,
+                    matches = matches.take(cap),
                     loading = false,
-                    canLoadMore = matches.size < 160 && (activeCursor != null || archivedCursor != null),
+                    canLoadMore = matches.size < cap && remaining,
+                    error = failures.takeIf { it.isNotEmpty() }?.joinToString("、", postfix = "范围暂时无法读取，可重试。"),
+                    limitReached = matches.size > cap || matches.size == cap && remaining,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -120,13 +136,22 @@ class GlobalSearchViewModel(private val repository: RemoteRepository) : ViewMode
             } finally {
                 if (generation == owner && repository.peerScope() != peer) {
                     mutableState.value = GlobalSearchState(request.query, request.filter)
-                    loaded = false
-                    activeCursor = null
-                    archivedCursor = null
+                    activeRange = SearchRange()
+                    archivedRange = SearchRange()
                 }
             }
         }
     }
+
+    private suspend fun readRange(query: String, archived: Boolean, scope: SearchRange): Pair<SearchRange, List<SearchMatch>> =
+        try {
+            val page = search(query, archived, scope.cursor)
+            scope.advance(page.next) to page.matches
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            scope.copy(failure = true) to emptyList()
+        }
 
     private suspend fun search(value: String, archived: Boolean, cursor: String?): Page {
         val params = JSONObject().put("searchTerm", value.trim()).put("archived", archived).put("limit", 20)

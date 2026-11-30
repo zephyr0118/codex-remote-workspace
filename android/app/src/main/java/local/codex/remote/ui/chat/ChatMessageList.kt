@@ -127,6 +127,7 @@ data class ChatMessageActions(
     val onOpenAttachedImage: (Timeline.MessageMedia) -> Unit = {},
     val onRetryHistory: () -> Unit = onLoadEarlier,
     val onEdit: (String) -> Unit = {},
+    val onOpenFailedActivity: (String) -> Unit = { onOpenActivity() },
 )
 
 internal sealed interface ConversationEntry {

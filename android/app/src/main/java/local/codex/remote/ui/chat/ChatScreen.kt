@@ -257,6 +257,7 @@ internal fun ChatScreen(
             onOpenImage = { viewModel.previewDesktopImage(it.id()) },
             onOpenAttachedImage = viewModel::previewAttachedImage,
             onRetryHistory = viewModel::refresh,
+            onOpenFailedActivity = { row -> revealRow = row; viewModel.selectTab(SessionTab.ACTIVITY) },
         )
     }
     val composer = remember(viewModel, focus, voice) {

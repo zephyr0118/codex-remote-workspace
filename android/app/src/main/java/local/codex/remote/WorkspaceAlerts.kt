@@ -114,11 +114,17 @@ internal class WorkspaceAlerts(
                 if (AlertForeground.visible.value) return@collect
                 for (entry in next) {
                     if (entry.scope != repository.peerScope()) continue
+                    val digest = completionDigest(entry.scope.profileId, entry.scope.epoch, entry.thread, entry.turn)
+                    if (notifications?.areNotificationsEnabled() != true || digest in deliveredCompletions) continue
                     val label = if (entry.failed) "Codex 任务失败" else "Codex 任务已完成"
                     val target = AlertTarget(entry.scope.profileId, entry.scope.epoch, entry.thread)
-                    publishNotice("completion/${target.profile}/${target.epoch}/${target.thread}/${entry.turn}", notice(
+                    if (publishNotice("completion/$digest", notice(
                         completionChannel, target, label, summary(entry.summary).ifBlank { label }, preferences.privateNotifications.value,
-                    ).build())
+                    ).build())) {
+                        deliveredCompletions += digest
+                        while (deliveredCompletions.size > 160) deliveredCompletions.remove(deliveredCompletions.first())
+                        completionStore.edit().putString("recent", deliveredCompletions.joinToString(",")).apply()
+                    }
                 }
             }
         }
@@ -163,9 +169,14 @@ internal class WorkspaceAlerts(
         publishNotice(approvalTag(target), builder.build())
     }
 
-    private fun publishNotice(tag: String, notification: Notification) {
-        try { notifications?.notify(tag, 0, notification) }
-        catch (_: SecurityException) { /* Android can revoke notification permission while paired. */ }
+    private val completionStore = context.getSharedPreferences("completion-status", Context.MODE_PRIVATE)
+    private val deliveredCompletions = completionStore.getString("recent", "").orEmpty()
+        .split(',').filter { it.length == 64 }.takeLast(160).toCollection(linkedSetOf())
+
+    private fun publishNotice(tag: String, notification: Notification): Boolean {
+        val manager = notifications ?: return false
+        return try { manager.notify(tag, 0, notification); true }
+        catch (_: SecurityException) { false }
     }
 
     private fun cancel(target: AlertTarget) {
@@ -180,6 +191,10 @@ internal class WorkspaceAlerts(
         pendingNotices.keys.toList().forEach(::cancel)
     }
 }
+
+private fun completionDigest(vararg parts: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(parts.joinToString("\u0000").toByteArray(Charsets.UTF_8))
+        .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
 
 private fun summary(value: String): String = value.trim().replace(Regex("[\\r\\n\\t]+"), " ").take(80)
 private fun approvalTag(target: AlertTarget): String = "approval/${target.profile}/${target.epoch}/${target.request}"

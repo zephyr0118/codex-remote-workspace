@@ -87,6 +87,8 @@ public final class RemoteLink {
     private ConnectionConfig config;
     private WebSocket socket;
     private Call primaryProbe;
+    private int primaryHealthySamples;
+    private final Runnable verifyPrimaryRoute = this::probePrimary;
     private boolean fallbackActive;
     private boolean wifi;
     private RelayEndpoint activeTarget;
@@ -225,7 +227,14 @@ public final class RemoteLink {
     private void finishPrimaryProbe(Call call, boolean healthy) {
         if (primaryProbe != call) return;
         primaryProbe = null;
-        if (canReturnToPrimary(fallbackActive, wifi, healthy, pending.size())) {
+        if (!canReturnToPrimary(fallbackActive, wifi, healthy, pending.size())) {
+            primaryHealthySamples = 0;
+            return;
+        }
+        if (++primaryHealthySamples < 2) {
+            main.removeCallbacks(verifyPrimaryRoute);
+            main.postDelayed(verifyPrimaryRoute, 2_500);
+        } else {
             detach("正在切回局域网中转。");
             fallbackActive = false;
             failures = 0;
@@ -549,6 +558,8 @@ public final class RemoteLink {
         main.removeCallbacks(handshake);
         main.removeCallbacks(probeTimeout);
         main.removeCallbacks(heartbeat);
+        main.removeCallbacks(verifyPrimaryRoute);
+        primaryHealthySamples = 0;
         WebSocket previous = socket;
         socket = null;
         activeTarget = null;

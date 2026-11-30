@@ -35,6 +35,11 @@ test("selected project roots enforce path boundaries and page UTF-8 text", async
   assert.deepEqual(await call("remote/project/file/read", { relativePath: "src/配置.txt", startLine: 2, lineCount: 1 }), {
     relativePath: "src/配置.txt", startLine: 2, endLine: 2, totalLines: 3, text: "第二行",
   });
+  const first = await call("remote/project/file/read", { relativePath: "src/配置.txt", includeRevision: true });
+  assert.match(first.revision, /^[0-9a-f]{64}$/u);
+  assert.equal((await call("remote/project/file/read", { relativePath: "src/配置.txt", revision: first.revision })).text, first.text);
+  await writeFile(join(root, "src", "配置.txt"), "新的合成内容");
+  await assert.rejects(call("remote/project/file/read", { relativePath: "src/配置.txt", revision: first.revision }), /内容已变化/u);
   for (const relativePath of [".env", "../其他目录/private.txt", "redirect/private.txt", "src\\配置.txt", "invalid.txt", "oversize.txt"]) {
     await assert.rejects(call("remote/project/file/read", { relativePath }));
   }

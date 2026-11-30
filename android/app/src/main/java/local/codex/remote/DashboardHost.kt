@@ -158,6 +158,16 @@ internal class DashboardHost(
         }
         navigation.restored = true
         activity.lifecycleScope.launch {
+            var observed = repository.accountChanges.value
+            repository.accountChanges.collect { change ->
+                if (change != observed) {
+                    observed = change
+                    resetPairingContext()
+                    showHome()
+                }
+            }
+        }
+        activity.lifecycleScope.launch {
             workspace.draftsVersion.collect {
                 val chat = navigation.chat.value?.viewModel ?: return@collect
                 if (navigation.chat.value?.desktopProfile != workspace.pairing()?.id()) return@collect
@@ -232,7 +242,7 @@ internal class DashboardHost(
     fun showPairing() {
         navigation.advance()
         pairing.value = workspace.pairing().toValues()
-        pairingError.value = ""
+        pairingError.value = workspace.pairingProblem()
         home.editQuery("")
         home.navigate(HomeDestination.PAIRING)
     }
@@ -646,6 +656,14 @@ internal class DashboardHost(
             if (keepScreen) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             onDispose { if (keepScreen) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         }
+        val pairingVisible = state.destination == HomeDestination.PAIRING
+        DisposableEffect(pairingVisible) {
+            val window = activity.window
+            val flag = WindowManager.LayoutParams.FLAG_SECURE
+            val owned = pairingVisible && window.attributes.flags and flag == 0
+            if (owned) window.addFlags(flag)
+            onDispose { if (owned) window.clearFlags(flag) }
+        }
         CodexRemoteTheme(darkTheme = dark, appearance = appearance) {
             Box(Modifier.fillMaxSize().background(LocalCodexColors.current.bgCanvas)) {
                 AnimatedContent(state.destination, modifier = Modifier.fillMaxSize().graphicsLayer {
@@ -684,14 +702,16 @@ internal class DashboardHost(
                                 titles[match.id]?.let { match.copy(title = it) } ?: match
                             })
                         }
-                        GlobalSearchScreen(visibleResults, names, searchActions)
+                        GlobalSearchScreen(visibleResults, names, searchActions, computer = repository.peerName())
                     }
                     HomeDestination.HOME -> WorkspaceNavigationDrawer(state, mode, homeActions, profiles, ::selectDesktop) {
                         BoxWithConstraints(Modifier.fillMaxSize()) {
                             if (maxWidth >= 840.dp) {
+                                val sidebarWidth = (maxWidth * .37f).coerceIn(300.dp, 420.dp)
                                 Row(Modifier.fillMaxSize()) {
                                     homeState.SaveableStateProvider(homeScope) {
-                                        HomeScreen(state, homeActions, Modifier.width(340.dp).fillMaxHeight(), activeChat?.viewModel?.threadId)
+                                        HomeScreen(state, homeActions, Modifier.width(sidebarWidth).fillMaxHeight(),
+                                            activeChat?.viewModel?.threadId, repository.peerName())
                                     }
                                     VerticalDivider()
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -709,7 +729,7 @@ internal class DashboardHost(
                                 if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
                                     ChatPane(opened, true, appearance)
                                 }
-                                else homeState.SaveableStateProvider(homeScope) { HomeScreen(state, homeActions) }
+                                else homeState.SaveableStateProvider(homeScope) { HomeScreen(state, homeActions, computer = repository.peerName()) }
                             }
                         }
                     }

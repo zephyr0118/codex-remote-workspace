@@ -41,24 +41,24 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S3 | PERF-11 | P1 / E | OPEN | 分块附件传输效率与进度反馈 | `AttachmentUpload.java`、`ChatViewModel.kt`、`operations.mjs` | T08 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S3 | PERF-12 | P1 / R | FIXED | 前后台、轮询、心跳和电量消耗 | `HomeScreen.kt`、`ChatMessageList.kt`、`MainActivity.kt` | T17/T21 | 思考和执行计时只按可见秒级显示刷新，前后台长时耗电策略尚未测量。 | 耗电/Doze NOT_RUN |
 | S3 | PERF-13 | P2 / E | OPEN | 冷启动、包体与启动优化 | `MainActivity.kt`、`WorkspaceConnection.java`、`ConnectionConfig.java` | T01/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-09 | P1 / E | OPEN | 会话首页信息密度和列表筛选 | `HomeScreen.kt`、`SessionRows.kt`、`HomeViewModel.kt` | T01/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-10 | P1 / R | OPEN | 目录折叠和首页列表恢复需要按电脑/过滤器保存 | `HomeScreen.kt`、`DashboardHost.kt` | T11/T20 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-11 | P1 / E | OPEN | 全局搜索体验：结果数量、搜索范围与定位 | `GlobalSearchViewModel.kt`、`GlobalSearchScreen.kt`、`NavigationDrawer.kt` | T13 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-12 | P1 / C | OPEN | 全局搜索一侧失败导致另一侧有效结果一起丢失 | `GlobalSearchViewModel.kt` | T13 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-15 | P1 / E | OPEN | 会话活动、任务进度与错误定位 | `ActivityTimeline.kt`、`ChatMessageList.kt`、`ChatScreen.kt` | T09/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-16 | P1 / R | OPEN | Diff 页面大文件/长行及变更摘要的可读性 | `DiffScreen.kt`、`SessionDiff.kt`、`ChatViewModel.kt` | T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-17 | P1 / C | OPEN | 工作区浏览存在显式尺寸限制与分页导航缺口待核对 | `workspace.mjs`、`WorkspaceInspectorScreen.kt` | T15 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-20 | P1 / E | OPEN | 大屏、横屏、折叠屏与单手体验 | `DashboardHost.kt`、`ChatScreen.kt`、`PairingScreen.kt` | T20 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | UI-21 | P2 / E | OPEN | 组织模型、推理强度、速度、队列、模板等高级功能 | `ChatComposer.kt`、`ChatPickerSheets.kt`、`ChatQueueSheet.kt` | T04/T06/T09 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-01 | P1 / R | OPEN | 心跳、网络切换和主备切换需覆盖实际掉线时序 | `RemoteLink.java`、`WorkspaceConnection.java` | T08/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-02 | P1 / E | OPEN | 同步完成度、目录/历史分页与缓存一致性 | `WorkspaceConnection.java`、`SessionHistory.kt`、`HomeViewModel.kt` | T12/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-03 | P1 / R | OPEN | 桥接版本、Codex 原生能力和旧客户端的兼容性 | `controller.mjs`、`operations.mjs`、`RemoteRepository.kt` | T02/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-04 | P1 / C | OPEN | 后台服务被系统杀死后不是自动恢复策略 | `BackgroundConnectionService.kt`、`MainActivity.kt` | T17 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-05 | P1 / R | OPEN | 任务完成通知依赖实时流，重连/切账号需去重与补偿 | `WorkspaceAlerts.kt` | T09/T17 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-06 | P1 / E | OPEN | 多设备同时操作的一致性与误操作防护 | `main.go`、`controller.mjs`、`ChatViewModel.kt` | T10 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | CON-07 | P1 / C | OPEN | 档案读取/解密失败被表现为没有档案 | `ConnectionConfig.java` | T18/T22 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | SEC-02 | P1 / C | OPEN | 临时上传文件与导出 Markdown 以明文缓存，清理主要在后续使用时触发 | `SessionAttachments.kt`、`ChatExport.kt`、`EncryptedCache.java` | T07/T18/T19 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S4 | SEC-03 | P1 / R | OPEN | 诊断日志、通知、屏幕及剪贴板隐私 | `WorkspaceAlerts.kt`、`bridge-logger.mjs`、`PairingScreen.kt` | T09/T19/T23 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S4 | UI-09 | P1 / E | FIXED | 会话首页信息密度和列表筛选 | `HomeScreen.kt`、`SessionRows.kt`、`HomeViewModel.kt` | T01/T16 | 首页显示当前电脑和连接状态，并在截断时提供搜索全部入口。 | 800 会话/空态完整矩阵 NOT_RUN |
+| S4 | UI-10 | P1 / R | FIXED | 目录折叠和首页列表恢复需要按电脑/过滤器保存 | `HomeScreen.kt`、`DashboardHost.kt` | T11/T20 | 按档案内的筛选和项目保留最近 12 个首页列表状态，临时搜索走独立列表。 | 目录重排、旋转矩阵 NOT_RUN |
+| S4 | UI-11 | P1 / E | FIXED | 全局搜索体验：结果数量、搜索范围与定位 | `GlobalSearchViewModel.kt`、`GlobalSearchScreen.kt`、`NavigationDrawer.kt` | T13 | 搜索显示目标电脑、命中数与 160 条上限，保留原片段高亮。无服务端位置时仍打开会话。 | T11 完整矩阵 NOT_RUN |
+| S4 | UI-12 | P1 / C | FIXED | 全局搜索一侧失败导致另一侧有效结果一起丢失 | `GlobalSearchViewModel.kt` | T13 | 未归档和归档分别保存游标和报错，重试只查失败范围。循环游标测试通过。 | 双向超时 UI 故障注入 NOT_RUN |
+| S4 | UI-15 | P1 / E | FIXED | 会话活动、任务进度与错误定位 | `ActivityTimeline.kt`、`ChatMessageList.kt`、`ChatScreen.kt` | T09/T14 | 执行过程有可读失败标记，主对话可直接跳到活动中的失败条目。 | 十工具、失败与中断矩阵 NOT_RUN |
+| S4 | UI-16 | P1 / R | FIXED | Diff 页面大文件/长行及变更摘要的可读性 | `DiffScreen.kt`、`SessionDiff.kt`、`ChatViewModel.kt` | T14 | 本轮 Diff 摘要与路径过滤，保留单文件查看与原 Patch 复制。 | 100 文件、大行及 5000 行验证 NOT_RUN |
+| S4 | UI-17 | P1 / C | FIXED | 工作区浏览存在显式尺寸限制与分页导航缺口待核对 | `workspace.mjs`、`WorkspaceInspectorScreen.kt` | T15 | 读取页携带文件修订号。文件修改时拒绝混合页，客户端保留当前页并可刷新。目录阻止循环游标，文件仍受 256 KiB 限制。 | Node 修订号和现有目录隔离通过，257 KiB 扩容未做 |
+| S4 | UI-20 | P1 / E | FIXED | 大屏、横屏、折叠屏与单手体验 | `DashboardHost.kt`、`ChatScreen.kt`、`PairingScreen.kt` | T20 | 宽屏双栏的左栏根据可用宽度重新分配。窄屏编辑骨架沿用 S2。 | 平板、折叠屏和分屏矩阵 NOT_RUN |
+| S4 | UI-21 | P2 / E | FIXED | 组织模型、推理强度、速度、队列、模板等高级功能 | `ChatComposer.kt`、`ChatPickerSheets.kt`、`ChatQueueSheet.kt` | T04/T06/T09 | 模型、推理和速度设置归一，明确桌面继承；模板先预览，再加入草稿。 | T18/T24 完整矩阵 NOT_RUN |
+| S4 | CON-01 | P1 / R | FIXED | 心跳、网络切换和主备切换需覆盖实际掉线时序 | `RemoteLink.java`、`WorkspaceConnection.java` | T08/T16 | 健康备用链路回切前需再次探测，待处理 RPC 时保持当前链路。 | 公网主备与网络切换矩阵 NOT_RUN |
+| S4 | CON-02 | P1 / E | FIXED | 同步完成度、目录/历史分页与缓存一致性 | `WorkspaceConnection.java`、`SessionHistory.kt`、`HomeViewModel.kt` | T12/T16 | 目录遇上限或循环游标注明只加载部分，缓存可注明最近验证时间。 | 200+ 轮和 800+ 会话矩阵 NOT_RUN |
+| S4 | CON-03 | P1 / R | FIXED | 桥接版本、Codex 原生能力和旧客户端的兼容性 | `controller.mjs`、`operations.mjs`、`RemoteRepository.kt` | T02/T22 | 原生方法明确不支持时当前手机隐藏该能力，同一语义保留旧桥接兼容。 | 旧版双向组合矩阵 NOT_RUN |
+| S4 | CON-04 | P1 / C | FIXED | 后台服务被系统杀死后不是自动恢复策略 | `BackgroundConnectionService.kt`、`MainActivity.kt` | T17 | 只有后台开关已启用才允许系统正常恢复前台服务，通知说明后台连接语义。 | 不同 Android 版本和 Doze NOT_RUN |
+| S4 | CON-05 | P1 / R | FIXED | 任务完成通知依赖实时流，重连/切账号需去重与补偿 | `WorkspaceAlerts.kt` | T09/T17 | 按电脑/epoch/会话/轮次持久记录有界的通知摘要指纹。窗口外补偿仍未覆盖。 | T17 锁屏、杀进程和回放矩阵 NOT_RUN |
+| S4 | CON-06 | P1 / E | FIXED | 多设备同时操作的一致性与误操作防护 | `main.go`、`controller.mjs`、`ChatViewModel.kt` | T10 | 同一会话有发送正在确认时拒绝第二项并行写入，避免两请求同时通过桌面前置检查。 | Node 并发开始通过，两手机并行操作 NOT_RUN |
+| S4 | CON-07 | P1 / C | FIXED | 档案读取/解密失败被表现为没有档案 | `ConnectionConfig.java` | T18/T22 | 档案读取区分空、迁移待提交、密钥不可访问及损坏。原加密记录保留。 | Keystore 和密文故障注入 NOT_RUN |
+| S4 | SEC-02 | P1 / C | FIXED | 临时上传文件与导出 Markdown 以明文缓存，清理主要在后续使用时触发 | `SessionAttachments.kt`、`ChatExport.kt`、`EncryptedCache.java` | T07/T18/T19 | 启动后台清理私有缓存中过期阶段文件及分享副本，仍保留活跃引用保护和 FileProvider。 | 合成文件清理单测通过，进程中途退出矩阵 NOT_RUN |
+| S4 | SEC-03 | P1 / R | FIXED | 诊断日志、通知、屏幕及剪贴板隐私 | `WorkspaceAlerts.kt`、`bridge-logger.mjs`、`PairingScreen.kt` | T09/T19/T23 | 配对页阻止截图和最近任务预览，保留普通会话截图及脱敏诊断。 | 带假 secret 的设备端全面扫描 NOT_RUN |
 | S5 | ENG-01 | P1 / C | OPEN | Android 缺少真实 UI instrumentation、benchmark 和 CI 门禁 | `build.gradle` | T01–T24 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S5 | ENG-02 | P1 / E | OPEN | 统一操作状态、错误与异步生命周期架构 | `DashboardHost.kt`、`ChatViewModel.kt`、`Timeline.java` | T03/T07/T11/T12 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S5 | ENG-03 | P1 / E | OPEN | 数据协议契约、版本及类型安全 | `protocol.md`、`controller.mjs`、`operations.mjs` | T02/T12/T22/T23 | 基准规范索引，等待该项实验 | NOT_RUN |

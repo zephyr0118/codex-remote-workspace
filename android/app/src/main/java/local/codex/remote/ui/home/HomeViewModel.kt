@@ -93,7 +93,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     state.copy(threads = active, archivedThreads = fetchedArchive ?: normalized.archived,
                         desktopFolders = normalized.folders, projects = normalized.projects,
                         loading = catalog.loading, verifiedCatalog = catalog.verified, warning = parsed?.warning().orEmpty(),
-                        catalogError = catalog.error.orEmpty())
+                        catalogError = catalog.error.orEmpty(), catalogLimited = catalog.limited, lastVerifiedAt = catalog.lastVerifiedAt)
                 }
             }
         }

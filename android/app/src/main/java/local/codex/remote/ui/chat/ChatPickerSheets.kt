@@ -155,7 +155,7 @@ fun ChatModelSheet(
         }
     }
 
-    ChatSheet("模型与推理强度", onDismiss) {
+    ChatSheet("模型、推理与速度", onDismiss) {
         Text("新一轮会使用这里的设置。", style = CodexTypography.captionMeta, color = colors.textSecondary)
         ChatSheetError(models.error)
         LazyColumn(
@@ -213,6 +213,9 @@ fun ChatModelSheet(
                 else -> "速度设置在开始新一轮时生效。"
             }
             if (speedHelp.isNotBlank()) Text(speedHelp, style = CodexTypography.captionMeta, color = colors.textSecondary)
+        } else if (!models.loading && models.items.isNotEmpty()) {
+            Text("这台电脑暂未提供速度选项，新一轮会沿用桌面速度设置。",
+                style = CodexTypography.captionMeta, color = colors.textSecondary)
         }
         Row(
             Modifier.fillMaxWidth().padding(top = CodexSpacing.small),

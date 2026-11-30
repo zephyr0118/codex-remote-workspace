@@ -26,6 +26,11 @@ class BackgroundConnectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notifications = getSystemService(NotificationManager::class.java)
+        val preferences = PreferencesStore.get(this)
+        if (!preferences.backgroundConnection.value) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         notifications?.createNotificationChannel(NotificationChannel(CHANNEL, "桌面连接", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -33,7 +38,7 @@ class BackgroundConnectionService : Service() {
         val notice = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("远程工作台保持连接")
-            .setContentText("桌面任务正在运行或等你处理")
+            .setContentText("后台连接已开启。网络恢复后会同步状态。")
             .setContentIntent(open)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
@@ -41,7 +46,6 @@ class BackgroundConnectionService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0
         ServiceCompat.startForeground(this, NOTIFICATION, notice, type)
         val workspace = WorkspaceConnection.get(this)
-        val preferences = PreferencesStore.get(this)
         if (alerts == null) alerts = WorkspaceAlerts(this, workspace, preferences).also { it.start(scope) }
         watch?.cancel()
         watch = scope.launch {
@@ -51,7 +55,7 @@ class BackgroundConnectionService : Service() {
                 if (!needed) stopSelf(startId)
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

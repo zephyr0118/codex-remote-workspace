@@ -53,7 +53,7 @@ internal data class InspectorRequest(
 
 private data class FolderEntry(val name: String, val path: String, val directory: Boolean, val bytes: Long)
 private data class ProjectRoot(val index: Int, val name: String)
-private data class SourcePage(val path: String, val start: Int, val end: Int, val total: Int, val text: String)
+private data class SourcePage(val path: String, val start: Int, val end: Int, val total: Int, val text: String, val revision: String)
 private data class GitChange(val file: String, val oldFile: String, val index: String, val worktree: String)
 private data class GitCommit(val sha: String, val title: String)
 private data class ProjectGit(
@@ -88,9 +88,12 @@ internal fun WorkspaceInspectorScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     var expanded by remember(gitPath) { mutableStateOf(true) }
+    val seenCursors = remember(rootIndex, folder, query, retry) { mutableSetOf<String>() }
+    val directoryScroll = androidx.compose.foundation.lazy.rememberLazyListState()
 
     fun goToFolder(path: String) {
         file = ""
+        fileData = null
         folder = path
         cursor = ""
         query = ""
@@ -109,11 +112,11 @@ internal fun WorkspaceInspectorScreen(
             val args = Json.of("projectId", request.projectId, "rootIndex", rootIndex)
             when {
                 page == InspectorPage.FILES && file.isNotEmpty() -> {
-                    fileData = null
-                    args.put("relativePath", file).put("startLine", fileLine).put("lineCount", 200)
+                    args.put("relativePath", file).put("startLine", fileLine).put("lineCount", 200).put("includeRevision", true)
+                    fileData?.takeIf { it.path == file && it.revision.isNotBlank() }?.let { args.put("revision", it.revision) }
                     val response = repository.call(projectReadMethod, args)
                     fileData = SourcePage(file, response.optInt("startLine", 1), response.optInt("endLine", 1),
-                        response.optInt("totalLines", 1), Json.string(response, "text"))
+                        response.optInt("totalLines", 1), Json.string(response, "text"), Json.string(response, "revision"))
                 }
                 page == InspectorPage.FILES -> {
                     if (cursor.isBlank()) entries = emptyList()
@@ -127,7 +130,8 @@ internal fun WorkspaceInspectorScreen(
                             Json.string(it, "type") == "directory", it.optLong("size"))
                     }
                     entries = ((if (cursor.isBlank()) emptyList() else entries) + items).distinctBy { it.path }
-                    next = Json.string(response, "nextCursor")
+                    if (cursor.isNotBlank()) seenCursors.add(cursor)
+                    next = Json.string(response, "nextCursor").takeUnless(seenCursors::contains).orEmpty()
                 }
                 gitPath.isNotEmpty() -> {
                     patch = null
@@ -166,7 +170,7 @@ internal fun WorkspaceInspectorScreen(
                         if (request.projectName.isNotBlank()) Text(request.projectName, style = CodexTypography.captionMeta,
                             color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    TextButton(onClick = { retry++ }, enabled = !loading) { Text("刷新") }
+                    TextButton(onClick = { cursor = ""; next = ""; fileData = null; retry++ }, enabled = !loading) { Text("刷新") }
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
@@ -188,7 +192,7 @@ internal fun WorkspaceInspectorScreen(
                 when {
                     page == InspectorPage.FILES && file.isNotEmpty() -> {
                         InspectorBack(file) { file = "" }
-                        fileData?.let { source ->
+                        fileData?.takeIf { it.path == file }?.let { source ->
                             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(CodexSpacing.pageHorizontal),
                                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                                 item("actions") {
@@ -233,7 +237,7 @@ internal fun WorkspaceInspectorScreen(
                         }, label = { Text("筛选文件名") }, singleLine = true,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal))
                         val formatter = remember { NumberFormat.getIntegerInstance() }
-                        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(CodexSpacing.pageHorizontal)) {
+                        LazyColumn(Modifier.weight(1f), state = directoryScroll, contentPadding = PaddingValues(CodexSpacing.pageHorizontal)) {
                             items(entries, key = { it.path }) { item ->
                                 Surface(onClick = {
                                     if (item.directory) goToFolder(item.path)

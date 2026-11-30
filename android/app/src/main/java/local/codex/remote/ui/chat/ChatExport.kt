@@ -81,8 +81,7 @@ private fun StringBuilder.codeFence(language: String, body: String) {
 private suspend fun exportIntent(context: Context, text: String, title: String): Intent = withContext(Dispatchers.IO) {
     val folder = File(context.cacheDir, "session_exports")
     check(folder.isDirectory || folder.mkdirs()) { "无法创建会话导出目录。" }
-    val expired = System.currentTimeMillis() - 48 * 60 * 60_000L
-    folder.listFiles()?.filter { it.isFile && it.extension == "md" && it.lastModified() < expired }?.forEach(File::delete)
+    local.codex.remote.TemporaryFiles.expiredExports(folder)
     val file = File.createTempFile("Codex-", ".md", folder)
     file.writeText(text, Charsets.UTF_8)
     val uri = FileProvider.getUriForFile(context, context.packageName + ".session-export", file)

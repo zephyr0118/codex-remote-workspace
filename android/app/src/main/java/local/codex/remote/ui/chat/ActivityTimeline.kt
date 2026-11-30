@@ -128,7 +128,7 @@ internal fun TimelineActivityGroup(
     var expanded by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
     val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
-    val failed = rows.any { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
+    val failure = rows.lastOrNull { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
     val liveCommand = if (ongoing) rows.lastOrNull { it.type() == "commandExecution" && !it.settled() } else null
     val current = liveCommand?.detail().orEmpty()
     val reasoningTime = thought?.takeIf { value -> rows.any { it.turnId() == value.turnId && it.type() == "reasoning" } }
@@ -151,17 +151,21 @@ internal fun TimelineActivityGroup(
             }.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
                 if (ongoing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.statusRunning)
-                else Icon(if (failed) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle, null,
-                    Modifier.size(18.dp), tint = if (failed) colors.diffDelText else colors.statusOnline)
+                else Icon(if (failure != null) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle, null,
+                    Modifier.size(18.dp), tint = if (failure != null) colors.diffDelText else colors.statusOnline)
                 Column(Modifier.weight(1f)) {
                     val timing = elapsed?.let { "${it}s" } ?: reasoningTime?.let { "已思考 ${it.elapsedSeconds}s" }
-                    Text(listOfNotNull(summary, timing).joinToString(" · "), style = CodexTypography.captionMeta,
+                    Text(listOfNotNull(summary, "有失败步骤".takeIf { failure != null }, timing).joinToString(" · "), style = CodexTypography.captionMeta,
                         color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (current.isNotEmpty()) Text(current, style = CodexTypography.codeBlock, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                     if (expanded) "收起执行过程" else "展开执行过程", Modifier.size(20.dp), tint = colors.textSecondary)
+            }
+            if (failure != null) {
+                TextButton(onClick = { actions.onOpenFailedActivity(failure.id()) },
+                    modifier = Modifier.padding(start = CodexSpacing.grid)) { Text("查看失败步骤") }
             }
             if (expanded) {
                 rows.forEach { row ->

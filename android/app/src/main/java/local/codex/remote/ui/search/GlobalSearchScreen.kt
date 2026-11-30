@@ -82,6 +82,7 @@ fun GlobalSearchScreen(
     projectNames: Map<String, String>,
     actions: GlobalSearchActions,
     modifier: Modifier = Modifier,
+    computer: String = "",
 ) {
     val colors = CodexTheme.colors
     val focus = remember { FocusRequester() }
@@ -151,6 +152,12 @@ fun GlobalSearchScreen(
                     onClick = { actions.onFilterChange(SearchFilter.ARCHIVED_ONLY) }, label = { Text("仅已归档") }, shape = CodexShapes.pill)
             }
             if (state.query.isBlank()) return@Column
+            Text(
+                if (state.limitReached) "已显示前 160 条，请缩小搜索范围。"
+                else "${if (computer.isBlank()) "当前电脑" else computer} · 已找到 ${state.matches.size} 条",
+                Modifier.padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.grid),
+                color = colors.textSecondary, style = CodexTypography.captionMeta,
+            )
             if (state.matches.isEmpty() && state.error == null) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     if (state.loading) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
@@ -176,7 +183,8 @@ fun GlobalSearchScreen(
                                 Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small)) {
                                     Text(state.error, color = colors.diffDelText, style = CodexTypography.bodyDefault,
                                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                                    TextButton(onClick = actions.onRetry) { Text("重试") }
+                                    TextButton(onClick = actions.onRetry) { Text("重试失败的范围") }
+                                    if (state.canLoadMore) TextButton(onClick = actions.onLoadMore) { Text("继续加载有效范围") }
                                 }
                             }
                         }

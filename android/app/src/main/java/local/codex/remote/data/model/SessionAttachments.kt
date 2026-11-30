@@ -216,9 +216,7 @@ internal class SessionAttachments(private val context: Context) {
     private fun source(uri: Uri): InputStream = context.contentResolver.openInputStream(uri) ?: throw IOException("Document missing")
 
     private fun pruneExpired(keep: Set<File>) {
-        val oldest = System.currentTimeMillis() - 24L * 60 * 60 * 1000
-        context.cacheDir.listFiles { _, name -> name.startsWith("codex-upload-") && name.endsWith(".part") }
-            ?.filter { it !in keep && it.isFile && it.lastModified() < oldest }?.forEach { it.delete() }
+        local.codex.remote.TemporaryFiles.expiredUploads(context.cacheDir, keep)
     }
 }
 

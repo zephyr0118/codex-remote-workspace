@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -26,6 +27,7 @@ class MainActivity : ComponentActivity() {
         workspace = WorkspaceConnection.get(this)
         dashboard = DashboardHost(this, workspace, savedInstanceState)
         setContent { dashboard.Content() }
+        lifecycleScope.launch(Dispatchers.IO) { TemporaryFiles.cleanAtStartup(cacheDir) }
         if (savedInstanceState == null) dashboard.openAlert(intent)
         val preferences = PreferencesStore.get(this)
         lifecycleScope.launch {

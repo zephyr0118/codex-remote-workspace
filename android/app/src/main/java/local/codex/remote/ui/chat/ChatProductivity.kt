@@ -83,6 +83,7 @@ internal fun PromptTemplatesSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = CodexTheme.colors
+    var preview by remember { mutableStateOf<PromptTemplate?>(null) }
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     fun move(index: Int, offset: Int) {
         val target = index + offset
@@ -97,7 +98,7 @@ internal fun PromptTemplatesSheet(
             itemsIndexed(custom, key = { _, item -> item.id }) { index, template ->
                 Surface(color = colors.surfaceElevated, shape = CodexShapes.card) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small)) {
-                        TemplateChoice(template, onUse)
+                        TemplateChoice(template) { preview = it }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             IconButton(enabled = index > 0, onClick = { move(index, -1) }) { Icon(Icons.Rounded.ArrowUpward, "上移模板") }
                             IconButton(enabled = index < custom.lastIndex, onClick = { move(index, 1) }) { Icon(Icons.Rounded.ArrowDownward, "下移模板") }
@@ -110,8 +111,19 @@ internal fun PromptTemplatesSheet(
                 }
             }
             item { Text("内置", style = CodexTypography.sectionLabel, color = colors.textSecondary) }
-            itemsIndexed(builtInPrompts, key = { _, item -> item.id }) { _, template -> TemplateChoice(template, onUse) }
+            itemsIndexed(builtInPrompts, key = { _, item -> item.id }) { _, template -> TemplateChoice(template) { preview = it } }
         }
+    }
+    preview?.let { template ->
+        AlertDialog(
+            onDismissRequest = { preview = null },
+            title = { Text(template.title) },
+            text = { Text(template.prompt, Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = { preview = null; onUse(template) }) { Text("加入草稿") }
+            },
+            dismissButton = { TextButton(onClick = { preview = null }) { Text("返回模板") } },
+        )
     }
     editing?.let { id ->
         val selected = custom.firstOrNull { it.id == id }

@@ -58,13 +58,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,12 +114,21 @@ data class HomeActions(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Modifier, activeThread: String? = null) {
+fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Modifier, activeThread: String? = null,
+    computer: String = "") {
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
     val visible = state.visibleThreads
     val threads = remember(visible) { visible.sortedByDescending { it.pinned } }
     val threadsById = remember(state.threads) { state.threads.associateBy { it.id } }
+    val savedLists = rememberSaveableStateHolder()
+    val recentLists = rememberSaveable { arrayListOf<String>() }
+    val listKey = if (state.query.isNotBlank()) "query" else "${state.filter.name}/${state.selectedProject}"
+    LaunchedEffect(listKey) {
+        recentLists.remove(listKey)
+        recentLists.add(listKey)
+        if (recentLists.size > 12) savedLists.removeState(recentLists.removeAt(0))
+    }
     var folderExpansion by rememberSaveable { mutableStateOf(hashMapOf<String, Boolean>()) }
     val directory = state.filter == HomeFilter.DESKTOP && state.query.isBlank()
     val directoryRows = remember(directory, state.desktopFolders, folderExpansion) {
@@ -135,7 +145,7 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
     }
 
     Column(modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        HomeTopBar(state, actions)
+        HomeTopBar(state, actions, computer)
         AnimatedVisibility(state.pending.isNotEmpty()) {
             if (state.pending.isNotEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
@@ -155,7 +165,7 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
             },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-            key(state.filter, state.selectedProject, state.query) {
+            savedLists.SaveableStateProvider(listKey) {
                 val listState = rememberLazyListState()
                 LazyColumn(
                     Modifier.fillMaxSize(),
@@ -182,6 +192,17 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
                     if (failure.isNotBlank()) item("failure", contentType = "banner") { HomeNotice(failure, error = true) }
                     else if (state.filter == HomeFilter.DESKTOP && state.warning.isNotBlank()) item("warning", contentType = "banner") {
                         HomeNotice(state.warning, error = false)
+                    }
+                    if (!state.synchronization.ready && state.lastVerifiedAt > 0) item("cache-age", contentType = "banner") {
+                        val time = remember(state.lastVerifiedAt) { java.text.DateFormat.getDateTimeInstance()
+                            .format(java.util.Date(state.lastVerifiedAt)) }
+                        HomeNotice("正在显示本机缓存 · 上次验证 $time", error = false)
+                    }
+                    if (state.catalogLimited && !archived) item("catalog-limit", contentType = "banner") {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("仅加载部分会话", Modifier.weight(1f), style = CodexTypography.captionMeta)
+                            TextButton(onClick = actions.onSearch) { Text("搜索全部") }
+                        }
                     }
                     when {
                         skeleton -> item("loading", contentType = "loading") { LoadingSessions() }
@@ -230,7 +251,7 @@ private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
 }
 
 @Composable
-private fun HomeTopBar(state: HomeUiState, actions: HomeActions) {
+private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: String) {
     val colors = CodexTheme.colors
     val project = state.projects.firstOrNull { it.id == state.selectedProject }
     val title = project?.title ?: if (state.filter == HomeFilter.ALL) "最近会话" else state.filter.label
@@ -262,7 +283,8 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions) {
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusDot(badge.color, badge.pulsating, size = 6.dp)
-                Text(badge.label, color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1)
+                Text(listOf(computer, badge.label).filter(String::isNotBlank).joinToString(" · "),
+                    color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (project != null && state.supportsAction("remote/project/files")) {

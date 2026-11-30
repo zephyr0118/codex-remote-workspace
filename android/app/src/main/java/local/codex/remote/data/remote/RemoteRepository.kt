@@ -60,6 +60,8 @@ data class CatalogState(
     val verified: Boolean = false,
     val loading: Boolean = false,
     val error: String = "",
+    val limited: Boolean = false,
+    val lastVerifiedAt: Long = 0L,
 )
 
 sealed interface RemoteEvent {
@@ -138,6 +140,8 @@ class RemoteRepository private constructor(private val application: Context) : R
     val events: SharedFlow<RemoteEvent> = acceptedEvents.asSharedFlow()
     private val eventLoss = MutableStateFlow(0L)
     val eventGaps = eventLoss.asStateFlow()
+    private val accountChange = MutableStateFlow(0L)
+    val accountChanges = accountChange.asStateFlow()
     private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
     val completions = finishedTurns.asStateFlow()
     private val replyExcerpts = linkedMapOf<Pair<String, String>, String>()
@@ -148,7 +152,6 @@ class RemoteRepository private constructor(private val application: Context) : R
     private var peerGeneration = 0L
     private var outbox: OutboundJournal? = null
 
-    fun loadSavedPairing(): ConnectionConfig? = ConnectionConfig.load(application)
 
     @MainThread
     fun attachSessionCoordinator(observer: RemoteLink.Listener) {
@@ -246,14 +249,30 @@ class RemoteRepository private constructor(private val application: Context) : R
         verified: Boolean,
         loading: Boolean,
         error: String,
+        limited: Boolean,
     ) {
-        catalogState.value = CatalogState(snapshot?.let { JsonSnapshot.capture(it) }, snapshots(projects), snapshots(threads),
-            snapshots(archivedThreads), verified, loading, error)
+        val sidebar = snapshot?.let { JsonSnapshot.capture(it) }
+        val old = catalogState.value
+        val verifiedAt = if (verified && syncState.value.ready && (!old.verified || sidebar != old.snapshot))
+            System.currentTimeMillis() else old.lastVerifiedAt
+        catalogState.value = CatalogState(sidebar, snapshots(projects), snapshots(threads),
+            snapshots(archivedThreads), verified, loading, error, limited,
+            verifiedAt)
     }
 
     @MainThread
     fun publishPending(requests: Collection<JSONObject>) {
         pendingRequests.value = snapshots(requests)
+    }
+
+    @MainThread
+    fun publishAccountChange() {
+        peerGeneration++
+        catalogState.value = CatalogState()
+        pendingRequests.value = emptyList()
+        finishedTurns.value = emptyList()
+        replyExcerpts.clear()
+        accountChange.value++
     }
 
     @MainThread
@@ -372,8 +391,15 @@ class RemoteRepository private constructor(private val application: Context) : R
 
     private suspend fun request(scope: PeerScope, method: String, params: JSONObject, id: String? = null): JSONObject {
         checkPeer(scope)
-        val result = awaitCancellableReply<JSONObject> { reply ->
-            link.request(method, params, id, method in readMethods) { value, error, code -> reply(value, error, code) }
+        val result = try {
+            awaitCancellableReply<JSONObject> { reply ->
+                link.request(method, params, id, method in readMethods) { value, error, code -> reply(value, error, code) }
+            }
+        } catch (error: RemoteException) {
+            if (error.code == "-32601" && scope == peerScope()) {
+                available.value = available.value.copy(methods = available.value.methods - method)
+            }
+            throw error
         }
         if (scope != peerScope() || !syncState.value.ready) {
             throw RemoteException("收到回执前电脑连接已变化。", "RESPONSE_SCOPE_CHANGED")
