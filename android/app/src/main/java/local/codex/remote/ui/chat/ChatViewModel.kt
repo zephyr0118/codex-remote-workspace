@@ -1003,10 +1003,15 @@ class ChatViewModel(
         suspendCancellableCoroutine { continuation ->
             val owner = generation
             val total = parts.sumOf { it.bytes().toLong() }
+            val started = SystemClock.elapsedRealtime()
             setUploadProgress(UploadProgress(0, total))
             val transfer = AttachmentTransfer(main, wire, threadId, parts, chunk, resumable, object : AttachmentTransfer.Listener {
                 override fun progress(sent: Int, totalBytes: Int) {
-                    if (!closed && owner == generation) setUploadProgress(UploadProgress(sent.toLong(), totalBytes.toLong()))
+                    if (!closed && owner == generation) {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        val average = if (elapsed >= 1_000 && sent > 0) sent * 1_000L / elapsed else null
+                        setUploadProgress(UploadProgress(sent.toLong(), totalBytes.toLong(), average))
+                    }
                 }
                 override fun done(ids: List<String>, failure: String?, canceled: Boolean) {
                     if (owner == generation) attachmentTransfer = null

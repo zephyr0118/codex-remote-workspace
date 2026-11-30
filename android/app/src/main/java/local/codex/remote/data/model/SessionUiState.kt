@@ -80,7 +80,7 @@ data class HistoryUiState(
     val cacheNotice: String = "",
 )
 
-data class UploadProgress(val sentBytes: Long, val totalBytes: Long) {
+data class UploadProgress(val sentBytes: Long, val totalBytes: Long, val averageBytesPerSecond: Long? = null) {
     val fraction: Float get() = if (totalBytes <= 0) 0f else
         (sentBytes.coerceIn(0, totalBytes).toDouble() / totalBytes).toFloat()
 }

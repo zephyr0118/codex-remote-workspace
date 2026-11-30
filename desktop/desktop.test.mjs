@@ -635,6 +635,17 @@ test("explicit replay watermarks distinguish paginated, unavailable and finished
   } finally { bridge.controller.close(); }
 });
 
+test("desktop replay response matches the versioned Android contract fixture", async () => {
+  const { request, page } = JSON.parse(await readFile(new URL("../tests/contracts/sync-window-v1.json", import.meta.url), "utf8"));
+  const bridge = fixture();
+  try {
+    const { epoch } = (await bridge.request("remote/status")).result;
+    for (const row of page.events) bridge.controller.desktopOutput({ method: row.method, params: row.params });
+    const actual = (await bridge.request("remote/sync", { ...request, epoch })).result;
+    assert.deepEqual({ ...actual, epoch: page.epoch, events: actual.events.map((row) => ({ ...row, epoch: page.epoch })) }, page);
+  } finally { bridge.controller.close(); }
+});
+
 test("an in-flight read cannot return data after a desktop account switch", async () => {
   let switched = false;
   const bridge = fixture({ beforeNativeReply(frame) {
@@ -644,8 +655,10 @@ test("an in-flight read cannot return data after a desktop account switch", asyn
   } });
   try {
     const threadId = randomUUID();
+    const { epoch } = (await bridge.request("remote/status")).result;
     assert.equal((await bridge.request("thread/read", { threadId })).code, "OPERATION_SCOPE_CHANGED");
     assert.equal(switched, true);
+    assert.equal((await bridge.request("thread/read", { threadId }, epoch)).code, "OPERATION_SCOPE_CHANGED");
     assert.equal((await bridge.request("thread/read", { threadId })).ok, true);
   } finally { bridge.controller.close(); }
 });

@@ -119,6 +119,7 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
     var scale by rememberSaveable { mutableFloatStateOf(1f) }
     var selected by rememberSaveable { mutableStateOf(0) }
     val matches by produceState(emptyList(), lines, query) {
+        if (query.isNotBlank()) delay(160)
         value = withContext(Dispatchers.Default) {
             if (query.isBlank()) emptyList() else lines.indices.filter { lines[it].text.contains(query, ignoreCase = true) }
         }
@@ -144,6 +145,9 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                     TextButton(onClick = { scale = (scale - .1f).coerceAtLeast(.8f) }) { Text("缩小") }
                     TextButton(onClick = { scale = (scale + .1f).coerceAtMost(1.8f) }) { Text("放大") }
+                    if (query.isBlank() && lines.size > 100) {
+                        TextButton(onClick = { scope.launch { list.scrollToItem(lines.lastIndex) } }) { Text("末行") }
+                    }
                     if (query.isNotBlank()) {
                         Text(if (matches.isEmpty()) "无匹配" else "${selected + 1} / ${matches.size}", Modifier.weight(1f),
                             style = CodexTypography.captionMeta, color = colors.textSecondary)

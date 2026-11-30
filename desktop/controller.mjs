@@ -467,7 +467,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
     const reject = (code, error) => reply({ type: "result", id, ok: false, code, error });
     const mutate = !readOnly.has(method);
     const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
-    if (mutate && command.epoch !== epoch) {
+    const scopedRead = typeof command.epoch === "string" && command.epoch.length > 0 &&
+      method !== "remote/status" && method !== "remote/sync" && method !== "remote/operation/status";
+    if ((mutate || scopedRead) && command.epoch !== epoch) {
       reject("OPERATION_SCOPE_CHANGED", "电脑已重新连接。请刷新原会话并核对之前的操作");
       return;
     }

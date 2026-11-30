@@ -32,6 +32,8 @@
 支持分块图片预览时，`remote/status.methods` 声明 `remote/image/info` 和 `remote/image/chunk`。先用 `{threadId,turnId,itemId}` 调用 `remote/image/info`，读取 `name`、`mime`、`bytes`、`revision` 和 `chunkBytes`。再逐块传入同一组 ID、`revision` 和 `offset` 调用 `remote/image/chunk`，按返回的 `offset` 和 Base64 `data` 组装图片。上限为 2 MiB，文件变化后需要重新获取元数据。仍使用 `remote/image/read` 的客户端继续使用原有的单次预览接口。
 ## V3 操作回执与信任边界补充
 
+桌面账号明确变化时，桥接新建 epoch、清除旧回执窗口和待审批数据。状态返回可选的 `accountChanged` 标志，旧客户端仍遵循 epoch 变化的同步规则。项目文件分页可请求 `includeRevision`，下一页携带同一 `revision`，桌面检测到内容更新后要求刷新。
+
 新版桥接在 `remote/status.methods` 声明 `remote/operation/status`。请求含 `operationId` 和 `operationEpoch`。可能返回 `missing`、`pending`、`accepted`、`rejected`、`unknown` 或 `differentEpoch`。仍在回执缓存中的成功结果可能附带 `receipt`。桥接按同一 epoch、账户和规范化请求指纹保护副作用。同一编号携带不同输入会被拒绝。应用应在传输前持久化操作编号，并在结果未知时核对权威回执。跨 epoch 禁止自动重放。
 
 事件同步的 `complete` 在旧客户端仍表示回放窗口可用。新版可以发送 `through` 固定目标序号，并用返回的 `windowAvailable`、`target`、`nextAfter`、`hasMore` 和 `fullResyncRequired` 判断是否完成。客户端校验序号连续性。窗口过期时，重新取得目录、待处理请求和底部水位，然后按会话补读历史。

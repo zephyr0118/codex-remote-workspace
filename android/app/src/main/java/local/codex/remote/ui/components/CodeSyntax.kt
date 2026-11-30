@@ -8,16 +8,21 @@ internal data class CodeLine(val text: String, val spans: List<CodeSpan>)
 internal class CodeSyntax {
     private var language = ""
     private var lines = emptyList<CodeLine>()
+    private var highlighted = true
 
     @Synchronized
     fun update(code: String, name: String): List<CodeLine> {
         val nextLanguage = name.lowercase(java.util.Locale.ROOT)
-        val old = if (language == nextLanguage) lines else emptyList()
         val input = code.lineSequence().toList()
+        val highlight = input.size <= 5_000 && code.length <= 180_000
+        val old = if (language == nextLanguage && highlighted == highlight) lines else emptyList()
         var stable = 0
         while (stable < minOf(input.size, old.size) && old[stable].text == input[stable]) stable++
-        lines = old.take(stable) + input.drop(stable).map { classifyCode(it, nextLanguage) }
+        lines = old.take(stable) + input.drop(stable).map {
+            if (highlight && it.length <= 4_096) classifyCode(it, nextLanguage) else CodeLine(it, emptyList())
+        }
         language = nextLanguage
+        highlighted = highlight
         return lines
     }
 }

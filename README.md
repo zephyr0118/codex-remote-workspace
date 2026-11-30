@@ -14,6 +14,8 @@
 
 通过 USB 或 Android 模拟器试用独立预览，见 [Android 改造和本机复现](docs/mobile-overhaul.md)。
 
+V3 的逐项状态、实际回归和测试包安装说明见 [V3 整改清单](docs/V3_IMPLEMENTATION_TRACKER.md)、[测试报告](docs/V3_TEST_REPORT.md)和 [V3 变更与测试安装](docs/V3_CHANGELOG_AND_UPGRADE.md)。
+
 ## 从源码部署
 
 克隆本仓库，在 Windows 上用 PowerShell 7 进入仓库根目录。准备 Go 1.26、Node.js 22 或更高版本和 Microsoft Store 版 Codex。使用公网中转时准备有效的 HTTPS 地址，将下面的 `remote.example.com` 换成自己的域名。局域网和 Tailscale 部署可使用私网 `ws://` 地址，见 [局域网连接步骤](docs/user-guide.md#1-确认服务地址)。

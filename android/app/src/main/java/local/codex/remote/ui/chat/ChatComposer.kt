@@ -238,7 +238,7 @@ internal fun ChatComposer(
                 }
             }
             ComposerTransfer(composer, actions.onCancelUpload)
-            val feedback = error.ifBlank { reason }
+            val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason }
             if (feedback.isNotBlank()) Text(feedback,
                 Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
                     .semantics { liveRegion = LiveRegionMode.Polite },
@@ -407,7 +407,8 @@ private fun ComposerTransfer(composer: ComposerUiState, onCancel: () -> Unit) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (progress == null) "正在准备附件…" else
-                        "正在上传 " + chatAttachmentSize(progress.sentBytes) + " / " + chatAttachmentSize(progress.totalBytes),
+                        "正在上传 " + chatAttachmentSize(progress.sentBytes) + " / " + chatAttachmentSize(progress.totalBytes) +
+                            (progress.averageBytesPerSecond?.let { " · 平均 " + chatAttachmentSize(it) + "/秒" }.orEmpty()),
                     modifier = Modifier.weight(1f).semantics { contentDescription = "附件传输进度" },
                     style = CodexTypography.captionMeta, color = colors.textSecondary,
                 )

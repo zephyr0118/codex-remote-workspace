@@ -57,6 +57,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private boolean defaultWifi;
     private ConnectionConfig config;
     private boolean directoryLimited;
+    private int sidebarCacheOwner;
     private EncryptedCache encryptedCache;
     private String homeError = "";
     private String sidebarError = "";
@@ -195,6 +196,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     private void clearCachedState() {
+        sidebarCacheOwner++;
         threads.clear();
         cachedThreads.clear();
         projects.clear();
@@ -310,6 +312,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         String current = Json.string(result, "epoch");
         if (!epoch.equals(current)) {
             if (result.optBoolean("accountChanged")) {
+                sidebarCacheOwner++;
+                loadingSidebarCache = false;
                 threads.clear();
                 cachedThreads.clear();
                 projects.clear();
@@ -632,9 +636,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         }
         EncryptedCache cache = encryptedCache;
         if (cache == null) return;
+        int owner = sidebarCacheOwner;
         loadingSidebarCache = true;
         cache.read(SIDEBAR_CACHE, data -> {
-            if (encryptedCache != cache) return;
+            if (encryptedCache != cache || owner != sidebarCacheOwner) return;
             loadingSidebarCache = false;
             if (data != null && data.optInt("version") == 1 && desktopSidebar == null) {
                 try {
