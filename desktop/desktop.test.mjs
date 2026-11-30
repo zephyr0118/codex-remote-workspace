@@ -806,9 +806,16 @@ test("chunked documents are scoped, resumed safely, consumed once and saved byte
   const request = (method, params, id) => bridge.request(method, params, epoch, id);
   const bytes = randomBytes(780_123);
   const name = "月度 报表.TXT";
-  const start = await request("remote/attachment/start", { threadId, name, bytes: bytes.length });
+  const uploadKey = randomUUID();
+  const spec = { threadId, name, bytes: bytes.length, uploadId: uploadKey };
+  const start = await request("remote/attachment/start", spec);
   assert(start.ok, start.error);
   const { uploadId } = start.result;
+  assert.equal(uploadId, uploadKey);
+  assert.deepEqual((await request("remote/attachment/start", spec)).result, { uploadId });
+  assert.equal((await request("remote/attachment/start", { ...spec, name: "其他.txt" })).ok, false);
+  const received = () => request("remote/attachment/status", { uploadId });
+  assert.deepEqual((await received()).result, { received: 0 });
   const chunk = (offset, bytes) => request("remote/attachment/chunk", { uploadId, offset, data: bytes.toString("base64") });
   const reference = { type: "file", name, uploadId };
   const send = (target, input, id) => request("turn/start", { threadId: target, input }, id);
@@ -819,6 +826,7 @@ test("chunked documents are scoped, resumed safely, consumed once and saved byte
     const part = bytes.subarray(offset, offset + uploadChunkBytes);
     assert.deepEqual((await chunk(offset, part)).result, { received: offset + part.length });
     if (offset === 0) {
+      assert.deepEqual((await received()).result, { received: part.length });
       assert.deepEqual((await chunk(offset, part)).result, { received: part.length });
       assert.equal((await chunk(offset, Buffer.from("different"))).ok, false);
     }
@@ -831,6 +839,7 @@ test("chunked documents are scoped, resumed safely, consumed once and saved byte
   const result = await send(threadId, [reference], commandId);
   assert(result.ok, result.error);
   assert.deepEqual((await send(threadId, [reference], commandId)), result);
+  assert.equal((await received()).ok, false);
   assert.equal((await send(threadId, [reference])).ok, false);
   const path = join(folder, ".codex-remote-attachments", `${commandId}-月度_报表.txt`);
   assert.deepEqual(await readFile(path), bytes);

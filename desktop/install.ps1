@@ -1,11 +1,40 @@
+[CmdletBinding(DefaultParameterSetName = 'Install')]
 param(
-    [Parameter(Mandatory)][string]$ConfigFile,
-    [switch]$ChainPrevious,
-    [string]$NodePath
+    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$ConfigFile,
+    [Parameter(ParameterSetName = 'Install')][switch]$ChainPrevious,
+    [Parameter(ParameterSetName = 'Install')][string]$NodePath,
+    [Parameter(Mandatory, ParameterSetName = 'Update')][switch]$UpdateOnly
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
 $bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
+if ($UpdateOnly) {
+    if (!(Test-Path -LiteralPath (Join-Path $destination 'desktop-pairing.json') -PathType Leaf)) {
+        throw 'The existing Windows bridge pairing could not be found.'
+    }
+    $modules = $bundle | Where-Object { $_ -like '*.mjs' }
+    foreach ($name in $modules) {
+        if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
+            throw "The Windows release is missing $name."
+        }
+    }
+    foreach ($name in $modules) {
+        $source = Join-Path $PSScriptRoot $name
+        $target = Join-Path $destination $name
+        $staged = Join-Path $destination ('.update-' + [Guid]::NewGuid().ToString('N'))
+        $backup = $staged + '.previous'
+        try {
+            Copy-Item -LiteralPath $source -Destination $staged
+            if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
+            else { [IO.File]::Move($staged, $target) }
+        } finally {
+            foreach ($path in $staged, $backup) {
+                if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+            }
+        }
+    }
+    return
+}
 foreach ($name in $bundle) {
     if ($name -eq 'codex-remote-launcher.exe') { continue }
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "The Windows release is missing $name." }

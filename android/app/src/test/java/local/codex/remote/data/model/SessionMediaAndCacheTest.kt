@@ -13,6 +13,15 @@ import org.junit.Test
 import java.io.File
 
 class SessionMediaAndCacheTest {
+    @Test fun imagesChosenAlongsideDocumentsRemainVisualInputs() {
+        assertTrue(visualAttachment("IMAGE/JPEG", false))
+        assertTrue(visualAttachment("image/png; source=cloud", false))
+        assertTrue(visualAttachment("image/webp", false))
+        assertTrue(visualAttachment("", true))
+        assertFalse(visualAttachment("image/svg+xml", false))
+        assertFalse(visualAttachment("application/pdf", false))
+    }
+
     @Test fun uploadLimitsAreNegotiatedBeforeAllowingLargeFileSnapshots() {
         val features = Json.of("documentAttachments", Json.of("multiple", true, "maxCount", 40,
             "maxBytes", 389_120, "maxCombinedBytes", 409_600, "uploadMaxBytes", 70 * 1024 * 1024,

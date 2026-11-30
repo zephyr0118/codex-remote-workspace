@@ -38,7 +38,7 @@ export const attachmentUploadLimits = Object.freeze({
   uploadChunkBytes: 256 * 1024,
 });
 export const attachmentUploadMethods = [
-  "remote/attachment/start", "remote/attachment/chunk", "remote/attachment/cancel",
+  "remote/attachment/start", "remote/attachment/chunk", "remote/attachment/status", "remote/attachment/cancel",
 ];
 const uploadIdleMs = 10 * 60 * 1000;
 const uploadSlots = 12;
@@ -211,15 +211,25 @@ export function createAttachmentUploads() {
   }
 
   async function start(raw, rpc) {
-    const { threadId, bytes: size } = select(raw, {
+    const { threadId, bytes: size, uploadId = randomUUID() } = select(raw, {
       threadId: id,
       bytes: (value) => Number.isInteger(value) && value > 0 && value <= attachmentUploadLimits.uploadMaxBytes,
+      uploadId: id,
     }, ["threadId", "bytes"]);
     const { originalName } = documentName(raw.name);
+    const previous = stages.get(uploadId);
+    if (previous) {
+      active(previous);
+      if (previous.threadId !== threadId || previous.originalName !== originalName || previous.size !== size) {
+        throw new Error("上传编号与原附件不匹配");
+      }
+      if (previous.operation === "start") throw new Error("电脑正在准备附件上传，请稍后重试");
+      previous.touched = Date.now();
+      return { uploadId };
+    }
     if (closed || stages.size >= uploadSlots || reserved + size > attachmentUploadLimits.uploadMaxTotalBytes) {
       throw new Error("待发送的附件过多，请先发送或移除已选附件");
     }
-    const uploadId = randomUUID();
     const stage = { uploadId, threadId, originalName, size, received: 0, operation: "start" };
     stages.set(uploadId, stage);
     reserved += size;
@@ -282,6 +292,13 @@ export function createAttachmentUploads() {
     return { cancelled: true };
   }
 
+  function status(raw) {
+    const stage = get(raw.uploadId);
+    if (stage.operation === "start") throw new Error("电脑正在准备附件上传，请稍后重试");
+    stage.touched = Date.now();
+    return { received: stage.received };
+  }
+
   function lease(documents, threadId, workspace, imageBytes) {
     const claimed = new Map();
     const ids = new Set();
@@ -330,7 +347,7 @@ export function createAttachmentUploads() {
   function dropUnsent() {
     for (const stage of stages.values()) if (stage.operation !== "send") void discard(stage);
   }
-  return { start, chunk, cancel, lease, reset, dropUnsent, close() { closed = true; reset(); } };
+  return { start, chunk, status, cancel, lease, reset, dropUnsent, close() { closed = true; reset(); } };
 }
 
 async function cleanupPrepared(folder, folderInfo, created) {

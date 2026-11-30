@@ -22,6 +22,11 @@ import java.util.UUID
 internal val uploadMethods = setOf("remote/attachment/start", "remote/attachment/chunk", "remote/attachment/cancel")
 internal const val inlinePhotoLimit = 320_000
 
+internal fun visualAttachment(mime: String, photos: Boolean): Boolean {
+    val type = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
+    return photos || (type.startsWith("image/") && type != "image/svg+xml")
+}
+
 internal fun attachmentLimits(features: JSONObject?, methods: Set<String>): AttachmentLimits {
     val documents = features?.optJSONObject("documentAttachments") ?: return AttachmentLimits()
     val inlineDocument = documents.optInt("maxBytes").coerceIn(0, 389_120)
@@ -87,14 +92,7 @@ internal class SessionAttachments(private val context: Context) {
             for ((index, uri) in uris.withIndex()) {
                 interrupted()
                 val mime = if (photos) "image/*" else context.contentResolver.getType(uri).orEmpty()
-                val inlineImage = when (mime) {
-                    "image/png" -> "png" !in limits.extensions
-                    "image/jpeg" -> "jpg" !in limits.extensions && "jpeg" !in limits.extensions
-                    "image/webp" -> "webp" !in limits.extensions
-                    "image/svg+xml" -> false
-                    else -> mime.startsWith("image/")
-                }
-                if (inlineImage) {
+                if (visualAttachment(mime, photos)) {
                     images++
                 } else {
                     val staged = limits.chunkBytes > 0

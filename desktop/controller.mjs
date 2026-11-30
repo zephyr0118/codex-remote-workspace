@@ -24,7 +24,7 @@ const readOnly = new Set([
   "remote/status", "remote/sync", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
   "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
-  "remote/image/chunk", "remote/sidebar/get", workspaceList, ...projectFileMethods,
+  "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
 ]);
 
 const sidebarEvents = new Set([
@@ -49,7 +49,7 @@ const activityBudget = 2_000_000;
 const eventLimit = 3000;
 const sidebarTtl = 30_000;
 const sidebarHistoryLimit = 4;
-const offlineUploadGrace = 45_000;
+const offlineUploadGrace = 75_000;
 const rpcId = (id) => `${typeof id}:${id}`;
 const short = (text, limit) => typeof text === "string" ? text.slice(0, limit) : "";
 const definedId = (id) => typeof id === "string" || typeof id === "number";
@@ -416,6 +416,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (method === "remote/attachment/start") return uploads.start(params, rpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
+    if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
     const result = await execute(method, params, id, rpc, uploads);
     if (catalogMutations.has(method)) invalidateSidebar(true);

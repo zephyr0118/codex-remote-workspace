@@ -19,12 +19,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.AttachmentTransfer
 import local.codex.remote.ConversationQuestions
 import local.codex.remote.DesktopImageDownload
@@ -127,7 +129,8 @@ class ChatViewModel(
                 Triple(connection, status, capabilities)
             }.collect { (connection, status, capabilities) ->
                 val previous = uiState.value
-                val pairingReset = (previous.connection.endpoint != null && connection.endpoint != previous.connection.endpoint) ||
+                val pairingReset = (previous.connection.profileId.isNotEmpty() && connection.profileId != previous.connection.profileId) ||
+                    (previous.connection.endpoint != null && connection.endpoint != previous.connection.endpoint) ||
                     (epoch.isNotEmpty() && status.epoch.isEmpty())
                 if (pairingReset) resetSession()
                 if (epoch != status.epoch) {
@@ -770,7 +773,10 @@ class ChatViewModel(
         }
         val clientId = UUID.randomUUID().toString()
         val requestEpoch = repository.synchronization.value.epoch
-        val wire = epochCallbacks(requestEpoch)
+        val requestProfile = repository.connection.value.profileId
+        val wire = epochCallbacks(requestEpoch, requestProfile)
+        val resumable = supports("remote/attachment/status")
+        val attachmentChunk = if (repository.connection.value.lanMode) limits.chunkBytes else minOf(limits.chunkBytes, 64 * 1024)
         editComposer { it.copy(sending = true) }
         mutableState.update { it.copy(answeringQuestion = question, actionError = "") }
         val requestGeneration = generation
@@ -778,8 +784,8 @@ class ChatViewModel(
             var ids = emptyList<String>()
             var consumed = false
             try {
-                if (staged.isNotEmpty()) ids = upload(staged, limits.chunkBytes, wire)
-                if (closed || requestGeneration != generation || requestEpoch != repository.synchronization.value.epoch ||
+                if (staged.isNotEmpty()) ids = upload(staged, attachmentChunk, resumable, wire)
+                if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile) ||
                     (mode == SendMode.START && turnIsActive()) || (mode == SendMode.STEER && active != timeline.activeTurn()) ||
                     (mode == SendMode.QUEUE && !turnIsActive())) {
                     throw RemoteException("上传期间会话状态发生变化，请重新选择发送方式。")
@@ -799,7 +805,16 @@ class ChatViewModel(
                 setUploadProgress(null)
                 val revision = timeline.revision()
                 if (mode == SendMode.START) mutableState.update { it.copy(responseStartedAt = SystemClock.elapsedRealtime()) }
-                val response = repository.call(method, args)
+                val response = try { repository.call(method, args) }
+                catch (failure: RemoteException) {
+                    if (selected.isEmpty() || mode == SendMode.QUEUE || !AttachmentTransfer.isTemporaryFailure(failure.message)) throw failure
+                    // Retrying the original turn ID reuses the desktop's recorded result if the reply was lost.
+                    if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile)) throw failure
+                    if (failure.message.orEmpty().startsWith("电脑回复超时")) repository.reconnect()
+                    val synchronized = withTimeoutOrNull(20_000) { repository.synchronization.first { it.ready } }
+                    if (synchronized == null || closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile)) throw failure
+                    repository.call(method, args)
+                }
                 consumed = true
                 if (requestGeneration != generation) return@launch
                 if (mode == SendMode.QUEUE) refreshQueue() else {
@@ -834,19 +849,25 @@ class ChatViewModel(
         }
     }
 
-    private fun epochCallbacks(expectedEpoch: String) = AttachmentTransfer.Call { method, args, callback ->
-        val state = repository.synchronization.value
-        if (state.ready && expectedEpoch == state.epoch) repository.link.call(method, args, callback)
-        else callback.done(null, "桌面连接已更新，请重试。")
+    private fun sameUploadPeer(epoch: String, profile: String): Boolean =
+        epoch == repository.synchronization.value.epoch && profile == repository.connection.value.profileId
+
+    private fun epochCallbacks(expectedEpoch: String, expectedProfile: String = repository.connection.value.profileId) =
+        AttachmentTransfer.Call { method, args, callback ->
+        when {
+            !sameUploadPeer(expectedEpoch, expectedProfile) -> callback.done(null, "桌面连接已更新，请重试。")
+            !repository.synchronization.value.ready -> callback.done(null, "连接尚未就绪，正在等待电脑重连。")
+            else -> repository.link.call(method, args, callback)
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun upload(parts: List<AttachmentTransfer.Part>, chunk: Int, wire: AttachmentTransfer.Call): List<String> =
+    private suspend fun upload(parts: List<AttachmentTransfer.Part>, chunk: Int, resumable: Boolean, wire: AttachmentTransfer.Call): List<String> =
         suspendCancellableCoroutine { continuation ->
             val owner = generation
             val total = parts.sumOf { it.bytes().toLong() }
             setUploadProgress(UploadProgress(0, total))
-            val transfer = AttachmentTransfer(main, wire, threadId, parts, chunk, object : AttachmentTransfer.Listener {
+            val transfer = AttachmentTransfer(main, wire, threadId, parts, chunk, resumable, object : AttachmentTransfer.Listener {
                 override fun progress(sent: Int, totalBytes: Int) {
                     if (!closed && owner == generation) setUploadProgress(UploadProgress(sent.toLong(), totalBytes.toLong()))
                 }

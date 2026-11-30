@@ -79,8 +79,15 @@ try {
     $cpu = Get-WindowsCpu
     $final = Join-Path $env:LOCALAPPDATA 'CodexRemotePairing'
     $installedProfile = Join-Path $final 'pairing-phone.json'
+    $currentBridge = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge\desktop-pairing.json'
+    if (Test-Path -LiteralPath $currentBridge -PathType Leaf) {
+        & (Join-Path $PSScriptRoot 'install.ps1') -UpdateOnly
+        Write-Host '桥接已更新，继续用原配对。等当前工作结束后，完整退出 Codex，再从原图标打开。' -ForegroundColor Green
+        return
+    }
     if (Test-Path -LiteralPath $installedProfile -PathType Leaf) {
-        Write-Host '本机已有配对，下面显示本机原二维码。'
+        & (Join-Path $PSScriptRoot 'install.ps1') -ConfigFile (Join-Path $final 'pairing-desktop.json') -NodePath (Get-BridgeNode $cpu)
+        Write-Host '桥接已使用本机原配对恢复。'
         Install-QrShortcut $cpu $installedProfile
         return
     }

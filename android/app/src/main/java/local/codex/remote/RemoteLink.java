@@ -401,16 +401,20 @@ public final class RemoteLink {
             complete.done(null, "这条消息正在等待电脑确认。");
             return;
         }
+        WebSocket target = socket;
         Runnable expiry = () -> {
             Pending expired = pending.remove(id);
-            if (expired != null) expired.callback.done(null, "电脑回复超时。请先核对是否已执行。");
+            if (expired == null) return;
+            expired.callback.done(null, "电脑回复超时。请先核对是否已执行。");
+            // A receipt or idempotent reservation timing out indicates that the upload link has stalled.
+            if (target == socket && ("remote/attachment/status".equals(method) ||
+                ("remote/attachment/start".equals(method) && params.has("uploadId")))) forceReconnect();
         };
         JSONObject plain = Json.of("id", id, "method", method, "params", params, "acceptCompression", "gzip");
         if (epoch != null) {
             try { plain.put("epoch", epoch); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
-        WebSocket target = socket;
         SecretKeySpec key = config.wireKey;
         boolean compress = gzip;
         Pending operation = new Pending(complete, expiry, method);
@@ -418,6 +422,7 @@ public final class RemoteLink {
         // The bridge grants bulk reads 25 seconds. Leave time for the encrypted round trip as well.
         long timeout = switch (method) {
             case "thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get" -> 32_000;
+            case "remote/attachment/chunk", "remote/attachment/status" -> 8_000;
             default -> 18_000;
         };
         main.postDelayed(expiry, timeout);
