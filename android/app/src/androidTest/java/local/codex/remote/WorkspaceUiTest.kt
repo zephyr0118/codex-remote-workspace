@@ -128,6 +128,8 @@ class WorkspaceUiTest {
         enterFixturePrompt("preview-format-stop")
         await("停止当前执行")
         tap("停止当前执行")
+        await("停止这一轮")
+        tap("停止")
         await("已停止", exact = false)
         capture("stopped-stream")
     }

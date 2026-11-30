@@ -228,6 +228,7 @@ fun ChatMessageList(
     var jumpRequested by remember { mutableStateOf(false) }
     var readingAnchor by remember { mutableStateOf<ReadingAnchor?>(null) }
     var observedHistoryLoad by remember { mutableStateOf(false) }
+    var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
     val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
         thinking, replyMark))
@@ -317,6 +318,9 @@ fun ChatMessageList(
             if (index >= 0) list.requestScrollToItem(index + historyOffset, anchor.scrollOffset)
         }
     }
+    LaunchedEffect(state.history.loading, pulledToRefresh) {
+        if (!state.history.loading) pulledToRefresh = false
+    }
     LaunchedEffect(focusRowId, entries, listItems, historyOffset) {
         if (focusRowId != null) {
             val target = entries.firstOrNull { entry ->
@@ -340,8 +344,9 @@ fun ChatMessageList(
     }
 
     Box(modifier.fillMaxSize()) {
-        PullToRefreshBox(isRefreshing = state.history.loading && state.history.loaded,
+        PullToRefreshBox(isRefreshing = pulledToRefresh && state.history.loading && state.history.loaded,
             onRefresh = {
+                pulledToRefresh = true
                 if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(userScroll),
