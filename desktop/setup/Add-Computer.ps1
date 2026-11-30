@@ -32,18 +32,19 @@ function Get-BridgeNode([string]$Cpu) {
         return $nodeFile
     }
     [void][IO.Directory]::CreateDirectory($folder)
-    $stage = Join-Path $folder ('.node-' + [Guid]::NewGuid().ToString('N') + '.exe')
-    Write-Host '首次安装正在下载官方 Node.js，请稍等。'
-    try {
-        Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 240 -Uri "https://nodejs.org/dist/v$version/win-$Cpu/node.exe" -OutFile $stage
-        if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $pin) {
-            throw 'Node.js 运行时的校验值不匹配。'
-        }
-        Move-Item -LiteralPath $stage -Destination $nodeFile -Force
-        return $nodeFile
-    } finally {
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
+    $stage = Join-Path $folder 'node.download'
+    Write-Host '首次安装正在下载约 90 MB 的官方 Node.js，中断后可重新运行接着下载。'
+    if (!(Test-Path -LiteralPath $stage -PathType Leaf) -or (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $pin) {
+        $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+        & $curl --fail --proto '=https' --connect-timeout 20 --max-time 900 --continue-at '-' --output $stage "https://nodejs.org/dist/v$version/win-$Cpu/node.exe"
+        if ($LASTEXITCODE) { throw '下载运行时中断。请检查网络后重新双击安装，会继续下载。' }
     }
+    if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $pin) {
+        Remove-Item -LiteralPath $stage -Force
+        throw 'Node.js 运行时的校验值不匹配。请重新双击安装以获取一份新文件。'
+    }
+    Move-Item -LiteralPath $stage -Destination $nodeFile -Force
+    return $nodeFile
 }
 
 function Install-QrShortcut([string]$Cpu, [string]$Profile) {
