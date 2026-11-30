@@ -1,0 +1,49 @@
+const fence = "```";
+
+const whitespace = [
+  "空格验收：中文 API  beta \n  joins  here  \nexplicit break",
+  "slash line\\\nnext line",
+  "> 第一段引用\n> 接续行\n>\n> 第二段引用",
+  "非断行空格 left\u00a0right，中文全角空格 left\u3000right 和 emoji 🙂。",
+  "WHITESPACE-QA-END",
+].join("\n\n");
+
+const rich = [
+  "富文本验收\n=====",
+  "行内 **粗体**、*斜体*、~~删除~~、`src/Demo.kt:1`。",
+  "- [x] 父任务\n  续行合并\n  - [ ] 子任务\n- 收尾任务",
+  "  " + fence + "kotlin\n    val first = 1\n\n    val last = 2\n  " + fence,
+  "| Key | Value |\n| --- | ---: |\n| first |\n| second | `a|b` | excess |\n| third | line<br/>two |",
+  "RICH-QA-END",
+].join("\n\n");
+
+const table = [
+  "| ID | Status | Detail |",
+  "| --- | :---: | --- |",
+  ...Array.from({ length: 22 }, (_, index) =>
+    `| QA-ROW-${index + 1} | ok | item-${index + 1} |`),
+  "",
+  "TABLE-QA-END",
+].join("\n");
+
+const examples = new Map([
+  ["preview-format-whitespace", { text: whitespace, intervalMs: 38 }],
+  ["preview-format-rich", { text: rich, intervalMs: 30 }],
+  ["preview-format-table", { text: table, intervalMs: 20 }],
+  ["preview-format-stop", { text: "STOP-QA-START\n\n" + "可中断的长回复。\n\n".repeat(200), intervalMs: 500 }],
+]);
+
+export function mobileChatFixture(prompt) {
+  const example = examples.get(prompt);
+  if (!example) return undefined;
+  const points = [...example.text];
+  const chunks = [];
+  // Cut across words, whitespace, and Markdown delimiters on purpose.
+  const sizes = [7, 1, 3, 11, 5, 2];
+  for (let offset = 0, index = 0; offset < points.length; index++) {
+    const width = sizes[index % sizes.length];
+    chunks.push(points.slice(offset, offset + width).join(""));
+    offset += width;
+  }
+  return { chunks, intervalMs: example.intervalMs };
+}

@@ -62,6 +62,8 @@ import local.codex.remote.data.model.discardSnapshots
 import local.codex.remote.data.model.sessionTextInput
 import local.codex.remote.data.model.sessionTurnInput
 import local.codex.remote.data.model.composerSnapshot
+import local.codex.remote.data.model.composerMessage
+import local.codex.remote.data.model.composerQuote
 import local.codex.remote.data.model.restoreComposer
 import local.codex.remote.data.remote.RemoteEvent
 import local.codex.remote.data.remote.ControlEvent
@@ -247,7 +249,7 @@ class ChatViewModel(
         }
     }
 
-    fun quote(text: String) { editComposer { it.copy(quote = text.trim().take(600)) } }
+    fun quote(text: String) { editComposer { it.copy(quote = composerQuote(text)) } }
     fun selectModel(model: String, effort: String, speed: ResponseSpeed = ResponseSpeed.DESKTOP) {
         editComposer { it.copy(model = model, effort = effort, speed = speed) }
     }
@@ -397,10 +399,7 @@ class ChatViewModel(
         val draft = uiState.value.composer
         val selected = prepared.toList()
         if (draft.validation.isNotEmpty() || draft.text.length > maxDraftCharacters || draft.text.isBlank() && selected.isEmpty()) return
-        val text = draft.text.trim()
-        val quoted = if (draft.quote.isBlank()) text else "> ${draft.quote.replace("\n", "\n> ")}" +
-            if (text.isEmpty()) "" else "\n\n$text"
-        dispatch(quoted, mode, draft, selected)
+        dispatch(composerMessage(draft), mode, draft, selected)
     }
 
     @JvmOverloads
@@ -781,7 +780,7 @@ class ChatViewModel(
 
     fun updateQueue(id: String, text: String) {
         if (text.isBlank() || text.length > 40_000 || uiState.value.queue.items.none { it.id == id && it.editable }) return
-        mutateQueue("thread/queue/update", id, Json.of("input", JSONArray().put(sessionTextInput(text.trim()))))
+        mutateQueue("thread/queue/update", id, Json.of("input", JSONArray().put(sessionTextInput(text))))
     }
 
     fun deleteQueue(id: String) = mutateQueue("thread/queue/delete", id)

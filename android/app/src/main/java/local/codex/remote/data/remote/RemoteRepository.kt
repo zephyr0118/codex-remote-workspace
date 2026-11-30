@@ -52,6 +52,9 @@ private val readMethods = setOf("model/list", "thread/list", "thread/read", "thr
 private val definiteFailures = setOf("NOT_SENT", "LOCAL_BUSY", "BRIDGE_BUSY", "INVALID_PARAMS")
 private const val operationStatus = "remote/operation/status"
 
+internal fun acceptsRemoteReply(expected: PeerScope, current: PeerScope, ready: Boolean, recordedWrite: Boolean): Boolean =
+    expected == current && (ready || recordedWrite)
+
 data class CatalogState(
     val snapshot: JsonSnapshot? = null,
     val projects: List<JsonSnapshot> = emptyList(),
@@ -401,7 +404,8 @@ class RemoteRepository private constructor(private val application: Context) : R
             }
             throw error
         }
-        if (scope != peerScope() || !syncState.value.ready) {
+        // An authenticated write receipt is still decisive during a refresh of the same peer.
+        if (!acceptsRemoteReply(scope, peerScope(), syncState.value.ready, method in recordedMethods)) {
             throw RemoteException("收到回执前电脑连接已变化。", "RESPONSE_SCOPE_CHANGED")
         }
         return result

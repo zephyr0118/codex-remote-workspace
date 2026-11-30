@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { mobileChatFixture } from "../tests/mobile-chat-fixtures.mjs";
 
 if (Number(process.versions.node.split(".")[0]) < 22) {
   throw new Error(`USB 预览需要 Node.js 22 或以上，当前运行的是 ${process.version}。`);
@@ -102,9 +103,10 @@ async function respond(req, res) {
   }
   const content = { type: "output_text", text: "", annotations: [] };
   const longReply = chatShowcase && prompt === "preview-markdown";
+  const renderFixture = chatShowcase ? mobileChatFixture(prompt) : undefined;
   const speedProbe = chatShowcase && prompt === "preview-speed";
   const patchSaved = patchApplied && (await readFile(join(sandboxProject, "src", "Demo.kt"), "utf8")).includes('"modern"');
-  const chunks = longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
+  const chunks = renderFixture?.chunks ?? (longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
     "检查 `src/Demo.kt:1` 的文件变更。\n\n",
     "补丁验收完成。",
   ] : ["示例补丁未写入，请检查测试环境的工作区权限。"]) : speedProbe ? [
@@ -113,12 +115,12 @@ async function respond(req, res) {
     "USB 预览已连通。\n\n",
     "这条消息经过本机 Codex App Server 和加密中转，正在流式显示。\n\n",
     "你可以返回导航，切换项目并继续会话。",
-  ];
+  ]);
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   send("response.created", { response });
   send("response.output_item.added", { output_index: 0, item });
   send("response.content_part.added", { output_index: 0, content_index: 0, item_id: item.id, part: content });
-  const interval = longReply ? 24 : 250;
+  const interval = renderFixture?.intervalMs ?? (longReply ? 24 : 250);
   const timers = chunks.map((delta, index) => setTimeout(() =>
     send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: item.id, delta }),
     interval * (index + 1)));

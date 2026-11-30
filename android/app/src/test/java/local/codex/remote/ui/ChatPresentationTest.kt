@@ -25,6 +25,7 @@ import local.codex.remote.ui.components.MarkdownInline
 import local.codex.remote.ui.components.StreamingMarkdownDocument
 import local.codex.remote.ui.components.TableAlignment
 import local.codex.remote.ui.components.inlineMarkdown
+import local.codex.remote.ui.components.asTsv
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -52,6 +53,56 @@ class ChatPresentationTest {
         assertEquals(listOf(TableAlignment.START, TableAlignment.END), table.alignment)
         assertEquals(listOf("`a|b`", "ok\\|yes"), table.rows.single())
         assertEquals(listOf(MarkdownInline.Plain("ok|yes")), inlineMarkdown(table.rows.single()[1]))
+    }
+
+    @Test fun `Markdown folds soft lines without changing internal spaces or explicit breaks`() {
+        val input = "中文 API  beta \n  joins  here  \nnext\\\nline\n\n第二段"
+        val blocks = StreamingMarkdownDocument().update(input)
+        assertEquals(2, blocks.size)
+        assertEquals(listOf(MarkdownInline.Plain("中文 API  beta joins  here\nnext\nline")),
+            inlineMarkdown((blocks.first() as MarkdownBlock.Paragraph).text))
+        assertEquals(listOf(MarkdownInline.Code("left  right")),
+            inlineMarkdown("` left\n right `"))
+        assertEquals(listOf(MarkdownInline.Plain("left right\u3000end")),
+            inlineMarkdown("left right\u3000end"))
+    }
+
+    @Test fun `a newline at the stream boundary is not a visible blank code line`() {
+        val parser = StreamingMarkdownDocument()
+        val prefix = "  ```text\r\n    first\r\n\r\n    last\r\n"
+        assertEquals(MarkdownBlock.Code("text", "  first\n\n  last", false), parser.update(prefix).single())
+        assertEquals(MarkdownBlock.Code("text", "  first\n\n  last", true), parser.update(prefix + "  ```\r\n").single())
+    }
+
+    @Test fun `ragged table rows stay in the table and leave following blocks intact`() {
+        val source = "| Key | Value |\n| --- | ---: |\n| first |\n| second | ok | extra |\n\nOutside"
+        val blocks = StreamingMarkdownDocument().update(source)
+        val table = blocks[0] as MarkdownBlock.Table
+        assertEquals(listOf(listOf("first", ""), listOf("second", "ok")), table.rows)
+        assertEquals(MarkdownBlock.Paragraph("Outside"), blocks[1])
+        val one = StreamingMarkdownDocument().update("| Key |\n| --- |\n| value |").single() as MarkdownBlock.Table
+        assertEquals(listOf(listOf("value")), one.rows)
+    }
+
+    @Test fun `setext and wrapped list items have the same final blocks across every stream split`() {
+        val source = "Title\n=====\n\n- first\n  continued\n  - nested\n- second"
+        val blocks = StreamingMarkdownDocument().update(source)
+        assertEquals(MarkdownBlock.Heading(1, "Title"), blocks[0])
+        val entries = (blocks[1] as MarkdownBlock.ListItems).entries
+        assertEquals(listOf("first\ncontinued", "nested", "second"), entries.map { it.text })
+        assertEquals(listOf(0, 2, 0), entries.map { it.indentation })
+        for (end in 1..source.length) {
+            val parser = StreamingMarkdownDocument()
+            parser.update(source.take(end))
+            assertEquals("Split at $end", blocks, parser.update(source))
+        }
+    }
+
+    @Test fun `table copy produces visible cells and allows only the supported HTML break`() {
+        val source = "| Label | Result |\n| --- | --- |\n| **bold** | line<br />two |\n| `a|b` | ok\\|yes |"
+        val table = StreamingMarkdownDocument().update(source).single() as MarkdownBlock.Table
+        assertEquals("Label\tResult\nbold\tline two\na|b\tok|yes", table.asTsv())
+        assertEquals(listOf(MarkdownInline.Plain("one\ntwo<script>")), inlineMarkdown("one<BR>two<script>"))
     }
 
     @Test fun `partial inline emphasis and code retain content without exposing markers`() {
@@ -105,10 +156,10 @@ class ChatPresentationTest {
         fun items(active: String, docs: Map<String, PreparedReply>) =
             conversationListItems(conversationEntries(timeline.view().rows()), active, docs)
         delta(beginning)
-        assertEquals(listOf("message/reply", "message/reply/footer"), items("turn", emptyMap()).map { it.key })
+        assertEquals(listOf("message/reply"), items("turn", emptyMap()).map { it.key })
 
         val started = items("turn", mapOf("reply" to PreparedReply(beginning, parser.update(beginning))))
-        assertEquals(listOf("message/reply", "message/reply/markdown/1", "message/reply/footer"), started.map { it.key })
+        assertEquals(listOf("message/reply", "message/reply/markdown/1"), started.map { it.key })
         assertTrue((started[1] as ConversationListItem.Block).partial)
 
         delta(remainder)
@@ -190,9 +241,15 @@ class ChatPresentationTest {
             .put(Json.of("id", "short", "type", "agentMessage", "text", short, "seen", true, "settled", true))
             .put(Json.of("id", "long", "type", "agentMessage", "text", long, "seen", true, "settled", true))))
         val items = conversationListItems(conversationEntries(timeline.view().rows()), "", emptyMap())
-        assertTrue(items.first() is ConversationListItem.Original)
-        assertEquals(MarkdownRequest("long", long), (items[1] as ConversationListItem.AwaitingReply).request)
+        assertEquals(MarkdownRequest("short", short), (items.first() as ConversationListItem.AwaitingReply).request)
+        assertEquals(MarkdownRequest("long", long), (items[2] as ConversationListItem.AwaitingReply).request)
         assertEquals("message/long/footer", items.last().key)
+    }
+
+    @Test fun `a whitespace only streaming item does not insert transcript rows or actions`() {
+        val timeline = Timeline()
+        timeline.accept("item/agentMessage/delta", Json.of("turnId", "turn", "itemId", "empty", "delta", " \n "))
+        assertTrue(conversationListItems(conversationEntries(timeline.view().rows()), "turn", emptyMap()).isEmpty())
     }
 
     @Test fun `reply cache is bounded and only reparses the live suffix`() = runBlocking {

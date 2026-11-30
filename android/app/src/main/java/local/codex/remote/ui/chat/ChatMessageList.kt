@@ -173,7 +173,7 @@ fun ChatMessageList(
         }
         prepared
     }
-    val markdown = remember(state.threadId) { ReplyMarkdownCache() }
+    val markdown = remember(state.threadId, state.connection.profileId) { ReplyMarkdownCache() }
     val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
     val documents = markdown.documents
     val listItems = if (entries.size <= 256) remember(entries, state.activeTurn, documents) {
@@ -218,12 +218,19 @@ fun ChatMessageList(
     val thinking = state.responseStartedAt != null &&
         (state.activeTurn.isEmpty() || state.rows.none { it.turnId() == state.activeTurn &&
             it.type() == "agentMessage" && it.text().isNotBlank() })
+    val turnOutcome = if (state.activeTurn.isNotEmpty() || thinking) null else when (state.latestStatus) {
+        "interrupted", "cancelled" -> "本轮已停止"
+        "failed", "systemError" -> "本轮执行失败"
+        else -> null
+    }
     val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
     var seenReply by rememberSaveable(state.threadId) { mutableStateOf(replyMark) }
     var jumpRequested by remember { mutableStateOf(false) }
     var readingAnchor by remember { mutableStateOf<ReadingAnchor?>(null) }
     var observedHistoryLoad by remember { mutableStateOf(false) }
-    val tailRevision by rememberUpdatedState(Triple(listItems.size, thinking, replyMark))
+    val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
+    val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
+        thinking, replyMark))
     val renderedTailLength by rememberUpdatedState(documents[latestReply?.id()]?.source?.length)
     val userScroll = remember(list) {
         object : NestedScrollConnection {
@@ -283,7 +290,7 @@ fun ChatMessageList(
                 Triple(tailRevision, renderedTailLength, viewport.viewportEndOffset - viewport.viewportStartOffset)
             }.conflate().collect { (revision, _, _) ->
                 withFrameNanos { }
-                if (list.layoutInfo.totalItemsCount > 1) list.moveToEnd()
+                list.moveToEnd()
                 seenReply = revision.third
             }
         }
@@ -296,21 +303,21 @@ fun ChatMessageList(
     LaunchedEffect(jumpRequested) {
         if (jumpRequested) {
             val tail = list.layoutInfo.totalItemsCount - 1
-            if (tail > 0) list.animateScrollToItem(tail)
+            if (tail >= 0) list.animateScrollToItem(tail)
             following = true
             jumpRequested = false
         }
     }
-    LaunchedEffect(state.history.loading, listItems.size) {
+    LaunchedEffect(state.history.loading, listItems.size, historyOffset) {
         val anchor = readingAnchor ?: return@LaunchedEffect
         if (state.history.loading) observedHistoryLoad = true
         if (!state.history.loading && observedHistoryLoad) {
             readingAnchor = null
             val index = listItems.indexOfFirst { it.key == anchor.key }
-            if (index >= 0) list.requestScrollToItem(index + 1, anchor.scrollOffset)
+            if (index >= 0) list.requestScrollToItem(index + historyOffset, anchor.scrollOffset)
         }
     }
-    LaunchedEffect(focusRowId, entries, listItems) {
+    LaunchedEffect(focusRowId, entries, listItems, historyOffset) {
         if (focusRowId != null) {
             val target = entries.firstOrNull { entry ->
                 when (entry) {
@@ -322,7 +329,7 @@ fun ChatMessageList(
             if (itemIndex >= 0) {
                 following = false
                 focusedActivity = if (target is ConversationEntry.Group) focusRowId else null
-                list.scrollToItem(itemIndex + 1)
+                list.scrollToItem(itemIndex + historyOffset)
                 onFocusConsumed()
             }
         }
@@ -341,7 +348,7 @@ fun ChatMessageList(
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = CodexSpacing.comfortable),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
-                item(key = "chat-history") {
+                if (historyOffset != 0) item(key = "chat-history") {
                     EarlierMessages(state.history, actions.copy(onLoadEarlier = ::loadEarlier))
                 }
                 items(listItems, key = { it.key }, contentType = { it.contentType }) { item ->
@@ -390,6 +397,9 @@ fun ChatMessageList(
                 if (thinking) item("chat-thinking") {
                     val reasoning = state.rows.lastOrNull { it.turnId() == state.activeTurn && it.type() == "reasoning" }
                     ThinkingStatus(checkNotNull(state.responseStartedAt), reasoning?.text().orEmpty())
+                }
+                if (turnOutcome != null) item("chat-turn-outcome") {
+                    Text(turnOutcome, style = CodexTypography.captionMeta, color = colors.textSecondary)
                 }
             }
         }

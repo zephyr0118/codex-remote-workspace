@@ -73,11 +73,12 @@ fun ChatActivityList(
 ) {
     val activities = remember(state.rows) { state.rows.filterNot { it.isChatMessage() } }
     val list = rememberLazyListState()
-    LaunchedEffect(focusRowId, activities) {
+    val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
+    LaunchedEffect(focusRowId, activities, historyOffset) {
         if (focusRowId != null) {
             val target = activities.indexOfFirst { it.id() == focusRowId }
             if (target >= 0) {
-                list.scrollToItem(target + 1)
+                list.scrollToItem(target + historyOffset)
                 onFocusConsumed()
             }
         }
@@ -90,7 +91,7 @@ fun ChatActivityList(
     } else LazyColumn(state = list, modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
         verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-        item(key = "activity-history") { EarlierMessages(state.history, actions) }
+        if (historyOffset != 0) item(key = "activity-history") { EarlierMessages(state.history, actions) }
         items(activities, key = { it.id() }, contentType = { it.type() }) { row ->
             Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = CodexTheme.colors.surfaceBase,
                 border = BorderStroke(CodexSpacing.hairline, CodexTheme.colors.borderSubtle)) {
@@ -233,6 +234,9 @@ private fun LiveCommandOutput(output: String) {
     }
     TextButton(onClick = { follow = !follow }) { Text(if (follow) "暂停终端滚动" else "跟随终端输出") }
 }
+
+internal fun HistoryUiState.hasEarlierMessagesControl(): Boolean =
+    error.isNotEmpty() || loading && !loaded || canLoadEarlier
 
 @Composable
 internal fun EarlierMessages(history: HistoryUiState, actions: ChatMessageActions) {

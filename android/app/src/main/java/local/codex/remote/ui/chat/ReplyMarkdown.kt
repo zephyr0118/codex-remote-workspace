@@ -11,7 +11,6 @@ import local.codex.remote.Timeline
 import local.codex.remote.ui.components.MarkdownBlock
 import local.codex.remote.ui.components.StreamingMarkdownDocument
 
-private const val LongReplyLength = 1_500
 private const val CachedReplies = 16
 private const val CachedCharacters = 768_000
 
@@ -93,7 +92,7 @@ internal sealed interface ConversationListItem {
         override val contentType = "markdown-block"
     }
 
-    data class ReplyFooter(val row: Timeline.RenderRow, val streaming: Boolean) : ConversationListItem {
+    data class ReplyFooter(val row: Timeline.RenderRow) : ConversationListItem {
         override val key = "${replyAnchor(row.id())}/footer"
         override val contentType = "reply-footer"
     }
@@ -110,6 +109,9 @@ internal fun conversationListItems(
     val timezone = java.time.ZoneId.systemDefault()
     entries.forEach { entry ->
         val row = (entry as? ConversationEntry.Message)?.row
+        if (row?.type() == "agentMessage" && !row.questionFallback() && row.text().isBlank() && !row.hasReplyFooter()) {
+            return@forEach
+        }
         val timestamp = row?.startedAtMs() ?: 0L
         if (timestamp > 0) {
             if (shouldDisplayDateMarker(lastTimestamp, timestamp, timezone)) add(ConversationListItem.DateMarker(entry.key, timestamp))
@@ -121,8 +123,8 @@ internal fun conversationListItems(
         }
         val streaming = row.isStreamingReply(activeTurn)
         val prepared = documents[row.id()]
-        if (!streaming && prepared == null && (row.text().isBlank() || row.fromHistory() && row.text().length < LongReplyLength)) {
-            add(ConversationListItem.Original(entry))
+        if (row.text().isBlank()) {
+            if (row.hasReplyFooter()) add(ConversationListItem.ReplyFooter(row))
             return@forEach
         }
 
@@ -139,9 +141,12 @@ internal fun conversationListItems(
                     index == prepared.blocks.lastIndex && (streaming || prepared.source != row.text())))
             }
         }
-        add(ConversationListItem.ReplyFooter(row, streaming))
+        if (row.hasReplyFooter()) add(ConversationListItem.ReplyFooter(row))
     }
 }
+
+private fun Timeline.RenderRow.hasReplyFooter(): Boolean =
+    questions().isNotEmpty() || outputDeferred() || clipped() || settled() && text().isNotBlank()
 
 internal fun sharedMarkdownSelection(reply: PreparedReply): Boolean =
     reply.source.length <= 6_000 || (reply.source.length <= 36_000 && reply.blocks.size <= 12)

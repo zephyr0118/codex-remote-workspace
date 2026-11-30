@@ -42,6 +42,7 @@ internal class StreamingMarkdownDocument {
 
 private val fence = Regex("^ {0,3}(`{3,}|~{3,})(.*)$")
 private val heading = Regex("^ {0,3}(#{1,6})(?:[ \\t]+(.*)|$)")
+private val underlinedHeading = Regex("^ {0,3}(=+|-+)[ \\t]*$")
 private val list = Regex("^([ \\t]{0,16})([-*+]|[0-9]{1,9}[.)])[ \\t]+(.*)$")
 private val task = Regex("^\\[([ xX])]\\s+(.*)$")
 private val calloutMarker = Regex("""^\[!(NOTE|WARNING|TIP)](?:[ \t]+(.*))?$""", RegexOption.IGNORE_CASE)
@@ -82,7 +83,11 @@ private fun parseBlocks(source: String): ParsedMarkdown {
                 val start = ++i
                 while (i < lines.size && !closesFence(lines[i], marker)) i++
                 val closed = i < lines.size
-                val code = lines.subList(start, i).joinToString("\n")
+                val end = if (!closed && source.endsWith('\n')) i - 1 else i
+                val indentation = checkNotNull(opening.groups[1]).range.first
+                val code = lines.subList(start, end).joinToString("\n") { codeLine ->
+                    codeLine.drop(codeLine.take(indentation).takeWhile { it == ' ' }.length)
+                }
                 if (closed) i++
                 record(MarkdownBlock.Code(label, code, closed), complete = closed &&
                     (i < lines.size || source.endsWith('\n')))
@@ -101,8 +106,8 @@ private fun parseBlocks(source: String): ParsedMarkdown {
                 val rows = mutableListOf<List<String>>()
                 while (i < lines.size) {
                     val cells = tableCells(lines[i])
-                    if (cells.size != header.first.size) break
-                    rows += cells
+                    if (cells.isEmpty()) break
+                    rows += List(header.first.size) { cells.getOrElse(it) { "" } }
                     i++
                 }
                 record(MarkdownBlock.Table(header.first, header.second, rows))
@@ -128,10 +133,21 @@ private fun parseBlocks(source: String): ParsedMarkdown {
                     val indent = match.groupValues[1].replace("\t", "    ").length
                     val mark = match.groupValues[2]
                     val value = match.groupValues[3]
-                    val check = task.matchEntire(value).takeUnless { mark[0].isDigit() }
-                    items += MarkdownListItem(indent, if (mark[0].isDigit()) mark else "•",
-                        check?.groupValues?.get(2) ?: value, check?.groupValues?.get(1)?.equals("x", ignoreCase = true))
+                    val continuationIndent = checkNotNull(match.groups[3]).range.first
+                    val check = task.matchEntire(value)
                     i++
+                    val text = buildString {
+                        append(check?.groupValues?.get(2) ?: value)
+                        while (i < lines.size) {
+                            val line = lines[i]
+                            if (line.isBlank() || list.matches(line) || line.length <= continuationIndent ||
+                                !line.take(continuationIndent).all { it == ' ' || it == '\t' }) break
+                            append('\n').append(line.drop(continuationIndent))
+                            i++
+                        }
+                    }
+                    items += MarkdownListItem(indent, if (mark[0].isDigit()) mark else "•",
+                        text, check?.groupValues?.get(1)?.equals("x", ignoreCase = true))
                 }
                 record(MarkdownBlock.ListItems(items))
             }
@@ -139,8 +155,14 @@ private fun parseBlocks(source: String): ParsedMarkdown {
                 val first = i++
                 while (i < lines.size && !lines[i].isBlank() && !fence.matches(lines[i]) &&
                     !heading.matches(lines[i]) && !quote.matches(lines[i]) && !list.matches(lines[i]) &&
-                    !rule.matches(lines[i]) && tableHeader(lines, i) == null) i++
-                record(MarkdownBlock.Paragraph(lines.subList(first, i).joinToString("\n")))
+                    !underlinedHeading.matches(lines[i]) && !rule.matches(lines[i]) && tableHeader(lines, i) == null) i++
+                val text = lines.subList(first, i).joinToString("\n").trim(' ', '\t')
+                val underline = lines.getOrNull(i)?.let(underlinedHeading::matchEntire)
+                if (underline == null) record(MarkdownBlock.Paragraph(text))
+                else {
+                    i++
+                    record(MarkdownBlock.Heading(if (underline.groupValues[1][0] == '=') 1 else 2, text))
+                }
             }
         }
     }
@@ -156,7 +178,7 @@ private fun tableHeader(lines: List<String>, index: Int): Pair<List<String>, Lis
     if ('|' !in delimiter || '-' !in delimiter) return null
     val cells = tableCells(lines[index])
     val alignment = tableCells(delimiter)
-    if (cells.size < 2 || alignment.size != cells.size || !alignment.all(divider::matches)) return null
+    if (cells.size !in 1..48 || alignment.size != cells.size || !alignment.all(divider::matches)) return null
     return cells to alignment.map { marker ->
         when {
             marker.startsWith(':') && marker.endsWith(':') -> TableAlignment.CENTER
@@ -200,6 +222,21 @@ internal sealed interface MarkdownInline {
     data class Link(val label: String, val url: String) : MarkdownInline
 }
 
+internal fun MarkdownBlock.Table.asTsv(): String = (listOf(header) + rows).joinToString("\n") { row ->
+    row.joinToString("\t") { cell ->
+        inlineMarkdown(cell).joinToString("") { it.displayText() }
+            .replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+    }
+}
+
+private fun MarkdownInline.displayText(): String = when (this) {
+    is MarkdownInline.Plain -> text
+    is MarkdownInline.Code -> text
+    is MarkdownInline.FilePath -> text
+    is MarkdownInline.Link -> label
+    is MarkdownInline.Emphasis -> content.joinToString("") { it.displayText() }
+}
+
 private val fileLine = Regex("""^(.*?):([1-9]\d{0,8})(?::[1-9]\d{0,8})?$""")
 private val fileExtension = Regex("""\.[\p{L}\p{N}]{1,12}$""")
 private val fileSegment = Regex("""[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,127}""")
@@ -216,9 +253,10 @@ internal fun inlineFilePath(value: String): MarkdownInline.FilePath? {
     return MarkdownInline.FilePath(value, target, withLine?.groupValues?.get(2)?.toIntOrNull())
 }
 
-private const val inlineMarkers = "\\`*_[<~"
+private const val inlineMarkers = "\\`*_[<~\n"
 private const val escapes = "\\`*_{}[]()#+-.!~<>|"
 private const val lookAhead = 2048
+private val htmlBreak = Regex("""<br[ \t]*/?>""", RegexOption.IGNORE_CASE)
 
 internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: Int = 0): List<MarkdownInline> {
     if (depth >= 4 || source.none { it in inlineMarkers }) return listOf(MarkdownInline.Plain(source))
@@ -231,10 +269,30 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
     var i = 0
     while (i < source.length) {
         val current = source[i]
+        val escapedBreak = current == '\\' && source.getOrNull(i + 1) == '\n'
+        if (current == '\n' || escapedBreak) {
+            val hardBreak = escapedBreak || i >= 2 && source[i - 1] == ' ' && source[i - 2] == ' '
+            while (plain.lastOrNull() == ' ' || plain.lastOrNull() == '\t') plain.setLength(plain.length - 1)
+            i += if (escapedBreak) 2 else 1
+            while (source.getOrNull(i) == ' ' || source.getOrNull(i) == '\t') i++
+            if (i < source.length) {
+                val paragraphBreak = source[i] == '\n' || plain.lastOrNull() == '\n'
+                plain.append(if (hardBreak || paragraphBreak) '\n' else ' ')
+            }
+            continue
+        }
         if (current == '\\' && source.getOrNull(i + 1)?.let { it in escapes } == true) {
             plain.append(source[i + 1])
             i += 2
             continue
+        }
+        if (current == '<') {
+            val tag = htmlBreak.matchAt(source, i)
+            if (tag != null) {
+                plain.append('\n')
+                i = tag.range.last + 1
+                continue
+            }
         }
         if (current == '[' || current == '<') {
             val found = parseLink(source, i)
@@ -249,7 +307,7 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
         if (current == '`') {
             val end = closingMark(source, start, current, width)
             if (end >= start) {
-                val content = source.substring(start, end)
+                val content = source.substring(start, end).replace('\n', ' ')
                 val code = if (content.startsWith(' ') && content.endsWith(' ') && content.isNotBlank())
                     content.substring(1, content.lastIndex) else content
                 add(inlineFilePath(code) ?: MarkdownInline.Code(code))
@@ -257,7 +315,7 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
                 continue
             }
             if (streaming) {
-                if (start < source.length) add(MarkdownInline.Code(source.substring(start)))
+                if (start < source.length) add(MarkdownInline.Code(source.substring(start).replace('\n', ' ')))
                 break
             }
         } else if (current in "*_~" && (width in 1..3 && (current != '~' || width == 2)) &&

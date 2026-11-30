@@ -11,6 +11,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteRepositoryTest {
+    @Test fun writeReplyCanSettleDuringRefreshOnlyInTheOriginalPeerScope() {
+        val scope = PeerScope("desktop-a", "epoch-a", 3)
+        assertTrue(acceptsRemoteReply(scope, scope, ready = false, recordedWrite = true))
+        assertFalse(acceptsRemoteReply(scope, scope, ready = false, recordedWrite = false))
+        assertTrue(acceptsRemoteReply(scope, scope, ready = true, recordedWrite = false))
+        assertFalse(acceptsRemoteReply(scope, scope.copy(profileId = "desktop-b"), ready = true, recordedWrite = true))
+        assertFalse(acceptsRemoteReply(scope, scope.copy(epoch = "epoch-b"), ready = true, recordedWrite = true))
+        assertFalse(acceptsRemoteReply(scope, scope.copy(generation = 4), ready = true, recordedWrite = true))
+    }
+
     @Test fun streamingMethodsRetainAllRoutingFields() {
         val methods = listOf("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
             "item/fileChange/outputDelta", "item/plan/delta")

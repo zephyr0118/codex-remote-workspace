@@ -10,6 +10,19 @@ import org.junit.rules.TemporaryFolder
 class ComposerDraftTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun sendRetainsIndentationAndExplicitWhitespaceWithOrWithoutAQuote() {
+        val text = "    pasted code  \r\n  second line\n"
+        assertEquals(text, composerMessage(ComposerUiState(text = text)))
+        assertEquals(">   original\n>\n> next\n\n$text",
+            composerMessage(ComposerUiState(text = text, quote = composerQuote("\r\n  original\r\n\r\nnext\r\n"))))
+        assertEquals("", composerMessage(ComposerUiState(text = " \n\t")))
+    }
+
+    @Test fun truncatedQuoteDoesNotSplitAnEmojiAndShowsAnEllipsis() {
+        val prefix = "a".repeat(598)
+        assertEquals(prefix + "…", composerQuote(prefix + "🙂 rest"))
+    }
+
     @Test fun restoresTextContextAndPreparedDocumentAfterRecreation() {
         val file = folder.newFile("codex-upload-017.part").apply { writeText("fixture") }
         val attachment = PreparedAttachment(AttachmentUiState("local-id", "draft.txt", file.length(), false),

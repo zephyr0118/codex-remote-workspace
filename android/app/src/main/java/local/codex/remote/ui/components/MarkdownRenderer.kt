@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -41,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,6 +75,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.codex.remote.ui.theme.CodexColors
 import local.codex.remote.ui.theme.CodexShapes
@@ -140,7 +143,7 @@ private fun MarkdownBlockContent(block: MarkdownBlock, partial: Boolean) {
                 }
             }
         }
-        is MarkdownBlock.Code -> CodeBlockCard(block.text, block.language, streaming = partial)
+        is MarkdownBlock.Code -> CodeBlockCard(block.text, block.language, streaming = partial && !block.closed)
         is MarkdownBlock.Table -> MarkdownTable(block, partial)
         MarkdownBlock.Rule -> HorizontalDivider(color = colors.borderSubtle)
     }
@@ -188,24 +191,10 @@ private fun StyledText(
         }
         parsed?.takeIf { it.first == source && it.second == streaming }?.third
     }
-    val styled = remember(tokens, source, streaming, colors, openFile) {
-        if (tokens == null) AnnotatedString(source) else spanMarkdown(tokens, streaming, colors, openFile)
+    val styled = remember(tokens, source, colors, openFile) {
+        if (tokens == null) AnnotatedString(source) else buildAnnotatedString { appendTokens(tokens, colors, openFile) }
     }
     Text(styled, modifier = modifier, style = style, color = color)
-}
-
-private fun spanMarkdown(
-    tokens: List<MarkdownInline>,
-    streaming: Boolean,
-    colors: CodexColors,
-    openFile: MarkdownFileLinks?,
-): AnnotatedString = buildAnnotatedString {
-    appendTokens(tokens, colors, openFile)
-    if (streaming) {
-        pushStyle(SpanStyle(color = colors.accentPrimary))
-        append("▏")
-        pop()
-    }
 }
 
 private fun AnnotatedString.Builder.appendTokens(
@@ -225,7 +214,7 @@ private fun AnnotatedString.Builder.appendTokens(
             if (openFile?.available?.invoke(token.path) == true) {
                 pushLink(LinkAnnotation.Clickable(token.path, TextLinkStyles(style = chip)) { openFile.open(token) })
             } else pushStyle(chip)
-            append("▧ ${token.text}")
+            append(token.text)
             pop()
         }
         is MarkdownInline.Emphasis -> {
@@ -246,13 +235,21 @@ private fun AnnotatedString.Builder.appendTokens(
 
 @Suppress("DEPRECATION")
 @Composable
-private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) {
+private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val colors = CodexTheme.colors
     val clipboard = LocalClipboardManager.current
-    val widths = remember(table) { table.header.indices.map { index ->
+    val scope = rememberCoroutineScope()
+    val preferredWidths = remember(table) { table.header.indices.map { index ->
         val largest = maxOf(table.header[index].length, table.rows.maxOfOrNull { it[index].length } ?: 0)
         (largest * 8 + 24).coerceIn(88, 288).dp
     } }
+    val available = maxWidth
+    val widths = remember(preferredWidths, available) {
+        val occupied = preferredWidths.reduce { left, right -> left + right } +
+            CodexSpacing.hairline * (preferredWidths.size - 1)
+        val extra = if (available > occupied) (available - occupied) / preferredWidths.size else 0.dp
+        preferredWidths.map { it + extra }
+    }
     var full by rememberSaveable { mutableStateOf(false) }
     val rows = remember(table) { listOf(table.header) + table.rows }
     Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = colors.surfaceBase,
@@ -280,9 +277,9 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) {
                         IconButton(onClick = { full = false }) { Icon(Icons.Rounded.Close, "关闭全屏表格") }
                         Text("表格", Modifier.weight(1f), style = CodexTypography.screenTitle)
                         IconButton(onClick = {
-                            clipboard.setText(AnnotatedString(rows.joinToString("\n") { row ->
-                                row.joinToString("\t") { it.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ') }
-                            }))
+                            scope.launch {
+                                clipboard.setText(AnnotatedString(withContext(Dispatchers.Default) { table.asTsv() }))
+                            }
                         }) { Icon(Icons.Rounded.ContentCopy, "复制已加载表格为 TSV") }
                     }
                     SelectionContainer(Modifier.weight(1f)) {
