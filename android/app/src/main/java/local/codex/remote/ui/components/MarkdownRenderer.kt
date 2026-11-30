@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +51,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -225,9 +227,11 @@ private fun AnnotatedString.Builder.appendTokens(
     }
 }
 
+@Suppress("DEPRECATION")
 @Composable
 private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) {
     val colors = CodexTheme.colors
+    val clipboard = LocalClipboardManager.current
     val widths = remember(table) { table.header.indices.map { index ->
         val largest = maxOf(table.header[index].length, table.rows.maxOfOrNull { it[index].length } ?: 0)
         (largest * 8 + 24).coerceIn(88, 288).dp
@@ -257,7 +261,12 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) {
                 Column(Modifier.safeDrawingPadding()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { full = false }) { Icon(Icons.Rounded.Close, "关闭全屏表格") }
-                        Text("表格", style = CodexTypography.screenTitle)
+                        Text("表格", Modifier.weight(1f), style = CodexTypography.screenTitle)
+                        IconButton(onClick = {
+                            clipboard.setText(AnnotatedString(rows.joinToString("\n") { row ->
+                                row.joinToString("\t") { it.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ') }
+                            }))
+                        }) { Icon(Icons.Rounded.ContentCopy, "复制已加载表格为 TSV") }
                     }
                     SelectionContainer(Modifier.weight(1f)) {
                         Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {

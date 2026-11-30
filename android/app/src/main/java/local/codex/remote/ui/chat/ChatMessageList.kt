@@ -7,12 +7,10 @@ import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
@@ -80,6 +78,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
@@ -206,7 +208,20 @@ fun ChatMessageList(
     var jumpRequested by remember { mutableStateOf(false) }
     var readingAnchor by remember { mutableStateOf<ReadingAnchor?>(null) }
     var observedHistoryLoad by remember { mutableStateOf(false) }
-    val tailRevision by rememberUpdatedState(Triple(listItems, thinking, replyMark))
+    val tailRevision by rememberUpdatedState(Triple(listItems.size, thinking, replyMark))
+    val renderedTailLength by rememberUpdatedState(documents[latestReply?.id()]?.source?.length)
+    val userScroll = remember(list) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    hasDragged = true
+                    following = false
+                    jumpRequested = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
 
     fun loadEarlier() {
         following = false
@@ -238,7 +253,7 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(list, dragging) {
+    LaunchedEffect(list, dragging, hasDragged) {
         if (!dragging && hasDragged) snapshotFlow { list.isScrollInProgress }.collect { moving ->
             if (!moving && hasDragged) {
                 hasDragged = false
@@ -248,21 +263,19 @@ fun ChatMessageList(
     }
     LaunchedEffect(list, following, focusRowId, dragging) {
         if (following && !dragging && focusRowId == null) {
-            snapshotFlow { tailRevision }.conflate().collect { (_, _, mark) ->
+            snapshotFlow {
+                val viewport = list.layoutInfo
+                Triple(tailRevision, renderedTailLength, viewport.viewportEndOffset - viewport.viewportStartOffset)
+            }.conflate().collect { (revision, _, _) ->
                 withFrameNanos { }
                 if (list.layoutInfo.totalItemsCount > 1) list.moveToEnd()
-                seenReply = mark
+                seenReply = revision.third
             }
         }
     }
     LaunchedEffect(headerScroll) {
         if (headerScroll == 0 || listItems.isEmpty()) return@LaunchedEffect
-        if (following && list.nearEnd(threshold) && list.layoutInfo.totalItemsCount > 2) {
-            following = false
-            list.scrollToItem(1)
-        } else {
-            jumpRequested = true
-        }
+        jumpRequested = true
         onHeaderScrollConsumed()
     }
     LaunchedEffect(jumpRequested) {
@@ -273,7 +286,7 @@ fun ChatMessageList(
             jumpRequested = false
         }
     }
-    LaunchedEffect(state.history.loading, listItems) {
+    LaunchedEffect(state.history.loading, listItems.size) {
         val anchor = readingAnchor ?: return@LaunchedEffect
         if (state.history.loading) observedHistoryLoad = true
         if (!state.history.loading && observedHistoryLoad) {
@@ -309,7 +322,7 @@ fun ChatMessageList(
             onRefresh = {
                 if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
-            LazyColumn(state = list, modifier = Modifier.fillMaxSize(),
+            LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(userScroll),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = CodexSpacing.comfortable),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
@@ -325,7 +338,12 @@ fun ChatMessageList(
                             if (item.request.rowId !in runningReplies) {
                                 LaunchedEffect(markdown, item.request) { prepareReply(item.request) }
                             }
-                            if (item.request.source.isNotBlank()) Box(Modifier.fillMaxWidth().heightIn(min = 24.dp))
+                            Text(
+                                item.request.source.take(800).trimEnd().dropLastWhile { it.isHighSurrogate() }
+                                    .ifBlank { "正在接收回复…" },
+                                color = colors.textSecondary,
+                                style = CodexTypography.bodyChat, maxLines = 8, overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         is ConversationListItem.ReplyFooter -> {
                             val row = item.row
@@ -388,14 +406,12 @@ private fun LazyListState.nearEnd(threshold: Int): Boolean {
 
 private suspend fun LazyListState.moveToEnd() {
     val index = layoutInfo.totalItemsCount - 1
+    if (index < 0) return
     if (layoutInfo.visibleItemsInfo.lastOrNull()?.index != index) scrollToItem(index)
     val viewport = layoutInfo
     val tail = viewport.visibleItemsInfo.lastOrNull()?.takeIf { it.index == index } ?: return
     val remaining = tail.offset + tail.size + viewport.afterContentPadding - viewport.viewportEndOffset
-    when {
-        remaining in 1..160 -> animateScrollBy(remaining.toFloat(), tween(durationMillis = 116))
-        remaining > 160 -> scrollBy(remaining.toFloat())
-    }
+    if (remaining > 0) scrollBy(remaining.toFloat())
 }
 
 @Composable

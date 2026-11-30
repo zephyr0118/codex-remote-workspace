@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -121,6 +124,8 @@ internal fun ChatScreen(
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val tabs = rememberSaveableStateHolder()
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val colors = CodexTheme.colors
     val snackbar = remember { SnackbarHostState() }
     val focus = LocalFocusManager.current
@@ -314,15 +319,17 @@ internal fun ChatScreen(
         }) { openSheet(ChatOverlay.More) }
         ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
         Box(Modifier.fillMaxWidth().weight(1f)) {
-            when (state.tab) {
-                SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
-                    ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
-                        headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 })
+            tabs.SaveableStateProvider(state.tab.name) {
+                when (state.tab) {
+                    SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
+                        ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                            headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 })
+                    }
+                    SessionTab.ACTIVITY -> ChatActivityList(
+                        state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                    )
+                    SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize(), revealFile) { revealFile = null }
                 }
-                SessionTab.ACTIVITY -> ChatActivityList(
-                    state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
-                )
-                SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize(), revealFile) { revealFile = null }
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
         }
@@ -331,6 +338,7 @@ internal fun ChatScreen(
                 request = request, enabled = state.ready, onOpen = ::openPending, onDecision = viewModel::resolveApproval,
                 submitting = state.resolvingRequestId == request.id,
                 additionalCount = (state.pending.size - 1).coerceAtLeast(0),
+                compact = keyboardVisible,
                 modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
             )
         }
@@ -352,12 +360,14 @@ internal fun ChatScreen(
         if (state.tab == SessionTab.CONVERSATION) {
             ChatComposer(
                 threadId = state.threadId, composer = state.composer, ready = state.ready, running = running,
+                connection = state.connection.state,
                 activeTurn = state.activeTurn, methods = state.methods, maxAttachments = state.attachmentLimits.maxCount,
                 modelDisplayName = state.models.items.firstOrNull { it.id == state.composer.model }?.title,
                 focusRequested = focusComposer, onFocusHandled = handleComposerFocus, actions = composer,
                 dismissKeyboardAfterSend = dismissKeyboardAfterSend,
                 availableCommands = slashActions, promptTemplates = customPrompts + builtInPrompts,
                 onSlash = ::runSlash, onUseTemplate = ::useTemplate,
+                error = state.actionError.takeIf { sheet !is ChatOverlay.Approval }.orEmpty(),
             )
         }
     }
@@ -488,7 +498,7 @@ private fun ChatTopBar(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = colors.textPrimary)
             }
             Column(Modifier.weight(1f).clip(CodexShapes.card).clickable(
-                onClickLabel = "滚动到会话顶部或最新消息", onClick = onTitle).padding(horizontal = CodexSpacing.small, vertical = 3.dp)) {
+                onClickLabel = "回到会话最新消息", onClick = onTitle).padding(horizontal = CodexSpacing.small, vertical = 3.dp)) {
                 Text(state.title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -522,7 +532,7 @@ private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect:
         }
         Row(Modifier.selectableGroup().fillMaxWidth()) {
             SessionTab.entries.forEach { tab ->
-                Row(Modifier.weight(1f).heightIn(min = 34.dp).clip(CodexShapes.pill)
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CodexShapes.pill)
                     .selectable(selected = tab == active, onClick = { onSelect(tab) }, role = Role.Tab)
                     .padding(horizontal = CodexSpacing.grid),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
@@ -533,8 +543,9 @@ private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect:
                         SessionTab.ACTIVITY -> "执行过程"
                         SessionTab.DIFF -> "文件变更"
                     }
-                    Text(title, style = CodexTypography.captionMeta, color = if (tab == active) colors.accentPrimary else colors.textSecondary)
-                    if (tab == SessionTab.DIFF && files > 0) {
+                    Text(title, modifier = Modifier.weight(1f, fill = false), style = CodexTypography.captionMeta,
+                        color = if (tab == active) colors.accentPrimary else colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (tab == SessionTab.DIFF && files > 0 && segmentWidth >= 120.dp) {
                         Text(files.toString(), Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp),
                             style = CodexTypography.captionMeta, color = colors.accentPrimary)
                     }

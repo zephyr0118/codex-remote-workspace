@@ -19,6 +19,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,14 +38,17 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Image as ImageIcon
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -53,6 +60,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,10 +74,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import local.codex.remote.RemoteLink
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
@@ -78,6 +92,7 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
+import local.codex.remote.ui.theme.FullScreenDialogBars
 
 @Immutable
 data class ChatComposerActions(
@@ -95,13 +110,15 @@ data class ChatComposerActions(
     val onTemplates: () -> Unit = {},
 )
 
-private const val maxDraftCharacters = 24_000
+internal const val maxDraftCharacters = 24_000
+internal const val draftLimitMessage = "粘贴内容超过 24,000 个字符，保留了原草稿。请缩短后重试。"
 
 @Composable
 internal fun ChatComposer(
     threadId: String,
     composer: ComposerUiState,
     ready: Boolean,
+    connection: RemoteLink.State,
     running: Boolean,
     activeTurn: String,
     methods: Set<String>,
@@ -116,17 +133,42 @@ internal fun ChatComposer(
     promptTemplates: List<PromptTemplate> = emptyList(),
     onSlash: (SlashCommand) -> Unit = {},
     onUseTemplate: (PromptTemplate) -> Unit = {},
+    error: String = "",
 ) {
     val colors = CodexTheme.colors
     val busy = composer.sending || composer.preparing || composer.upload != null
-    val canSteer = activeTurn.isNotEmpty() && "turn/steer" in methods
-    val canQueue = composer.canQueue
-    val canSend = ready && !busy && (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) &&
-        if (running) canSteer || canQueue else "turn/start" in methods
+    val availableModes = if (running) buildList {
+        if (composer.canQueue) add(SendMode.QUEUE)
+        if (activeTurn.isNotEmpty() && "turn/steer" in methods) add(SendMode.STEER)
+    } else if ("turn/start" in methods) listOf(SendMode.START) else emptyList()
+    var preferredMode by rememberSaveable(threadId) { mutableStateOf(SendMode.QUEUE.name) }
+    val mode = availableModes.firstOrNull { it.name == preferredMode } ?: availableModes.firstOrNull()
+    val reason = when {
+        composer.validation.isNotEmpty() -> composer.validation
+        composer.preparing -> "正在准备附件"
+        composer.upload != null -> "正在上传附件"
+        composer.sending -> "正在等待电脑确认"
+        !ready && connection == RemoteLink.State.ONLINE -> "正在同步会话，草稿会保存在手机。"
+        !ready -> "电脑离线，草稿会保存在手机。"
+        mode == null && running -> "当前会话暂时不能插队或排队。"
+        mode == null -> "当前电脑不支持发送。"
+        else -> ""
+    }
+    val canSend = reason.isEmpty() && (composer.text.isNotBlank() || composer.attachments.isNotEmpty())
+    var toolsOpen by remember { mutableStateOf(false) }
+    var modesOpen by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable(threadId) { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val border by animateColorAsState(if (focused) colors.accentPrimary else colors.borderSubtle, tween(180), label = "输入框轮廓")
     val keyboard = LocalSoftwareKeyboardController.current
+    var observedSubmission by remember(threadId) { mutableStateOf(composer.acceptedSubmissions) }
+    LaunchedEffect(composer.acceptedSubmissions) {
+        if (observedSubmission != composer.acceptedSubmissions) {
+            observedSubmission = composer.acceptedSubmissions
+            if (dismissKeyboardAfterSend) keyboard?.hide()
+        }
+    }
     val editorFocus = remember(threadId) { FocusRequester() }
     LaunchedEffect(focusRequested) {
         if (focusRequested) {
@@ -136,12 +178,6 @@ internal fun ChatComposer(
         }
     }
     val haptics = LocalHapticFeedback.current
-    fun send(mode: SendMode) {
-        haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-        if (dismissKeyboardAfterSend) keyboard?.hide()
-        actions.onSend(mode)
-    }
-
     Surface(
         modifier = modifier.fillMaxWidth()
             .padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = CodexSpacing.small),
@@ -153,7 +189,26 @@ internal fun ChatComposer(
             AnimatedVisibility(slash != null && !busy) {
                 if (slash != null) SlashPromptPanel(slash, availableCommands, promptTemplates, onSlash, onUseTemplate)
             }
-            ComposerTools(composer, ready, methods, modelDisplayName, actions)
+            ComposerTools(composer, ready, methods, modelDisplayName, actions) {
+                if (running && "turn/interrupt" in methods) {
+                    IconButton(onClick = actions.onStop, enabled = ready && activeTurn.isNotEmpty()) {
+                        Icon(Icons.Rounded.Stop, "停止当前执行", Modifier.size(21.dp), tint = colors.statusDanger)
+                    }
+                }
+                Box {
+                    IconButton(onClick = { toolsOpen = true }) {
+                        Icon(Icons.Rounded.MoreHoriz, "输入工具", Modifier.size(21.dp))
+                    }
+                    DropdownMenu(expanded = toolsOpen, onDismissRequest = { toolsOpen = false }) {
+                        DropdownMenuItem(text = { Text("展开编辑") }, leadingIcon = { Icon(Icons.Rounded.Fullscreen, null) },
+                            onClick = { toolsOpen = false; expanded = true })
+                        DropdownMenuItem(text = { Text("语音输入") }, leadingIcon = { Icon(Icons.Rounded.Mic, null) },
+                            onClick = { toolsOpen = false; actions.onVoice() })
+                        DropdownMenuItem(text = { Text("常用模板") }, leadingIcon = { Icon(Icons.Rounded.Bolt, null) },
+                            onClick = { toolsOpen = false; actions.onTemplates() })
+                    }
+                }
+            }
             AnimatedVisibility(composer.quote.isNotBlank()) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small).clip(CodexShapes.card)
@@ -183,6 +238,12 @@ internal fun ChatComposer(
                 }
             }
             ComposerTransfer(composer, actions.onCancelUpload)
+            val feedback = error.ifBlank { reason }
+            if (feedback.isNotBlank()) Text(feedback,
+                Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                style = CodexTypography.captionMeta,
+                color = if (error.isNotBlank() || composer.validation.isNotBlank()) colors.statusDanger else colors.textSecondary)
             Row(
                 Modifier.fillMaxWidth().padding(start = CodexSpacing.grid, end = CodexSpacing.grid, bottom = CodexSpacing.grid),
                 verticalAlignment = Alignment.Bottom,
@@ -195,7 +256,7 @@ internal fun ChatComposer(
                 }
                 BasicTextField(
                     value = composer.text,
-                    onValueChange = { actions.onTextChange(it.take(maxDraftCharacters)) },
+                    onValueChange = actions.onTextChange,
                     modifier = Modifier.weight(1f).focusRequester(editorFocus).semantics { contentDescription = "给 Codex 发消息" },
                     textStyle = CodexTypography.bodyChat.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accentPrimary),
@@ -209,7 +270,7 @@ internal fun ChatComposer(
                         ) {
                             if (composer.text.isEmpty()) {
                                 Text(
-                                    if (running) "插队或排队…" else "给 Codex 发消息…",
+                                    "给 Codex 发消息…",
                                     color = colors.textSecondary, style = CodexTypography.bodyDefault,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
@@ -218,44 +279,73 @@ internal fun ChatComposer(
                         }
                     },
                 )
-                if (running && "turn/interrupt" in methods) {
-                    FilledIconButton(
-                        onClick = {
+                if (running && mode != null) {
+                    Box {
+                        TextButton(onClick = { modesOpen = true }, enabled = availableModes.size > 1,
+                            modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                            Text(mode.label(), maxLines = 1)
+                        }
+                        DropdownMenu(expanded = modesOpen, onDismissRequest = { modesOpen = false }) {
+                            availableModes.forEach { choice ->
+                                DropdownMenuItem(text = { Text(choice.label()) },
+                                    onClick = { preferredMode = choice.name; modesOpen = false })
+                            }
+                        }
+                    }
+                }
+                FilledIconButton(
+                    onClick = {
+                        if (mode != null) {
                             haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-                            actions.onStop()
-                        },
-                        enabled = ready && activeTurn.isNotEmpty(),
-                        shape = CodexShapes.card,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = colors.statusDangerBg, contentColor = colors.diffDelText,
-                        ),
-                    ) {
-                        Icon(Icons.Rounded.Stop, "停止当前执行", Modifier.size(22.dp))
-                    }
-                }
-                if (composer.text.isBlank() && !busy) {
-                    IconButton(onClick = actions.onVoice) { Icon(Icons.Rounded.Mic, "语音输入", Modifier.size(21.dp)) }
-                }
-                if (running && canSend) {
-                    if (canSteer) QuickSend("插队", emphasized = true) { send(SendMode.STEER) }
-                    if (canQueue) QuickSend("排队", emphasized = !canSteer) { send(SendMode.QUEUE) }
-                } else if (!running) {
-                    FilledIconButton(onClick = { send(SendMode.START) }, enabled = canSend, shape = CodexShapes.pill) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, "发送消息", Modifier.size(21.dp))
-                    }
+                            actions.onSend(mode)
+                        }
+                    },
+                    enabled = canSend, shape = CodexShapes.pill,
+                    modifier = Modifier.size(48.dp).semantics {
+                        stateDescription = reason.ifBlank { if (canSend) "可发送" else "请输入消息或添加附件" }
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Send, mode?.takeUnless { it == SendMode.START }?.let { "以${it.label()}方式发送" }
+                        ?: "发送消息", Modifier.size(21.dp))
                 }
             }
         }
     }
+    if (expanded) ExpandedDraft(composer, actions.onTextChange) { expanded = false }
+}
+
+private fun SendMode.label() = when (this) {
+    SendMode.START -> "发送"
+    SendMode.STEER -> "插队"
+    SendMode.QUEUE -> "排队"
 }
 
 @Composable
-private fun QuickSend(label: String, emphasized: Boolean, onClick: () -> Unit) {
+private fun ExpandedDraft(composer: ComposerUiState, onChange: (String) -> Unit, onClose: () -> Unit) {
     val colors = CodexTheme.colors
-    Surface(onClick = onClick, modifier = Modifier.padding(start = 3.dp, bottom = 3.dp), shape = CodexShapes.pill,
-        color = if (emphasized) colors.accentSoftBg else colors.surfaceElevated, contentColor = colors.accentPrimary) {
-        Box(Modifier.heightIn(min = 42.dp).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-            Text(label, style = CodexTypography.captionMeta, maxLines = 1)
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    Dialog(onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        FullScreenDialogBars()
+        LaunchedEffect(Unit) {
+            focus.requestFocus()
+            keyboard?.show()
+        }
+        Surface(Modifier.fillMaxSize(), color = colors.bgCanvas) {
+            Column(Modifier.safeDrawingPadding().imePadding().padding(CodexSpacing.pageHorizontal)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("编辑消息", Modifier.weight(1f), style = CodexTypography.screenTitle)
+                    TextButton(onClick = onClose) { Text("完成") }
+                }
+                androidx.compose.material3.OutlinedTextField(
+                    composer.text, onChange, Modifier.fillMaxWidth().weight(1f).focusRequester(focus),
+                    label = { Text("消息草稿") },
+                    isError = composer.validation.isNotBlank(),
+                )
+                Text(composer.validation.ifBlank { "${composer.text.length} / 24,000" },
+                    Modifier.padding(top = CodexSpacing.small).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = CodexTypography.captionMeta, color = colors.textSecondary)
+            }
         }
     }
 }
@@ -267,6 +357,7 @@ private fun ComposerTools(
     methods: Set<String>,
     modelDisplayName: String?,
     actions: ChatComposerActions,
+    trailing: @Composable () -> Unit,
 ) {
     val colors = CodexTheme.colors
     val modelName = modelDisplayName
@@ -284,6 +375,7 @@ private fun ComposerTools(
                 Modifier.clip(CodexShapes.pill).background(colors.surfaceElevated)
                     .clickable(enabled = ready && "model/list" in methods,
                         onClickLabel = "选择模型与推理强度", onClick = actions.onChooseModel)
+                    .heightIn(min = 48.dp)
                     .padding(horizontal = 8.dp, vertical = CodexSpacing.grid),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -296,18 +388,12 @@ private fun ComposerTools(
             }
         }
         if (composer.queueCount > 0) {
-            Text(
-                "队列 (" + composer.queueCount + ")",
-                modifier = Modifier.clip(CodexShapes.pill).background(colors.accentSoftBg)
-                    .clickable(enabled = ready && "thread/queue/list" in methods,
-                        onClickLabel = "管理待发送队列", onClick = actions.onQueue)
-                    .padding(horizontal = 8.dp, vertical = CodexSpacing.grid),
-                style = CodexTypography.captionMeta, color = colors.accentPrimary, maxLines = 1,
-            )
+            TextButton(onClick = actions.onQueue, enabled = ready && "thread/queue/list" in methods,
+                modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("队列 ${composer.queueCount}", style = CodexTypography.captionMeta, maxLines = 1)
+            }
         }
-        IconButton(onClick = actions.onTemplates, modifier = Modifier.size(36.dp)) {
-            Icon(Icons.Rounded.Bolt, "常用模板", Modifier.size(19.dp), tint = colors.textSecondary)
-        }
+        trailing()
     }
 }
 

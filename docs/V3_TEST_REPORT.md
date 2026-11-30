@@ -11,7 +11,7 @@
 | `go test -race -count=1 ./...`（relay） | 通过 |
 | `gradlew.bat -p android :app:assembleDebug :app:testDebugUnitTest` | APK 构建成功，58/58 单测通过 |
 | `gradlew.bat -p android :app:lintDebug` | 2 个错误，21 个警告，4 个提示。错误为 API 26 基础导航栏主题引用 API 27 属性，以及 `WorkspaceFolderSheet` 在组合内直接读取 `StateFlow.value` |
-| Android 模拟器 UI | API 36，1080×2400，420 dpi，字体倍率 1.0。通过指定的隔离测试中转导入配对文件、进入已有合成会话、发送长回复用例、弹出输入法 |
+ | Android 模拟器 UI | API 36，1080×2400，420 dpi，字体倍率 1.0。通过隔离中转导入配对文件、进入合成会话、发送长回复、聚焦输入框 |
 
 ### 初次性能采样
 
@@ -44,3 +44,15 @@
 ### NEW-01 基线 lint 错误
 
 针对 API 26 将 API 27 导航栏属性移至版本限定资源，并让目录选择器在 Compose 中用生命周期感知的 Flow 收集。构建和 lint 可用于后续阶段回归。
+
+## S2 移动核心交互
+
+`ChatComposer` 用一个主发送按钮，运行中的排队或插队可切换，停止放在工具区。新增共享草稿的全屏编辑，超限粘贴保留原文并提示，发送成功后沿用键盘偏好。离线和同步期间保留编辑，输入区展示状态和错误。对话、执行过程、文件变更分别保存状态，手动滚动退出跟底，正在排版时先显示纯文本。表格新增 TSV 复制，图片预览标明将发送的尺寸和大小。首次配对直接展示扫码和文件导入，手动配置按需打开。
+
+| 命令或场景 | 实际结果 |
+| --- | --- |
+| `gradlew.bat -p android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug --offline --no-daemon --no-watch-fs` | 成功，64/64 单测，lint 0 错误、23 警告、5 提示 |
+| API 36，320dp，字体 1.5，AOSP 软键盘 | `dumpsys input_method` 确认键盘显示。发送与附件按钮的可点击边界各为 126×126px，输入区宽 502px。截图 `320dp-font150-ime.png` |
+| 全屏编辑器 | 通过输入工具进入，原文字草稿可见，点击完成返回会话。截图 `expanded-editor.png` |
+
+上述模拟器截图和边界坐标保存在 `CodexRemoteBuild/v3-s2`。S0 的 `ime.png` 只捕获到输入焦点，基线软键盘截图在性能重测时重采。大字体全矩阵、多种中文输入法、六附件与审批叠加、互动无障碍及重负载滚动需继续验证。

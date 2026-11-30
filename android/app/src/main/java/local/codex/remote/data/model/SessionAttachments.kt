@@ -184,7 +184,8 @@ internal class SessionAttachments(private val context: Context) {
                         val image = data.toByteArray()
                         val thumbnail = decodeAttachmentImage(image, 224)
                         val state = AttachmentUiState(UUID.randomUUID().toString(), name, image.size.toLong(), image = true,
-                            thumbnail = thumbnail, details = "图片 · ${attachmentSize(image.size)}")
+                            thumbnail = thumbnail,
+                            details = "将发送压缩图片 · ${bitmap.width} × ${bitmap.height} · ${attachmentSize(image.size)}")
                         return PreparedAttachment(state, Json.of("type", "image", "url", "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP)))
                     }
                 }

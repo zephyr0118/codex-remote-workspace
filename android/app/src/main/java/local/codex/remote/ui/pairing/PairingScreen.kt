@@ -87,7 +87,6 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
-import java.net.URI
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import java.time.Instant
@@ -181,7 +180,7 @@ fun PairingScreen(
                         Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Button(
+                        if (expanded) Button(
                             onClick = {
                                 val parsed = try { ConnectionConfig(endpoint, token, key, keepLan || fallback.isNotBlank(), fallback, name) }
                                 catch (invalid: IllegalArgumentException) {
@@ -224,7 +223,15 @@ fun PairingScreen(
                     }
                 }
             }
-            ConnectionMap(connection, synchronization, actions.onReconnect)
+            if (paired) {
+                ConnectionMap(connection, synchronization, actions.onReconnect)
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    Text("添加一台电脑", style = CodexTypography.screenTitle, color = palette.textPrimary)
+                    Text("在电脑上打开远程桥接的配对页面，然后扫描二维码或导入它生成的手机配对文件。",
+                        style = CodexTypography.bodyDefault, color = palette.textSecondary)
+                }
+            }
             Button(
                 onClick = actions.onScan,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("pairing-scan"),
@@ -406,12 +413,14 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(status, style = CodexTypography.screenTitle, color = tint,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    (connection.routeEndpoint ?: connection.endpoint)?.let { address ->
-                        val shortAddress = remember(address) { runCatching { URI(address).authority }.getOrNull() ?: address }
-                        val latency = connection.rttMs?.let { " · ${it}ms" }.orEmpty()
-                        Text(shortAddress + latency, color = palette.textSecondary, style = CodexTypography.captionMeta,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val guidance = when (connection.state) {
+                        State.PEER_OFFLINE -> "请确认电脑已开机，且 Codex 远程桥接正在运行。"
+                        State.REJECTED -> "请从电脑重新获取配对信息。"
+                        State.RETRYING -> "网络恢复后会自动重连。"
+                        State.ONLINE -> if (synchronization.ready) relayLabel else "正在获取电脑的会话和待处理请求。"
+                        else -> relayLabel
                     }
+                    Text(guidance, color = palette.textSecondary, style = CodexTypography.captionMeta)
                 }
                 if (paired) IconButton(onClick = reconnect, enabled = connection.state != State.CONNECTING) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "重新连接", tint = palette.accentPrimary)

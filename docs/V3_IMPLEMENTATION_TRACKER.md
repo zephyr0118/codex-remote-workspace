@@ -16,18 +16,18 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S1 | REL-08 | P0 / R | FIXED | 审批风险提示、操作目标和确认结果需要端到端收口 | `ApprovalSheet.kt`、`WorkspaceAlerts.kt`、`controller.mjs` | T09/T10/T23 | 默认关闭通知快捷审批，高风险操作需打开详情查看目标、时间和内容。现有审批单测保留，锁屏与多端竞争仍待测。 | T09/T10/T23 完整矩阵, NOT_RUN |
 | S1 | REL-09 | P0 / C | FIXED | 会话导出可能把截断文本作为完整内容输出 | `Timeline.java`、`ChatViewModel.kt`、`ChatExport.kt` | T19 | 区分快速导出与加载更多，逐项标明截断及未加载内容，附件仅导出元数据。导出纯文本回归通过。 | T19 渲染单测通过，80 页流程 NOT_RUN |
 | S1 | SEC-01 | P0 / R | FIXED | 对认证与远程控制建立明确威胁模型，不弱化现有加密 | `protocol.md`、`ConnectionConfig.java`、`EncryptedCache.java` | T02/T23 | 协议补充现有端到端加密、旧桥接兼容、授权及身份隔离边界。已有加密、TLS 地址筛选、路径限制回归通过。 | T02/T23 完整安全矩阵 NOT_RUN |
-| S2 | UI-01 | P1 / R | OPEN | 窄屏与键盘弹起时，输入栏被多种横排控件挤占 | `ChatComposer.kt`、`ChatScreen.kt` | T06/T20 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-02 | P1 / E | OPEN | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-03 | P1 / R | OPEN | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-04 | P1 / C | OPEN | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-05 | P1 / R | OPEN | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-06 | P1 / C | OPEN | Markdown 首次解析期间显示空白，占位缺少内容反馈 | `ChatMessageList.kt`、`ReplyMarkdown.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-07 | P1 / E | OPEN | 富文本阅读能力：代码、数学、表格、可复制内容 | `MarkdownDocument.kt`、`MarkdownRenderer.kt`、`CodeReader.kt` | T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-08 | P1 / R | OPEN | 图片、截图、附件预览与压缩质量反馈 | `SessionAttachments.kt`、`ChatMessageList.kt`、`DesktopImageDownload.java` | T07/T08/T14 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-13 | P1 / E | OPEN | 配对首次使用流程过于技术化的风险 | `PairingScreen.kt` | T01/T02 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-14 | P1 / E | OPEN | 连接状态和诊断分层 | `RemoteRepository.kt`、`RemoteLink.java`、`PairingScreen.kt` | T02/T12/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-18 | P1 / E | OPEN | 错误信息统一与空态、加载态、成功态设计 | `HomeScreen.kt`、`ChatScreen.kt`、`WorkspaceInspectorScreen.kt` | T02/T04/T13/T16 | 基准规范索引，等待该项实验 | NOT_RUN |
-| S2 | UI-19 | P1 / R | OPEN | 字体、对比度、触控、颜色及无障碍 | `Type.kt`、`ChatComposer.kt`、`ApprovalSheet.kt` | T20 | 基准规范索引，等待该项实验 | NOT_RUN |
+| S2 | UI-01 | P1 / R | FIXED | 窄屏与键盘弹起时，输入栏被多种横排控件挤占 | `ChatComposer.kt`、`ChatScreen.kt` | T06/T20 | 同屏附件、文本与主发送，运行方式独立，停止迁到工具区。API 36 实测 320dp、1.5 倍字体与软键盘。 | T06 窄屏通过，运行中六附件与审批叠加仍待测 |
+| S2 | UI-02 | P1 / E | FIXED | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 离线和同步可编辑，发送控件说明禁用原因，回执等待及准备阶段有状态。 | T03 回执子例通过，T16 断网 UI 待测 |
+| S2 | UI-03 | P1 / R | FIXED | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 共享全屏编辑、超限拒绝、收到回执后遵循原键盘偏好。AOSP 拉起软键盘并打开全屏编辑，原草稿可见。 | T06 AOSP 子例通过，多输入法 NOT_RUN |
+| S2 | UI-04 | P1 / C | FIXED | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 为每个标签和最近八个会话保存滚动与展开状态，Diff 按文件路径保留展开状态。 | T05/T14 NOT_RUN |
+| S2 | UI-05 | P1 / R | FIXED | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 按输入来源暂停自动跟随，尾部信号随布局变化，在帧边界跟底。点击标题明确回到最新。 | T05 1000 delta 与录像 NOT_RUN |
+| S2 | UI-06 | P1 / C | FIXED | Markdown 首次解析期间显示空白，占位缺少内容反馈 | `ChatMessageList.kt`、`ReplyMarkdown.kt` | T05/T14 | 异步排版初始显示纯文本预览或接收提示，并保持消息锚点。 | T05/T14 大文本与异常语法矩阵 NOT_RUN |
+| S2 | UI-07 | P1 / E | FIXED | 富文本阅读能力：代码、数学、表格、可复制内容 | `MarkdownDocument.kt`、`MarkdownRenderer.kt`、`CodeReader.kt` | T14 | 全屏表格可复制已加载内容的 TSV，保留既有代码阅读器与源码回退。 | T14 大表和长代码矩阵 NOT_RUN |
+| S2 | UI-08 | P1 / R | FIXED | 图片、截图、附件预览与压缩质量反馈 | `SessionAttachments.kt`、`ChatMessageList.kt`、`DesktopImageDownload.java` | T07/T08/T14 | 发送前图片详情展示压缩后尺寸和大小，预览加载显示阶段。原附件限制沿用 V2。 | T07/T08/T14 NOT_RUN |
+| S2 | UI-13 | P1 / E | FIXED | 配对首次使用流程过于技术化的风险 | `PairingScreen.kt` | T01/T02 | 首次配对引导扫码或导入文件，手动配置以后才显示保存入口。 | T01/T02 更新后全流程 NOT_RUN |
+| S2 | UI-14 | P1 / E | FIXED | 连接状态和诊断分层 | `RemoteRepository.kt`、`RemoteLink.java`、`PairingScreen.kt` | T02/T12/T16 | 连接主卡显示当前环节和下一步，底层网络信息留在脱敏诊断。 | T02/T12/T16 完整矩阵 NOT_RUN |
+| S2 | UI-18 | P1 / E | FIXED | 错误信息统一与空态、加载态、成功态设计 | `HomeScreen.kt`、`ChatScreen.kt`、`WorkspaceInspectorScreen.kt` | T02/T04/T13/T16 | 错误可贴近输入区阅读，保留 Snackbar；预览加载有文字与进度。 | T02/T04/T13/T16 完整矩阵 NOT_RUN |
+| S2 | UI-19 | P1 / R | FIXED | 字体、对比度、触控、颜色及无障碍 | `Type.kt`、`ChatComposer.kt`、`ApprovalSheet.kt` | T20 | 发送、工具、模式、标签具备 48dp 目标和文字状态。320dp 测得附件和发送完整点击高度均为 126px。 | T20 窄屏触控子例通过 |
 | S3 | PERF-01 | P1 / C | OPEN | 流式更新仍有整列表构建和多次线性扫描 | `Timeline.java`、`ChatViewModel.kt`、`ChatMessageList.kt` | T05/T21 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S3 | PERF-02 | P1 / C | OPEN | Home 目录和待审批变化触发重复 JSON 转换/全量 normalize | `HomeViewModel.kt`、`RemoteRepository.kt` | T21 | 基准规范索引，等待该项实验 | NOT_RUN |
 | S3 | PERF-03 | P1 / C | OPEN | 少量 Markdown 路径和 inline spans 仍在 Compose 主线程计算 | `MarkdownRenderer.kt`、`ChatMessageList.kt` | T05/T14 | 基准规范索引，等待该项实验 | NOT_RUN |

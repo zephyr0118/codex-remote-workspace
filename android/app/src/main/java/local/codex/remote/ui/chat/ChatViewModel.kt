@@ -223,15 +223,19 @@ class ChatViewModel(
     }
 
     fun editDraft(text: String) {
+        if (text.length > maxDraftCharacters) {
+            mutableState.update { state -> state.copy(composer = state.composer.copy(validation = draftLimitMessage)) }
+            return
+        }
         draftEdited = true
-        editComposer { it.copy(text = text) }
+        editComposer { it.copy(text = text, validation = "") }
         persistDraft(text)
     }
 
     fun appendDraft(text: String) {
         val existing = uiState.value.composer.text
         if (text.isNotBlank()) editDraft((existing + if (existing.isBlank() || existing.last().isWhitespace()) "" else "\n")
-            .plus(text).take(24_000))
+            .plus(text))
     }
 
     fun restoreDraft(text: String) {
@@ -371,7 +375,7 @@ class ChatViewModel(
     fun send(mode: SendMode) {
         val draft = uiState.value.composer
         val selected = prepared.toList()
-        if (draft.text.isBlank() && selected.isEmpty()) return
+        if (draft.validation.isNotEmpty() || draft.text.length > maxDraftCharacters || draft.text.isBlank() && selected.isEmpty()) return
         val text = draft.text.trim()
         val quoted = if (draft.quote.isBlank()) text else "> ${draft.quote.replace("\n", "\n> ")}" +
             if (text.isEmpty()) "" else "\n\n$text"
@@ -936,6 +940,7 @@ class ChatViewModel(
                 if (original != null && current.text == original.text && current.quote == original.quote) {
                     editDraft("")
                     quote("")
+                    editComposer { it.copy(acceptedSubmissions = it.acceptedSubmissions + 1) }
                 }
             } catch (cancelled: CancellationException) {
                 waitingForReceipt = true
@@ -1088,7 +1093,9 @@ class ChatViewModel(
                 val image = withContext(Dispatchers.IO) { decode() }
                 if (owner != previewGeneration || closed) return@launch
                 if (image == null) previewError("图片无法预览。")
-                else mutableState.update { it.copy(mediaPreview = MediaPreviewUiState(title, bitmap = image)) }
+                else mutableState.update {
+                    it.copy(mediaPreview = MediaPreviewUiState(title, bitmap = image, detail = it.mediaPreview?.detail.orEmpty()))
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { if (owner == previewGeneration) previewError("图片无法预览。") }
         }

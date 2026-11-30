@@ -50,13 +50,13 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
     val data = state.diffDocument
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val expansion = remember(state.latestTurn) { mutableStateMapOf<Int, Boolean>() }
+    var expansion by rememberSaveable(state.latestTurn) { mutableStateOf(hashMapOf<String, Boolean>()) }
     var expandAll by rememberSaveable(state.latestTurn) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(focusFile, data.files) {
         if (focusFile == null) return@LaunchedEffect
         val index = data.files.indexOfFirst { it.path == focusFile }
         if (index >= 0) {
-            expansion[index] = true
+            expansion = HashMap(expansion).apply { put(focusFile, true) }
             list.scrollToItem(index)
             onFocusConsumed()
         }
@@ -82,15 +82,15 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
                 if (data.removed > 0) Box(Modifier.weight(data.removed.toFloat()).fillMaxHeight().background(colors.diffDelText))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { expansion.clear(); expandAll = true }) { Text("全部展开") }
-                TextButton(onClick = { expansion.clear(); expandAll = false }) { Text("全部收起") }
+                TextButton(onClick = { expansion = hashMapOf(); expandAll = true }) { Text("全部展开") }
+                TextButton(onClick = { expansion = hashMapOf(); expandAll = false }) { Text("全部收起") }
             }
         }
         LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
             itemsIndexed(data.files, key = { index, file -> "${file.path}#$index" }) { index, file ->
-                val expanded = expansion[index] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400)
-                DiffFileCard(file, expanded, onToggle = { expansion[index] = !expanded })
+                val expanded = expansion[file.path] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400)
+                DiffFileCard(file, expanded, onToggle = { expansion = HashMap(expansion).apply { put(file.path, !expanded) } })
             }
         }
     }

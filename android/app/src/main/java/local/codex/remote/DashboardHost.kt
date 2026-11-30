@@ -596,6 +596,20 @@ internal class DashboardHost(
             ThemeMode.LIGHT -> false
         }
         val homeState = rememberSaveableStateHolder()
+        val chatState = rememberSaveableStateHolder()
+        val recentChatKeys = remember { mutableListOf<String>() }
+        val chatKey = activeChat?.let { "${it.desktopProfile}/${it.viewModel.threadId}" }
+        LaunchedEffect(chatKey, state.connection.profileId) {
+            recentChatKeys.filter { !it.startsWith(state.connection.profileId + "/") }.forEach {
+                chatState.removeState(it)
+                recentChatKeys.remove(it)
+            }
+            if (chatKey != null) {
+                recentChatKeys.remove(chatKey)
+                recentChatKeys.add(chatKey)
+                while (recentChatKeys.size > 8) chatState.removeState(recentChatKeys.removeAt(0))
+            }
+        }
         val homeScope = "home/${state.connection.profileId}"
         LaunchedEffect(state.filter, state.synchronization.ready, state.methods) {
             if (state.filter == HomeFilter.ARCHIVED && state.synchronization.ready &&
@@ -682,7 +696,9 @@ internal class DashboardHost(
                                     VerticalDivider()
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
                                         ChatPaneTransition(activeChat) { opened ->
-                                            if (opened != null) ChatPane(opened, false, appearance)
+                                            if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
+                                                ChatPane(opened, false, appearance)
+                                            }
                                             else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
                                             }
@@ -690,7 +706,9 @@ internal class DashboardHost(
                                     }
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
-                                if (opened != null) ChatPane(opened, true, appearance)
+                                if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
+                                    ChatPane(opened, true, appearance)
+                                }
                                 else homeState.SaveableStateProvider(homeScope) { HomeScreen(state, homeActions) }
                             }
                         }

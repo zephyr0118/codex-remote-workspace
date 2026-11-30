@@ -304,6 +304,10 @@ internal fun ChatMediaDialog(preview: MediaPreviewUiState, onDismiss: () -> Unit
                     }
                 }
             }
+            if (preview.bitmap != null && preview.detail.isNotBlank()) {
+                Text(preview.detail, Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
+                    style = CodexTypography.captionMeta, color = colors.textSecondary)
+            }
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 val bitmap = preview.bitmap
                 when {
@@ -314,7 +318,9 @@ internal fun ChatMediaDialog(preview: MediaPreviewUiState, onDismiss: () -> Unit
                             translationX = translation.x
                             translationY = translation.y
                         }, contentScale = ContentScale.Fit)
-                    preview.loading -> {
+                    preview.loading -> Column(horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+                        Text("正在加载预览", color = colors.textSecondary, style = CodexTypography.bodyDefault)
                         val progress = preview.progress
                         if (progress == null) CircularProgressIndicator()
                         else LinearProgressIndicator(progress = { progress.coerceIn(0, 100) / 100f }, Modifier.fillMaxWidth(0.6f))

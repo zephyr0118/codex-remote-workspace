@@ -161,6 +161,8 @@ data class ComposerUiState(
     val sending: Boolean = false,
     val preparing: Boolean = false,
     val canQueue: Boolean = false,
+    val validation: String = "",
+    val acceptedSubmissions: Long = 0L,
 )
 
 data class ResponseTiming(val turnId: String, val elapsedSeconds: Long)

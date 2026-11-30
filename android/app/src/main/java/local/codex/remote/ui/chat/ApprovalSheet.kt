@@ -67,6 +67,7 @@ fun PendingApprovalCard(
     modifier: Modifier = Modifier,
     submitting: Boolean = false,
     additionalCount: Int = 0,
+    compact: Boolean = false,
 ) {
     val colors = CodexTheme.colors
     val question = request.kind == PendingRequestKind.QUESTION
@@ -97,12 +98,12 @@ fun PendingApprovalCard(
                     if (!question) Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(17.dp))
                 }
             }
-            if (question) {
+            if (!compact && question) {
                 request.questions.firstOrNull()?.question?.takeIf { it.isNotBlank() }?.let { prompt ->
                     Text(prompt, style = CodexTypography.bodyDefault, color = colors.textSecondary,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-            } else {
+            } else if (!compact) {
                 val preview = request.command.ifBlank { request.grantRoot.ifBlank { request.workingDirectory } }
                 if (preview.isNotBlank()) ApprovalCodeBox(preview.take(1_800), maxLines = 2)
                 else if (request.reason.isNotBlank()) Text(request.reason, style = CodexTypography.bodyDefault,
