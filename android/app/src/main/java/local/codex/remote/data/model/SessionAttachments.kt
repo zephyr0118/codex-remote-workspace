@@ -108,9 +108,11 @@ internal class SessionAttachments(private val context: Context) {
             for ((index, uri) in uris.withIndex()) {
                 interrupted()
                 if (result[index] != null) continue
-                val budget = minOf(inlinePhotoLimit, minOf(inlineRemaining, totalRemaining) / images--)
+                val compress = local.codex.remote.data.local.PreferencesStore.get(context).compressImages.value
+                val perPhotoCap = if (compress) inlinePhotoLimit else inlinePhotoLimit * 3
+                val budget = minOf(perPhotoCap, minOf(inlineRemaining, totalRemaining) / images--)
                 require(budget >= 1024) { "剩余附件空间不足以加入这些照片。" }
-                val photo = picture(uri, budget)
+                val photo = picture(uri, budget, maxEdge = if (compress) 1400 else 2400)
                 result[index] = photo
                 inlineRemaining -= photo.bytes
                 totalRemaining -= photo.bytes
@@ -156,7 +158,7 @@ internal class SessionAttachments(private val context: Context) {
         }
     }
 
-    private fun picture(uri: Uri, budget: Int): PreparedAttachment {
+    private fun picture(uri: Uri, budget: Int, maxEdge: Int = 1400): PreparedAttachment {
         val name = runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { row ->
                 if (row.moveToFirst()) row.getString(0) else null
@@ -165,7 +167,7 @@ internal class SessionAttachments(private val context: Context) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         source(uri).use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IOException("Invalid image")
-        val options = BitmapFactory.Options().apply { inSampleSize = imageSample(bounds, 1400) }
+        val options = BitmapFactory.Options().apply { inSampleSize = imageSample(bounds, maxEdge) }
         var bitmap = source(uri).use { BitmapFactory.decodeStream(it, null, options) } ?: throw IOException("Invalid image")
         try {
             val rotation = runCatching { source(uri).use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1) } }

@@ -34,7 +34,7 @@ private data class NoticePreferences(val hideDetails: Boolean, val shortcuts: Bo
 
 internal fun approvalShortcutAllowed(enabled: Boolean, kind: PendingRequestKind, decision: String): Boolean =
     enabled && kind != PendingRequestKind.QUESTION && (decision == "decline" ||
-        decision == "accept" && kind == PendingRequestKind.FILE_CHANGES)
+        decision == "accept" && (kind == PendingRequestKind.FILE_CHANGES || kind == PendingRequestKind.COMMAND))
 
 internal fun approvalStillValid(
     target: AlertTarget,

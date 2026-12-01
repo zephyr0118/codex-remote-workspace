@@ -25,8 +25,13 @@ class BackgroundConnectionService : Service() {
     private var alerts: WorkspaceAlerts? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notifications = getSystemService(NotificationManager::class.java)
         val preferences = PreferencesStore.get(this)
+        if (intent?.action == ACTION_STOP) {
+            preferences.setBackgroundConnection(false)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val notifications = getSystemService(NotificationManager::class.java)
         if (!preferences.backgroundConnection.value) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -35,11 +40,15 @@ class BackgroundConnectionService : Service() {
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stopPending = PendingIntent.getService(this, 1,
+            Intent(this, BackgroundConnectionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notice = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("远程工作台保持连接")
             .setContentText("后台连接已开启。网络恢复后会同步状态。")
             .setContentIntent(open)
+            .addAction(0, "停止连接", stopPending)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .build()
@@ -70,5 +79,6 @@ class BackgroundConnectionService : Service() {
     private companion object {
         const val CHANNEL = "codex-desktop-connection"
         const val NOTIFICATION = 83
+        const val ACTION_STOP = "local.codex.remote.STOP_BACKGROUND_CONNECTION"
     }
 }

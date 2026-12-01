@@ -38,6 +38,14 @@ class PreferencesStore private constructor(context: Context) {
     val privateNotifications: StateFlow<Boolean> = hideNotificationDetails.asStateFlow()
     private val allowNotificationActions = MutableStateFlow(settings.getBoolean("approval-shortcuts", false))
     val approvalShortcuts: StateFlow<Boolean> = allowNotificationActions.asStateFlow()
+    private val compressPhotoUploads = MutableStateFlow(settings.getBoolean("compress-photo-uploads", true))
+    val compressImages: StateFlow<Boolean> = compressPhotoUploads.asStateFlow()
+
+    fun setCompressImages(enabled: Boolean) {
+        if (compressPhotoUploads.value == enabled) return
+        settings.edit().putBoolean("compress-photo-uploads", enabled).apply()
+        compressPhotoUploads.value = enabled
+    }
 
     fun setApprovalShortcuts(enabled: Boolean) {
         settings.edit().putBoolean("approval-shortcuts", enabled).apply()

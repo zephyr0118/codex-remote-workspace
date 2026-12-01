@@ -1,9 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { freemem, totalmem } from "node:os";
 import { dirname, isAbsolute } from "node:path";
 
 const connectionPhases = new Set(["connecting", "ready", "offline"]);
 const safeCode = (code) => Number.isInteger(code) && code >= 1000 && code <= 4999;
+
+export function hostHealthSnapshot() {
+  const total = totalmem();
+  const free = freemem();
+  const memUsedPct = total > 0 ? Math.round(((total - free) / total) * 100) : 0;
+  const freeMemMb = Math.round(free / (1024 * 1024));
+  return { memUsedPct, freeMemMb, overloaded: memUsedPct >= 90 || freeMemMb < 512 };
+}
 
 export function statusSnapshot({ routes = [], executable, pid, childPid, now = Date.now(), running = true, failure }) {
   const connections = routes.map(({ kind, phase, phoneCount, lastHeartbeat, code }) => ({
@@ -29,6 +38,7 @@ export function statusSnapshot({ routes = [], executable, pid, childPid, now = D
     childPid: Number.isInteger(childPid) && childPid > 0 ? childPid : null,
     lastHeartbeat: latest,
     lastError: failure === "CONFIGURATION" ? "Configuration rejected" : error ? "WebSocket " + error.code : null,
+    hostHealth: hostHealthSnapshot(),
     routes: connections,
   };
 }

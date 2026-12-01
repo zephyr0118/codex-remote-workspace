@@ -231,7 +231,8 @@ internal class SessionHistory(
 
     private suspend fun itemPage(cursor: String, direction: String, initialLimit: Int = 16, turn: String = ""): JSONObject {
         var limit = initialLimit
-        var defer = false
+        // Headers-only memory-saving mode for older historical pages: defer heavy command/tool outputs until tapped.
+        var defer = direction == "desc" && cursor.isNotEmpty()
         while (true) {
             val args = Json.of("threadId", threadId, "sortDirection", direction, "limit", limit)
             if (cursor.isNotEmpty()) args.put("cursor", cursor)

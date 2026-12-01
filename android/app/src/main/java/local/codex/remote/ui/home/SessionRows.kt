@@ -267,6 +267,13 @@ private fun SessionCard(
                             StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
                             Text("执行中", color = colors.statusRunning, style = CodexTypography.captionMeta)
                         }
+                    } else if (thread.readyAttention) {
+                        Spacer(Modifier.width(CodexSpacing.small))
+                        Text(
+                            "已就绪",
+                            Modifier.background(colors.diffAddBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
+                            color = colors.diffAddText, style = CodexTypography.captionMeta,
+                        )
                     }
                 }
             }

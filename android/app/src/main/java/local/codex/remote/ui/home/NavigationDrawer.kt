@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
@@ -259,6 +260,12 @@ private fun DrawerContent(
                 }
             }
         }
+        val drawerContext = androidx.compose.ui.platform.LocalContext.current
+        DrawerNavRow("导出脱敏诊断", Icons.Rounded.BugReport, selected = false) {
+            actions.onDrawerChange(false)
+            shareDiagnosticsReport(drawerContext, state)
+        }
+        Spacer(Modifier.height(CodexSpacing.grid))
         DrawerConnectionCard(state, actions) { navigate(actions.onPairing) }
         Spacer(Modifier.height(CodexSpacing.small))
     }

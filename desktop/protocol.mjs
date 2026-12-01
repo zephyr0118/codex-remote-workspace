@@ -96,6 +96,31 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   let phase = "connecting";
   let code;
   let lastHeartbeat = 0;
+  const maxReplayBuffer = 128;
+  const replayTtlMs = 30_000;
+  const outboundBuffer = [];
+
+  function flushOutbound(attempt) {
+    if (!attempt?.ready || !attempt.peer || attempt.socket?.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    while (outboundBuffer.length > 0) {
+      const next = outboundBuffer[0];
+      if (now - next.queuedAt > replayTtlMs) {
+        outboundBuffer.shift();
+        continue;
+      }
+      if (attempt.socket.bufferedAmount > 1_000_000) {
+        retire(attempt, 4008, "Stream recovery required");
+        return;
+      }
+      try {
+        attempt.socket.send(next.sealed);
+        outboundBuffer.shift();
+      } catch {
+        return;
+      }
+    }
+  }
 
   function report(next, observed) {
     phase = next === "closed" ? "offline" : next;
@@ -176,6 +201,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
         if (frame.type === "peer" && typeof frame.online === "boolean") {
           attempt.peer = frame.online;
           attempt.phoneCount = !attempt.peer ? 0 : Number.isInteger(frame.count) && frame.count >= 1 && frame.count <= 4 ? frame.count : 1;
+          if (attempt.peer) flushOutbound(attempt);
           onPeer(attempt.peer);
         } else if (typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
         else if (frame.type === "pong" && attempt.heartbeat) lastHeartbeat = Date.now();
@@ -220,10 +246,22 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     },
     deliver(message, { gzip = false } = {}) {
       const attempt = active;
+      let sealed;
+      try { sealed = seal(key, message, gzip); } catch { return false; }
       // A request can arrive before the relay's presence update reaches this socket.
       if (attempt?.ready && (attempt.peer || message.type === "result") && attempt.socket.readyState === WebSocket.OPEN) {
         if (attempt.socket.bufferedAmount > 1_000_000) retire(attempt, 4008, "Stream recovery required");
-        else try { attempt.socket.send(seal(key, message, gzip)); return true; } catch {}
+        else {
+          try {
+            if (outboundBuffer.length > 0 && attempt.peer) flushOutbound(attempt);
+            attempt.socket.send(sealed);
+            return true;
+          } catch {}
+        }
+      }
+      if (!stopped && (message.type === "event" || message.type === "result")) {
+        outboundBuffer.push({ sealed, queuedAt: Date.now() });
+        while (outboundBuffer.length > maxReplayBuffer) outboundBuffer.shift();
       }
       return false;
     },

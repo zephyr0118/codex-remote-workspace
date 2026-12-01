@@ -1,26 +1,40 @@
 package local.codex.remote.ui.home
 
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -28,7 +42,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.codex.remote.BuildConfig
 import local.codex.remote.ui.theme.CodexShapes
@@ -38,9 +54,20 @@ import local.codex.remote.ui.theme.CodexTypography
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-internal data class AppUpdateInfo(val version: String, val downloadUrl: String)
+internal data class AppUpdateInfo(
+    val version: String,
+    val downloadUrl: String,
+    val notes: String = "",
+    val expectedSha256: String = "",
+)
+
+private val sha256Pattern = Regex("""(?i)\b([0-9a-f]{64})\b""")
+private const val UPDATE_PREFS = "codex-app-update-cache"
+private const val CHECK_INTERVAL_MS = 24 * 60 * 60_000L
 
 internal fun isNewerVersion(remote: String, current: String): Boolean {
     fun parts(raw: String) = raw.trim().removePrefix("v").removePrefix("V")
@@ -56,11 +83,32 @@ internal fun isNewerVersion(remote: String, current: String): Boolean {
     return false
 }
 
-private suspend fun fetchLatestRelease(): AppUpdateInfo? = withContext(Dispatchers.IO) {
-    runCatching {
+internal fun extractSha256FromNotes(notes: String): String =
+    sha256Pattern.find(notes)?.groupValues?.get(1)?.lowercase().orEmpty()
+
+private fun loadCachedUpdate(context: Context): AppUpdateInfo? {
+    val prefs = context.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+    val version = prefs.getString("version", "").orEmpty()
+    val url = prefs.getString("url", "").orEmpty()
+    if (version.isBlank() || url.isBlank() || !isNewerVersion(version, BuildConfig.VERSION_NAME)) return null
+    return AppUpdateInfo(
+        version = version,
+        downloadUrl = url,
+        notes = prefs.getString("notes", "").orEmpty(),
+        expectedSha256 = prefs.getString("sha256", "").orEmpty(),
+    )
+}
+
+private suspend fun checkLatestRelease(context: Context, force: Boolean = false): AppUpdateInfo? = withContext(Dispatchers.IO) {
+    val prefs = context.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+    val lastChecked = prefs.getLong("checkedAt", 0L)
+    if (!force && System.currentTimeMillis() - lastChecked < CHECK_INTERVAL_MS) {
+        return@withContext loadCachedUpdate(context)
+    }
+    val fetched = runCatching {
         val client = OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
             .build()
         val req = Request.Builder()
             .url("https://api.github.com/repos/zephyr0118/codex-remote-workspace/releases/latest")
@@ -69,10 +117,9 @@ private suspend fun fetchLatestRelease(): AppUpdateInfo? = withContext(Dispatche
             .build()
         client.newCall(req).execute().use { res ->
             if (!res.isSuccessful) return@runCatching null
-            val body = res.body?.string().orEmpty()
-            val json = JSONObject(body)
+            val json = JSONObject(res.body?.string().orEmpty())
             val tag = json.optString("tag_name")
-            if (!isNewerVersion(tag, BuildConfig.VERSION_NAME)) return@runCatching null
+            val body = json.optString("body")
             val assets = json.optJSONArray("assets")
             var apkUrl = ""
             if (assets != null) {
@@ -85,19 +132,129 @@ private suspend fun fetchLatestRelease(): AppUpdateInfo? = withContext(Dispatche
                 }
             }
             val url = apkUrl.ifBlank { json.optString("html_url") }
-            if (url.isBlank()) null else AppUpdateInfo(tag, url)
+            val sha = extractSha256FromNotes(body)
+            prefs.edit()
+                .putLong("checkedAt", System.currentTimeMillis())
+                .putString("version", tag)
+                .putString("url", url)
+                .putString("notes", body)
+                .putString("sha256", sha)
+                .apply()
+            if (url.isBlank() || !isNewerVersion(tag, BuildConfig.VERSION_NAME)) null
+            else AppUpdateInfo(tag, url, body, sha)
         }
     }.getOrNull()
+    fetched ?: loadCachedUpdate(context)
 }
 
+private fun certSha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+@Suppress("DEPRECATION")
+private fun signingDigests(pm: PackageManager, info: android.content.pm.PackageInfo?): Set<String> {
+    if (info == null) return emptySet()
+    val sigs = if (Build.VERSION.SDK_INT >= 28) {
+        info.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }
+    } else info.signatures
+    return sigs?.map { certSha256Hex(it.toByteArray()) }?.toSet().orEmpty()
+}
+
+@Suppress("DEPRECATION")
+private fun verifyApkArchive(context: Context, file: File, expectedSha256: String): String? {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(32 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            digest.update(buf, 0, n)
+        }
+    }
+    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+    if (expectedSha256.isNotEmpty() && !actualSha.equals(expectedSha256, ignoreCase = true)) {
+        return "安装包 SHA-256 校验失败，已中止安装。"
+    }
+    val pm = context.packageManager
+    val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+    val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
+        ?: return "下载的安装包无效或已损坏。"
+    if (archive.packageName != context.packageName) {
+        return "安装包标识不匹配（${archive.packageName}），已阻止安装。"
+    }
+    val archiveCode = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode else archive.versionCode.toLong()
+    if (archiveCode <= BuildConfig.VERSION_CODE.toLong()) {
+        return "安装包版本号（$archiveCode）不高于当前版本。"
+    }
+    val installed = pm.getPackageInfo(context.packageName, flags)
+    val installedCerts = signingDigests(pm, installed)
+    val archiveCerts = signingDigests(pm, archive)
+    if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() && installedCerts != archiveCerts) {
+        return "签名证书与当前应用不一致，已拒绝安装。"
+    }
+    return null
+}
+
+private suspend fun downloadAndVerifyApk(
+    context: Context,
+    info: AppUpdateInfo,
+    onProgress: (Float) -> Unit,
+): Result<File> = withContext(Dispatchers.IO) {
+    runCatching {
+        val dir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val safeVer = info.version.replace(Regex("[^a-zA-Z0-9._-]"), "")
+        val target = File(dir, "codex-remote-android-$safeVer.apk")
+        val client = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url(info.downloadUrl)
+            .header("User-Agent", "codex-remote-android/${BuildConfig.VERSION_NAME}")
+            .build()
+        client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) error("下载失败（HTTP ${res.code}）")
+            val body = res.body ?: error("空响应体")
+            val total = body.contentLength()
+            var copied = 0L
+            body.byteStream().use { input ->
+                target.outputStream().use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        output.write(buf, 0, n)
+                        copied += n
+                        if (total > 0) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+        }
+        val err = verifyApkArchive(context, target, info.expectedSha256)
+        if (err != null) {
+            target.delete()
+            error(err)
+        }
+        target
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AppUpdateBanner() {
     val colors = CodexTheme.colors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var update by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var dismissed by rememberSaveable { mutableStateOf(false) }
+    var showSheet by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0f) }
+    var statusError by remember { mutableStateOf("") }
+
     LaunchedEffect(Unit) {
-        if (!dismissed) update = fetchLatestRelease()
+        if (!dismissed) update = checkLatestRelease(context, force = false)
     }
     val info = update?.takeIf { !dismissed } ?: return
     Surface(
@@ -120,13 +277,85 @@ internal fun AppUpdateBanner() {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            TextButton(onClick = {
-                runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
-                }
-            }) { Text("下载") }
+            TextButton(onClick = { statusError = ""; showSheet = true }) { Text("查看更新") }
             IconButton(onClick = { dismissed = true }, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Rounded.Close, "忽略", Modifier.size(16.dp), tint = colors.textSecondary)
+            }
+        }
+    }
+
+    if (showSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { if (!downloading) showSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surfaceBase,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+            ) {
+                Text("新版本 ${info.version}（当前 v${BuildConfig.VERSION_NAME}）",
+                    style = CodexTypography.screenTitle, color = colors.textPrimary)
+                Text(
+                    info.notes.ifBlank { "包含稳定性与体验优化，下载完成后将自动校验 SHA-256 与签名证书。" },
+                    style = CodexTypography.bodyDefault,
+                    color = colors.textSecondary,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                )
+                if (downloading) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    Text("正在下载并校验安装包… ${(progress * 100).toInt()}%",
+                        style = CodexTypography.captionMeta, color = colors.textSecondary)
+                }
+                if (statusError.isNotEmpty()) {
+                    Text(statusError, style = CodexTypography.captionMeta, color = colors.diffDelText)
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = CodexSpacing.large),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+                            }
+                        },
+                        enabled = !downloading,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("浏览器下载") }
+                    Button(
+                        onClick = {
+                            downloading = true
+                            progress = 0f
+                            statusError = ""
+                            scope.launch {
+                                val res = downloadAndVerifyApk(context, info) { p -> progress = p }
+                                downloading = false
+                                res.onSuccess { apkFile ->
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.session-export",
+                                            apkFile,
+                                        )
+                                        val install = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(uri, "application/vnd.android.package-archive")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(install)
+                                        showSheet = false
+                                    }.onFailure {
+                                        statusError = "无法拉起系统安装器，请点左侧浏览器下载。"
+                                    }
+                                }.onFailure { err ->
+                                    statusError = err.message ?: "下载或校验失败。"
+                                }
+                            }
+                        },
+                        enabled = !downloading && info.downloadUrl.endsWith(".apk", ignoreCase = true),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("校验并安装") }
+                }
             }
         }
     }

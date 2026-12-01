@@ -142,4 +142,24 @@ class V5UxHelpersTest {
         assertTrue(local.codex.remote.ui.home.isNewerVersion("v3.0.1", "3.0.0"))
         assertFalse(local.codex.remote.ui.home.isNewerVersion("v3.0.0", "3.0.0"))
     }
+
+    @Test
+    fun v31BenchmarkUpgradesSanitizeDiagnosticsExtractShaAndAllowCommandNotificationApproval() {
+        val notes = "- 版本号：v3.1.0\n- SHA-256：`e2859212591c32e4897785346fef2ccc7a89f31b985955ddf53c7f7c3307295c`"
+        assertEquals(
+            "e2859212591c32e4897785346fef2ccc7a89f31b985955ddf53c7f7c3307295c",
+            local.codex.remote.ui.home.extractSha256FromNotes(notes),
+        )
+        val leaky = "Authorization: Bearer super_secret_token_value_123456\n{\"token\":\"my-secret-abc\",\"sealed\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}"
+        val clean = local.codex.remote.ui.home.sanitizeDiagnostics(leaky)
+        assertFalse(clean.contains("super_secret_token_value_123456"))
+        assertFalse(clean.contains("my-secret-abc"))
+        assertFalse(clean.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+        assertTrue(clean.contains("[REDACTED]"))
+
+        assertTrue(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))
+        assertTrue(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.FILE_CHANGES, "accept"))
+        assertFalse(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.QUESTION, "accept"))
+        assertFalse(local.codex.remote.approvalShortcutAllowed(false, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))
+    }
 }

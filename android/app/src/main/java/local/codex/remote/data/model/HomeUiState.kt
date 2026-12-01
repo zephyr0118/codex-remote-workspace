@@ -22,6 +22,7 @@ data class ThreadUiState(
     val archived: Boolean = false,
     val pendingCount: Int = 0,
     val preview: String = "",
+    val readyAttention: Boolean = false,
 ) {
     val running: Boolean get() = when (status) {
         "active", "inProgress", "in_progress", "running" -> true

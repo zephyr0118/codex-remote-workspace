@@ -221,6 +221,7 @@ fun ChatMessageList(
     onFocusConsumed: () -> Unit = {},
     headerScroll: Int = 0,
     onHeaderScrollConsumed: () -> Unit = {},
+    onImmersiveChange: (Boolean) -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
@@ -292,17 +293,22 @@ fun ChatMessageList(
     val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
         thinking, replyMark))
     val renderedTailLength by rememberUpdatedState(documents[latestReply?.id()]?.source?.length)
-    val userScroll = remember(list) {
+    val userScroll = remember(list, onImmersiveChange) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
                     hasDragged = true
                     following = false
                     jumpRequested = false
+                    if (available.y < -18f && list.firstVisibleItemIndex > 0) onImmersiveChange(true)
+                    else if (available.y > 14f) onImmersiveChange(false)
                 }
                 return Offset.Zero
             }
         }
+    }
+    LaunchedEffect(nearEnd) {
+        if (nearEnd) onImmersiveChange(false)
     }
 
     fun loadEarlier() {
