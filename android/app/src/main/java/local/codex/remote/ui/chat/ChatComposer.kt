@@ -85,7 +85,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import local.codex.remote.RemoteLink
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
@@ -121,7 +120,7 @@ internal fun ChatComposer(
     threadId: String,
     composer: ComposerUiState,
     ready: Boolean,
-    connection: RemoteLink.State,
+    connection: ChatConnectionStatus,
     running: Boolean,
     activeTurn: String,
     methods: Set<String>,
@@ -148,9 +147,9 @@ internal fun ChatComposer(
         composer.preparing -> "正在准备附件"
         composer.upload != null -> "正在上传附件"
         composer.sending -> "正在等待电脑确认"
-        !ready && connection == RemoteLink.State.NO_NETWORK -> "手机网络已断开，草稿会保存在手机。"
-        !ready && connection == RemoteLink.State.ONLINE -> if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
-        !ready -> "电脑离线，草稿会保存在手机。"
+        !ready && connection == ChatConnectionStatus.SYNCING ->
+            if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
+        !ready -> connection.draftHint
         running && !canSteer && steerSupported &&
             (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) -> "正在同步当前轮，插队将在同步后可用。"
         running && !canQueue && !canSteer -> "当前会话暂时不能插队或排队。"
@@ -253,7 +252,7 @@ internal fun ChatComposer(
                 }
             }
             val transferStatus = when {
-                connection == RemoteLink.State.NO_NETWORK -> "等待网络恢复"
+                connection == ChatConnectionStatus.PHONE_OFFLINE -> "等待网络恢复"
                 !ready -> "等待电脑重连"
                 else -> "正在上传"
             }

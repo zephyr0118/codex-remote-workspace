@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -113,12 +114,13 @@ class WorkspaceUiTest {
         await("qa-quote-draft", exact = false)
     }
 
-    @Test fun airplaneModeShowsPhoneOfflineAndResumesTheSameDraft() = withRenderingFixture {
+    @Test fun airplaneModeShowsPhoneOfflineAndResumesTheSameDraft() = withRenderingFixture { scenario ->
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("networkRecoveryFixture") == "true" && Build.HARDWARE == "ranchu")
         assumeTrue(runInput("settings get global airplane_mode_on").trim() == "0")
         val wifi = runInput("settings get global wifi_on").trim() == "1"
         val cellular = runInput("settings get global mobile_data").trim() == "1"
+        val recoverInBackground = args.getString("networkBackgroundFixture") == "true"
         val manager = checkNotNull(runner.targetContext.getSystemService(ConnectivityManager::class.java))
         val draft = "preview-format-whitespace"
         setNetworkDraft("preview-format-reconnect")
@@ -128,7 +130,7 @@ class WorkspaceUiTest {
             runInput("svc data disable")
             val lostAt = awaitDefaultNetwork(manager, available = false)
             try {
-                awaitNode("手机已断网", timeoutMs = 8_000L) { it.isVisibleToUser && matches(it, "手机已断网", false) }
+                awaitLiveConnectionStatus("手机已断网", timeoutMs = 8_000L)
             } catch (failure: AssertionError) {
                 val status = listOf("桌面已连接", "正在重连", "桌面离线").firstOrNull { text ->
                     automation.rootInActiveWindow?.let { root ->
@@ -136,20 +138,28 @@ class WorkspaceUiTest {
                     } != null
                 }
                 android.util.Log.i("CodexNetworkQa", "未及时识别手机断网，界面状态为 ${status.orEmpty()}")
+                capture("phone-network-missing-status")
                 throw failure
             }
             android.util.Log.i("CodexNetworkQa", "default-network-lost-to-ui-ms=${SystemClock.elapsedRealtime() - lostAt}")
             setNetworkDraft(draft)
-            await("手机网络已断开，草稿会保存在手机。")
+            awaitNode("断网草稿提示", freshTree = true) {
+                it.isVisibleToUser && matches(it, "手机网络已断开，草稿会保存在手机。", true)
+            }
+            awaitNode("草稿保留在输入框", freshTree = true) {
+                it.isVisibleToUser && it.isEditable && matches(it, draft, true)
+            }
             capture("phone-network-offline-draft")
+            if (recoverInBackground) scenario.moveToState(Lifecycle.State.CREATED)
         } finally {
             runInput("cmd connectivity airplane-mode disable")
             runInput(if (wifi) "svc wifi enable" else "svc wifi disable")
             runInput(if (cellular) "svc data enable" else "svc data disable")
         }
         val restoredAt = awaitDefaultNetwork(manager, available = true)
-        awaitNode("桌面已连接", timeoutMs = 15_000L) { it.isVisibleToUser && matches(it, "桌面已连接", false) }
-        val send = awaitNode("重连后草稿可发送", timeoutMs = 5_000L) {
+        if (recoverInBackground) scenario.moveToState(Lifecycle.State.RESUMED)
+        awaitLiveConnectionStatus("桌面已连接", timeoutMs = 15_000L)
+        val send = awaitNode("重连后草稿可发送", timeoutMs = 5_000L, freshTree = true) {
             it.isVisibleToUser && it.isEnabled && matches(it, "发送消息", true)
         }
         android.util.Log.i("CodexNetworkQa", "default-network-restored-to-ready-ms=${SystemClock.elapsedRealtime() - restoredAt}")
@@ -157,6 +167,45 @@ class WorkspaceUiTest {
         tapNode(send)
         // The fixture returns this marker only for the exact draft entered while offline.
         await("WHITESPACE-QA-END", exact = false)
+    }
+
+    private fun awaitLiveConnectionStatus(expected: String, timeoutMs: Long, exact: Boolean = false) {
+        val statuses = listOf("手机已断网", "桌面已连接", "正在连接", "正在重连", "正在同步", "等待电脑上线", "桌面离线", "执行中")
+        awaitNode(expected, timeoutMs, freshTree = true) { node ->
+            (Build.VERSION.SDK_INT >= 34 || statuses.any { matches(node, it, false) } && node.refresh()) &&
+                node.isVisibleToUser && matches(node, expected, exact)
+        }
+    }
+
+    @Test fun relayLossShowsReconnectingAndPreservesRunningDraft() = withRenderingFixture {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("relayRecoveryFixture") == "true")
+        val manager = checkNotNull(runner.targetContext.getSystemService(ConnectivityManager::class.java))
+        enterFixturePrompt("preview-format-stop")
+        await("停止当前执行")
+        awaitLiveConnectionStatus("执行中", timeoutMs = 8_000L)
+        val draft = "preview-format-steer"
+        setNetworkDraft(draft)
+        android.util.Log.i("CodexNetworkQa", "relay-cut-ready")
+        awaitLiveConnectionStatus("正在重连", timeoutMs = 30_000L, exact = true)
+        assertTrue("中转中断时手机仍有网络", manager.activeNetwork != null)
+        awaitNode("正在重连时的草稿提示", freshTree = true) {
+            it.isVisibleToUser && matches(it, "正在重连电脑，草稿会保存在手机。", true)
+        }
+        awaitNode("重连时保留插队草稿", freshTree = true) {
+            it.isVisibleToUser && it.isEditable && matches(it, draft, true)
+        }
+        capture("relay-reconnecting-with-draft")
+        android.util.Log.i("CodexNetworkQa", "relay-restore-ready")
+        awaitLiveConnectionStatus("执行中", timeoutMs = 30_000L)
+        val steer = awaitNode("重连后可以插队", freshTree = true) {
+            it.isVisibleToUser && it.isEnabled && matches(it, "插队", true)
+        }
+        tapNode(steer)
+        awaitNode("原草稿进入当前执行轮") {
+            it.isVisibleToUser && !it.isEditable && matches(it, draft, true)
+        }
+        capture("relay-restored-steering")
+        tap("停止当前执行")
     }
 
     private fun setNetworkDraft(text: String) {
@@ -817,11 +866,11 @@ class WorkspaceUiTest {
         runInput("input keyevent 279")
     }
 
-    private fun withRenderingFixture(block: () -> Unit) {
+    private fun withRenderingFixture(block: (ActivityScenario<MainActivity>) -> Unit) {
         val parameters = InstrumentationRegistry.getArguments()
         val profile = parameters.getString("fixtureProfile").orEmpty()
         assumeTrue(parameters.getString("formatFixtures") == "true" && profile in setOf("Mobile QA 合成", "10.0.2.2"))
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             try {
                 await(profile, exact = false)
                 val create = awaitNode("新建会话") { it.isVisibleToUser && it.isEnabled && matches(it, "新建会话", true) }
@@ -832,7 +881,7 @@ class WorkspaceUiTest {
                 if (matches(destination, "选择新会话所在的项目。", true)) tap("USB 示例项目")
                 await("开始和 Codex 对话")
                 await("桌面已连接", exact = false)
-                block()
+                block(scenario)
             } catch (error: AssertionError) {
                 capture("fixture-ui-failure")
                 throw error
@@ -912,10 +961,13 @@ class WorkspaceUiTest {
         label: String,
         timeoutMs: Long = 50_000L,
         includeAllWindows: Boolean = false,
+        freshTree: Boolean = false,
         match: (AccessibilityNodeInfo) -> Boolean,
     ): AccessibilityNodeInfo {
         val until = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < until) {
+            // The cached virtual tree can predate an already rendered network transition.
+            if (freshTree && Build.VERSION.SDK_INT >= 34) automation.clearCache()
             automation.rootInActiveWindow?.let { find(it, match) }?.let { return it }
             if (includeAllWindows) {
                 automation.windows.firstNotNullOfOrNull { it.root?.let { root -> find(root, match) } }?.let { return it }

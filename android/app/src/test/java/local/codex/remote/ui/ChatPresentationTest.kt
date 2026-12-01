@@ -2,7 +2,9 @@ package local.codex.remote.ui
 
 import kotlinx.coroutines.runBlocking
 import local.codex.remote.Json
+import local.codex.remote.RemoteLink
 import local.codex.remote.Timeline
+import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ConversationEntry
 import local.codex.remote.ui.chat.ConversationListItem
 import local.codex.remote.ui.chat.MarkdownRequest
@@ -10,6 +12,7 @@ import local.codex.remote.data.model.PatchLine
 import local.codex.remote.ui.chat.PreparedReply
 import local.codex.remote.ui.chat.ReplyMarkdownCache
 import local.codex.remote.ui.chat.activitySummary
+import local.codex.remote.ui.chat.chatConnectionStatus
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
 import local.codex.remote.ui.chat.findChatHistory
@@ -37,6 +40,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatPresentationTest {
+    @Test fun `connection state takes priority over a cached running turn`() {
+        val disconnected = mapOf(
+            RemoteLink.State.NO_NETWORK to ChatConnectionStatus.PHONE_OFFLINE,
+            RemoteLink.State.RETRYING to ChatConnectionStatus.RECONNECTING,
+            RemoteLink.State.CONNECTING to ChatConnectionStatus.CONNECTING,
+            RemoteLink.State.PEER_OFFLINE to ChatConnectionStatus.WAITING_FOR_PC,
+            RemoteLink.State.REJECTED to ChatConnectionStatus.REJECTED,
+            RemoteLink.State.UNPAIRED to ChatConnectionStatus.UNPAIRED,
+        )
+        disconnected.forEach { (link, expected) ->
+            assertEquals(expected, chatConnectionStatus(link, ready = true, running = true))
+            assertTrue(expected.draftHint.isNotBlank())
+        }
+        assertEquals(ChatConnectionStatus.SYNCING, chatConnectionStatus(RemoteLink.State.ONLINE, ready = false, running = true))
+        assertEquals(ChatConnectionStatus.RUNNING, chatConnectionStatus(RemoteLink.State.ONLINE, ready = true, running = true))
+        assertEquals(ChatConnectionStatus.CONNECTED, chatConnectionStatus(RemoteLink.State.ONLINE, ready = true, running = false))
+    }
     @Test fun `conversation search keeps all matches in reverse order and skips hidden directives`() = runBlocking {
         val timeline = Timeline()
         repeat(100) { index ->

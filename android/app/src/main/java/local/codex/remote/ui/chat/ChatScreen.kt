@@ -60,8 +60,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,7 +77,6 @@ import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.local.builtInPrompts
 import local.codex.remote.data.model.SessionTab
-import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.components.LocalMarkdownFileLink
 import local.codex.remote.ui.components.MarkdownFileLinks
@@ -158,6 +159,8 @@ internal fun ChatScreen(
     val handleComposerFocus = remember { { focusComposer = false } }
     val changedFiles = state.diffDocument.files.size
     val running = state.activeTurn.isNotEmpty() || state.threadRunning || Timeline.isRunningStatus(state.latestStatus)
+    val readyToSend = state.ready && state.connection.state == RemoteLink.State.ONLINE
+    val connection = chatConnectionStatus(state.connection.state, readyToSend, running)
 
     val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -324,7 +327,8 @@ internal fun ChatScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .navigationBarsPadding().imePadding(),
     ) {
-        ChatTopBar(state, running, onBack, onNewThread, showBack, onTitle = {
+        ChatTopBar(state.title, state.projectName, connection, readyToSend && "thread/start" in state.methods,
+            onBack, onNewThread, showBack, onTitle = {
             immersiveReading = false
             viewModel.selectTab(SessionTab.CONVERSATION)
             headerScroll++
@@ -389,8 +393,8 @@ internal fun ChatScreen(
         }
         if (state.tab == SessionTab.CONVERSATION) {
             ChatComposer(
-                threadId = state.threadId, composer = state.composer, ready = state.ready, running = running,
-                connection = state.connection.state,
+                threadId = state.threadId, composer = state.composer, ready = readyToSend, running = running,
+                connection = connection,
                 activeTurn = state.activeTurn, methods = state.methods, maxAttachments = state.attachmentLimits.maxCount,
                 modelDisplayName = state.models.items.firstOrNull { it.id == state.composer.model }?.title,
                 focusRequested = focusComposer, onFocusHandled = handleComposerFocus, actions = composer,
@@ -512,27 +516,44 @@ internal fun ChatScreen(
     state.mediaPreview?.let { ChatMediaDialog(it, viewModel::dismissMediaPreview) }
 }
 
+internal enum class ChatConnectionStatus(val label: String, val draftHint: String = "") {
+    PHONE_OFFLINE("手机已断网", "手机网络已断开，草稿会保存在手机。"),
+    CONNECTING("正在连接", "正在连接电脑，草稿会保存在手机。"),
+    RECONNECTING("正在重连", "正在重连电脑，草稿会保存在手机。"),
+    WAITING_FOR_PC("等待电脑上线", "等待电脑上线，草稿会保存在手机。"),
+    REJECTED("连接验证失败", "连接验证失败，草稿会保存在手机。"),
+    UNPAIRED("未连接电脑", "未连接电脑，草稿会保存在手机。"),
+    SYNCING("正在同步"),
+    CONNECTED("桌面已连接"),
+    RUNNING("执行中"),
+}
+
+internal fun chatConnectionStatus(state: RemoteLink.State, ready: Boolean, running: Boolean) = when (state) {
+    RemoteLink.State.NO_NETWORK -> ChatConnectionStatus.PHONE_OFFLINE
+    RemoteLink.State.RETRYING -> ChatConnectionStatus.RECONNECTING
+    RemoteLink.State.CONNECTING -> ChatConnectionStatus.CONNECTING
+    RemoteLink.State.PEER_OFFLINE -> ChatConnectionStatus.WAITING_FOR_PC
+    RemoteLink.State.REJECTED -> ChatConnectionStatus.REJECTED
+    RemoteLink.State.UNPAIRED -> ChatConnectionStatus.UNPAIRED
+    RemoteLink.State.ONLINE -> when {
+        !ready -> ChatConnectionStatus.SYNCING
+        running -> ChatConnectionStatus.RUNNING
+        else -> ChatConnectionStatus.CONNECTED
+    }
+}
+
 @Composable
 private fun ChatTopBar(
-    state: SessionUiState, running: Boolean, onBack: () -> Unit, onNewThread: () -> Unit,
+    title: String, projectName: String, status: ChatConnectionStatus, canStart: Boolean,
+    onBack: () -> Unit, onNewThread: () -> Unit,
     showBack: Boolean, onTitle: () -> Unit, onMore: () -> Unit,
 ) {
     val colors = CodexTheme.colors
-    val tokens = remember(state.latestRequestTokens, state.contextWindow) {
-        val format = android.icu.text.CompactDecimalFormat.getInstance(java.util.Locale.getDefault(),
-            android.icu.text.CompactDecimalFormat.CompactStyle.SHORT)
-        if (state.latestRequestTokens <= 0) ""
-        else if (state.contextWindow <= 0) format.format(state.latestRequestTokens) + " Token"
-        else format.format(state.latestRequestTokens) + "/" + format.format(state.contextWindow) + " Token"
-    }
-    val phoneOffline = state.connection.state == RemoteLink.State.NO_NETWORK
-    val status = when {
-        phoneOffline -> "手机已断网"
-        (state.ready || state.rows.isNotEmpty()) && running -> "执行中"
-        state.ready || (state.connection.state == RemoteLink.State.ONLINE && state.rows.isNotEmpty()) -> "桌面已连接"
-        state.connection.state == RemoteLink.State.ONLINE -> "正在同步"
-        state.connection.state == RemoteLink.State.RETRYING -> "正在重连"
-        else -> "桌面离线"
+    val dotColor = when (status) {
+        ChatConnectionStatus.CONNECTED -> colors.statusOnline
+        ChatConnectionStatus.RUNNING, ChatConnectionStatus.SYNCING -> colors.statusRunning
+        ChatConnectionStatus.REJECTED -> colors.statusDanger
+        else -> colors.statusPending
     }
     Surface(color = colors.bgCanvas) {
         Row(
@@ -544,24 +565,21 @@ private fun ChatTopBar(
             }
             Column(Modifier.weight(1f).clip(CodexShapes.card).clickable(
                 onClickLabel = "回到会话最新消息", onClick = onTitle).padding(horizontal = CodexSpacing.small, vertical = 3.dp)) {
-                Text(state.title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
+                Text(title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    val color = when {
-                        phoneOffline -> colors.statusPending
-                        running -> colors.statusRunning
-                        state.ready -> colors.statusOnline
-                        else -> colors.textTertiary
+                    StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 5.dp)
+                    Text(status.label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
+                    if (projectName.isNotBlank()) {
+                        Text("· $projectName", Modifier.weight(1f), style = CodexTypography.captionMeta,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    StatusDot(color, running && !phoneOffline, 5.dp)
-                    val subtitle = listOf(status, state.projectName).filter(String::isNotBlank).joinToString(" · ")
-                    Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            IconButton(onClick = onNewThread, enabled = state.ready && "thread/start" in state.methods) {
-                Icon(Icons.Rounded.EditNote, "新建会话", tint = if (state.ready) colors.textPrimary else colors.textTertiary)
+            IconButton(onClick = onNewThread, enabled = canStart) {
+                Icon(Icons.Rounded.EditNote, "新建会话", tint = if (canStart) colors.textPrimary else colors.textTertiary)
             }
             IconButton(onClick = onMore) { Icon(Icons.Rounded.MoreHoriz, "会话操作", tint = colors.textPrimary) }
         }
