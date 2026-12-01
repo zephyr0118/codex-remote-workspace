@@ -195,11 +195,24 @@ try {
 
 // Keep the official transport byte-for-byte, including an oversized frame.
 // Injection is allowed between complete JSONL records only.
-export function pipeFrames(source, target, receive, afterFrame = () => {}) {
-  const maximum = 8 * 1024 * 1024;
+function extractBridgeReplyId(chunks, piece) {
+  let head = "";
+  for (const item of chunks) {
+    head += item.subarray(0, Math.max(0, 256 - head.length)).toString("utf8");
+    if (head.length >= 256) break;
+  }
+  if (head.length < 256 && piece) {
+    head += piece.subarray(0, 256 - head.length).toString("utf8");
+  }
+  const match = /"id"\s*:\s*"(codex-remote-bridge:[^"]+)"/u.exec(head);
+  return match ? match[1] : null;
+}
+
+export function pipeFrames(source, target, receive, afterFrame = () => {}, maximum = 32 * 1024 * 1024) {
   let buffered = [];
   let count = 0;
   let passthrough = false;
+  let dropOversized = false;
   let blocked = false;
 
   function output(bytes) {
@@ -216,12 +229,24 @@ export function pipeFrames(source, target, receive, afterFrame = () => {}) {
       const end = chunk.indexOf(10, start);
       const piece = chunk.subarray(start, end === -1 ? chunk.length : end + 1);
       start += piece.length;
-      if (passthrough || count + piece.length > maximum) {
-        for (const item of buffered) output(item);
+      if (dropOversized) {
+        if (end !== -1) dropOversized = false;
+      } else if (passthrough) {
         output(piece);
+        if (end !== -1) passthrough = false;
+      } else if (count + piece.length > maximum) {
+        const bridgeId = extractBridgeReplyId(buffered, piece);
+        const pending = buffered;
         buffered = [];
         count = 0;
-        passthrough = end === -1;
+        if (bridgeId) {
+          dropOversized = end === -1;
+          try { receive({ id: bridgeId, error: { code: -32000, message: "结果过大，请缩小页面大小后重试" } }); } catch {}
+        } else {
+          for (const item of pending) output(item);
+          output(piece);
+          passthrough = end === -1;
+        }
       } else if (end === -1) {
         buffered.push(piece);
         count += piece.length;
@@ -235,10 +260,10 @@ export function pipeFrames(source, target, receive, afterFrame = () => {}) {
         else if (transformed !== true) output(line);
       }
     }
-    if (!passthrough && count === 0) afterFrame();
+    if (!passthrough && !dropOversized && count === 0) afterFrame();
   });
   source.on("end", () => { for (const item of buffered) output(item); });
-  return () => !passthrough && count === 0;
+  return () => !passthrough && !dropOversized && count === 0;
 }
 
 function acquire(folder) {
