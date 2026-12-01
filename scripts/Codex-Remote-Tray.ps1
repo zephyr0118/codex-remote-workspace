@@ -8,38 +8,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The Codex Remote tray is available on Windows.' }
+. (Join-Path $PSScriptRoot 'BridgeConnectionStatus.ps1')
+$statusPaths = @(Get-BridgeStatusPaths $StatusDirectory)
+$statusWindowDirectory = $StatusDirectory
 $defaultDirectory = Join-Path $env:LOCALAPPDATA 'CodexRemotePairing'
-$packagedDirectory = Join-Path $env:LOCALAPPDATA 'Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\CodexRemotePairing'
 if (!$StatusDirectory) { $StatusDirectory = $defaultDirectory }
 $StatusDirectory = [IO.Path]::GetFullPath($StatusDirectory)
-$statusPath = Join-Path $StatusDirectory 'bridge-status.json'
-$packagedStatusPath = Join-Path $packagedDirectory 'bridge-status.json'
 
 function Read-TrayStatus {
-    $latest = $null
-    $latestUpdate = [DateTimeOffset]::MinValue
-    foreach ($path in @(if ($StatusDirectory -eq $defaultDirectory) { $statusPath; $packagedStatusPath } else { $statusPath })) {
-        try {
-            if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -gt 16384) { continue }
-            $result = [IO.File]::ReadAllText($path) | ConvertFrom-Json
-            if ($result.version -eq 1 -and $result.relay -cin 'online','connecting','offline' -and
-                ($result.phoneCount -is [int] -or $result.phoneCount -is [long]) -and $result.phoneCount -in (0..8) -and $result.updatedAt) {
-                $updatedAt = [DateTimeOffset]$result.updatedAt
-                $age = ([DateTimeOffset]::UtcNow - $updatedAt).TotalSeconds
-                if ($updatedAt -le $latestUpdate -or $age -lt -4) { continue }
-                $latestUpdate = $updatedAt
-                $latest = [pscustomobject]@{
-                    relay = $result.relay
-                    phoneCount = $result.phoneCount
-                    running = $result.running -eq $true
-                    alive = $age -lt 12
-                    logDirectory = [IO.Path]::GetDirectoryName($path)
-                }
-            }
-        } catch {}
-    }
-    if ($latest) { return $latest }
-    return [pscustomobject]@{ relay = 'offline'; phoneCount = 0; running = $false; alive = $false; logDirectory = $StatusDirectory }
+    Read-BridgeConnectionStatus $statusPaths
 }
 
 if ($Once) { Read-TrayStatus | ConvertTo-Json -Compress; return }
@@ -101,26 +78,15 @@ $statusItem.Enabled = $false
 
 function Update-Tray {
     $current = Read-TrayStatus
-    if (!$current.running -or !$current.alive) {
-        $tray.Icon = $icons.offline
-        $tray.Text = 'Codex 远程工作台 · 桥接未运行'
-    } elseif ($current.relay -eq 'online' -and $current.phoneCount -gt 0) {
-        $tray.Icon = $icons.online
-        $tray.Text = "Codex 远程工作台 · $($current.phoneCount) 台手机在线"
-    } elseif ($current.relay -eq 'offline') {
-        $tray.Icon = $icons.offline
-        $tray.Text = 'Codex 远程工作台 · 中转离线'
-    } else {
-        $tray.Icon = $icons.waiting
-        $tray.Text = 'Codex 远程工作台 · 等待手机或中转'
-    }
+    $message = @(Get-BridgeStatusMessage $current)
+    $tray.Icon = $icons[$message[2]]
+    $label = if ($current.state -eq 'connected') { "$($current.phoneCount) 台手机在线" } else { $message[0] }
+    $tray.Text = "Codex 远程工作台 · $label"
     $statusItem.Text = $tray.Text
 }
 
-$menu.Items.Add('查看连接状态').add_Click({
-    Update-Tray
-    $tray.ShowBalloonTip(3500, '连接状态', $tray.Text, [Windows.Forms.ToolTipIcon]::Info)
-})
+$showStatus = { & (Join-Path $PSScriptRoot 'Show-ConnectionStatus.ps1') -StatusDirectory $statusWindowDirectory }
+$menu.Items.Add('查看连接状态').add_Click($showStatus)
 $menu.Items.Add('显示手机配对码').add_Click({
     try {
         $interpreter = Resolve-PairingInterpreter
@@ -157,7 +123,7 @@ $menu.Items.Add('运行 Codex 升级兼容性自检').add_Click({
     } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Codex 升级兼容性自检') }
 })
 $menu.Items.Add('退出托盘').add_Click({ Set-KeepAwake $false; [Windows.Forms.Application]::ExitThread() })
-$tray.add_DoubleClick({ Update-Tray; $tray.ShowBalloonTip(2500, '连接状态', $tray.Text, [Windows.Forms.ToolTipIcon]::Info) })
+$tray.add_DoubleClick($showStatus)
 $timer.Interval = 2000
 $timer.add_Tick({ Update-Tray })
 

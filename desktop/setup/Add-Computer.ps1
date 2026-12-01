@@ -47,9 +47,26 @@ function Get-BridgeNode([string]$Cpu) {
     return $nodeFile
 }
 
+function Install-StatusShortcut {
+    $installed = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
+    foreach ($name in 'BridgeConnectionStatus.ps1','Show-ConnectionStatus.ps1') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $installed -Force
+    }
+    $programs = [Environment]::GetFolderPath('Programs')
+    if (!$programs -or !(Test-Path -LiteralPath $programs -PathType Container)) { return }
+    $display = Join-Path $installed 'Show-ConnectionStatus.ps1'
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $programs 'Codex 远程工作台 - 查看连接状态.lnk'))
+    $shortcut.TargetPath = Join-Path $PSHOME 'powershell.exe'
+    $shortcut.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $display
+    $shortcut.WorkingDirectory = $installed
+    $shortcut.Save()
+}
+
 function Install-QrShortcut([string]$Cpu, [string]$Profile) {
     $installed = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
     [void][IO.Directory]::CreateDirectory($installed)
+    Install-StatusShortcut
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$Cpu\codex-remote-qr.exe") -Destination $installed -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Show-PhoneQr.ps1') -Destination $installed -Force
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Check-BridgeUpdate.ps1') -PathType Leaf) {
@@ -97,6 +114,7 @@ try {
     $currentBridge = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge\desktop-pairing.json'
     if (Test-Path -LiteralPath $currentBridge -PathType Leaf) {
         & (Join-Path $PSScriptRoot 'install.ps1') -UpdateOnly
+        Install-StatusShortcut
         Write-Host '桥接已更新，继续用原配对。等当前工作结束后，完整退出 Codex，再从原图标打开。' -ForegroundColor Green
         return
     }

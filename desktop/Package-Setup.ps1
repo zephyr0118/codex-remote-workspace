@@ -31,6 +31,9 @@ try {
         'Check-BridgeUpdate.ps1' = 'setup/Check-BridgeUpdate.ps1'
         '查看配对二维码.cmd' = 'setup/查看配对二维码.cmd'
         '检查并更新桥接.cmd' = 'setup/检查并更新桥接.cmd'
+        '查看连接状态.cmd' = 'setup/查看连接状态.cmd'
+        'BridgeConnectionStatus.ps1' = '../scripts/BridgeConnectionStatus.ps1'
+        'Show-ConnectionStatus.ps1' = '../scripts/Show-ConnectionStatus.ps1'
         'New-Pairing.ps1' = '../scripts/New-Pairing.ps1'
     }
     foreach ($name in 'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs',

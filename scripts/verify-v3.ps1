@@ -8,6 +8,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $root
 try {
+    & (Join-Path $PSScriptRoot 'Test-BridgeConnectionStatus.ps1')
     $desktopTests = @(Get-ChildItem -LiteralPath (Join-Path $root 'desktop') -Filter '*.test.mjs' -File | ForEach-Object FullName)
     & $NodeExecutable --test @desktopTests
     python -m unittest discover -s tests -p 'test_*.py'

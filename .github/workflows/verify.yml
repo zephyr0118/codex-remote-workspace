@@ -32,7 +32,8 @@ jobs:
         shell: pwsh
         run: |
           $manager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
-          'y' | & $manager 'platforms;android-37'
+          1..20 | ForEach-Object { 'y' } | & $manager --channel=3 'platforms;android-37.0' 'build-tools;37.0.0'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Android, desktop, relay and Python checks
         shell: pwsh
         run: ./scripts/verify-v3.ps1

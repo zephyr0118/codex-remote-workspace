@@ -103,6 +103,8 @@ Codex 可以继续从原 Windows 安装渠道更新。桥接和配对保存在�
 
 运行 `.\scripts\New-Shortcuts.ps1` 可生成扫码配对和托盘两个快捷方式。托盘用绿、黄、红区分手机在线、等待连接和离线，可显示配对码、打开日志和运行连接自检。桥接每两秒更新 `%LOCALAPPDATA%\CodexRemotePairing\bridge-status.json`，记录连接、进程、手机数量和心跳状态。
 
+Windows 安装包里的「查看连接状态.cmd」和托盘的「查看连接状态」可打开独立窗口，每两秒刷新中转状态、在线手机数、各链路及最近心跳。「复制诊断」会复制这些状态字段，适合在排查时分享。窗口读取现有桥接快照，打开和关闭时可以继续使用 Codex。
+
 Windows 桥接按电脑配对文件的 `codexPath`、环境变量 `CODEX_REMOTE_OFFICIAL_PATH`、Store 安装位置和 `PATH` 中的 `codex.exe` 顺序查找可执行文件。`Check-Status.ps1` 显示最终检测到的路径和版本。
 
 | 现象 | 处理 |

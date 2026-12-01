@@ -1,0 +1,59 @@
+name: 构建并发布 Windows 正式安装包
+
+on:
+  push:
+    tags:
+      - 'windows-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: relay/go.mod
+          cache-dependency-path: desktop/qr/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.7.0'
+      - name: 验证桥接和状态窗口数据
+        shell: pwsh
+        run: |
+          ./scripts/Test-BridgeConnectionStatus.ps1
+          $tests = (Get-ChildItem -LiteralPath desktop -Filter '*.test.mjs' -File).FullName
+          & node --test @tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: 构建并发布 Windows 安装包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAY_ORIGIN: ${{ vars.CODEX_REMOTE_RELAY_ORIGIN || 'https://140.83.39.23' }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^windows-v(\d+\.\d+\.\d+)$') { throw 'Windows 发布标签格式错误' }
+          $version = $Matches[1]
+          $source = Get-Content -LiteralPath desktop/bridge-updater.mjs -Raw
+          if ($source -notmatch ('BRIDGE_VERSION = "' + [regex]::Escape($version) + '"')) { throw '发布标签与桥接源码版本不一致' }
+          $file = "codex-remote-windows-v$version.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          ./desktop/Package-Setup.ps1 -RelayOrigin $env:RELAY_ORIGIN -Destination $archive
+          $extracted = Join-Path $env:RUNNER_TEMP 'windows-release-smoke'
+          Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+          $status = Join-Path $extracted 'Show-ConnectionStatus.ps1'
+          & powershell.exe -NoProfile -NonInteractive -File $status -StatusDirectory $extracted -Once
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notes = Join-Path $env:RUNNER_TEMP 'windows-release-notes.md'
+          @(
+            '### 本次更新'
+            (git tag -l --format='%(contents:subject)' $tag)
+            ''
+            "安装包 $file"
+            "SHA-256 $digest"
+          ) | Set-Content -LiteralPath $notes -Encoding utf8NoBOM
+          & gh release create $tag $archive --verify-tag --latest=false --title "远程工作台 Windows $version 正式版" --notes-file $notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
