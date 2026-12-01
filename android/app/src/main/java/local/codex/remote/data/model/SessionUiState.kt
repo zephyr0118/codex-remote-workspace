@@ -191,6 +191,7 @@ data class SessionUiState(
     val diffDocument: DiffDocument = DiffDocument("", emptyList()),
     val history: HistoryUiState = HistoryUiState(),
     val composer: ComposerUiState = ComposerUiState(),
+    val sentMessageToReveal: String? = null,
     val attachmentLimits: AttachmentLimits = AttachmentLimits(),
     val models: ModelListUiState = ModelListUiState(),
     val speedControl: Boolean = false,

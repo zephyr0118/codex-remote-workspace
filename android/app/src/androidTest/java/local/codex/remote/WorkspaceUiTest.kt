@@ -246,6 +246,54 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun steeringWhileReadingOlderOutputRevealsTheAcceptedMessage() = withRenderingFixture {
+        val baseline = InstrumentationRegistry.getArguments().getString("steerScrollBaseline") == "true"
+        fun awayFromLatest() = awaitNode("正在阅读较早的输出") {
+            it.isVisibleToUser && (matches(it, "回到最新", true) || matches(it, "有新回复", true))
+        }
+        fun enter(prompt: String) {
+            val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
+            replaceEditorText(editor, prompt)
+        }
+        enter("preview-format-viewport")
+        tap("发送消息")
+        await("停止当前执行")
+        scrollUntil("回到最新", towardStart = true, alternative = "有新回复")
+        capture("steer-reading-history")
+
+        enter("preview-format-queued")
+        tap("排队")
+        await("待发 1")
+        awayFromLatest()
+
+        val steer = "preview-format-steer"
+        enter(steer)
+        val button = awaitNode("插队入口", timeoutMs = 10_000L) { it.isVisibleToUser && matches(it, "插队", true) }
+        val sentAt = SystemClock.elapsedRealtime()
+        tapNode(button)
+        awaitNode("插队回执已清空输入框", timeoutMs = 8_000L) {
+            it.isEditable && it.isVisibleToUser && !matches(it, steer, exact = false)
+        }
+        if (baseline) {
+            awayFromLatest()
+            assertTrue(findNow(steer) == null)
+            capture("steer-accepted-offscreen")
+            tap("会话操作")
+            tap("查找会话内容")
+            val search = awaitNode("关键词输入框") { it.isEditable && it.isVisibleToUser }
+            replaceEditorText(search, steer)
+            await("找到 1 条消息")
+            capture("steer-found-in-search")
+            return@withRenderingFixture
+        }
+        awaitNode("已确认的插队消息在当前视野", timeoutMs = 12_000L) {
+            it.isVisibleToUser && !it.isEditable && matches(it, steer, exact = true)
+        }
+        if (!baseline) android.util.Log.i("CodexSteerQa",
+            "submit-to-visible-ms=${SystemClock.elapsedRealtime() - sentAt}")
+        capture("steer-accepted-visible")
+    }
+
     @Test fun completedResultStaysUnreadUntilConversationIsRead() = withRenderingFixture {
         enterFixturePrompt("preview-format-whitespace")
         await("停止当前执行")
@@ -503,10 +551,12 @@ class WorkspaceUiTest {
         await("引用回复")
     }
 
-    private fun scrollUntil(label: String, towardStart: Boolean) {
+    private fun scrollUntil(label: String, towardStart: Boolean, alternative: String? = null) {
+        fun target(node: AccessibilityNodeInfo) = node.isVisibleToUser &&
+            (matches(node, label, true) || alternative != null && matches(node, alternative, true))
         repeat(10) {
             val root = automation.rootInActiveWindow ?: return@repeat
-            if (find(root) { it.isVisibleToUser && matches(it, label, true) } != null) return
+            if (find(root, ::target) != null) return
             val area = Rect()
             root.getBoundsInScreen(area)
             if (area.isEmpty) return@repeat
@@ -517,7 +567,7 @@ class WorkspaceUiTest {
             runInput("input swipe ${area.centerX()} $from ${area.centerX()} $to 360")
             SystemClock.sleep(360L)
         }
-        await(label)
+        awaitNode(label, match = ::target)
     }
 
     private fun capture(label: String) {

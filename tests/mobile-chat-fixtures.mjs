@@ -31,11 +31,19 @@ const examples = new Map([
   ["preview-format-rich", { text: rich, intervalMs: 30 }],
   ["preview-format-table", { text: table, intervalMs: 20 }],
   ["preview-format-stop", { text: "STOP-QA-START\n\n" + "可中断的长回复。\n\n".repeat(200), intervalMs: 500 }],
+  ["preview-format-viewport", {
+    chunks: [
+      Array.from({ length: 48 }, (_, i) => `STEER-HISTORY-${String(i + 1).padStart(2, "0")} 正在执行的长回复。\n\n`).join(""),
+      ...Array.from({ length: 150 }, () => "仍在执行。\n\n"),
+    ],
+    intervalMs: 1_200,
+  }],
 ]);
 
 export function mobileChatFixture(prompt) {
   const example = examples.get(prompt);
   if (!example) return undefined;
+  if (example.chunks) return example;
   const points = [...example.text];
   const chunks = [];
   // Cut across words, whitespace, and Markdown delimiters on purpose.

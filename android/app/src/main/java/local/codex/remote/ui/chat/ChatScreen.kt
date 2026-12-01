@@ -341,7 +341,7 @@ internal fun ChatScreen(
                             headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 },
                             onImmersiveChange = { immersiveReading = it },
                             unreadTurn = unreadTurn.takeIf { sheet == null && state.output == null && state.mediaPreview == null },
-                            onResultSeen = onResultSeen)
+                            onResultSeen = onResultSeen, onSentMessageHandled = viewModel::consumeSentMessage)
                     }
                     SessionTab.ACTIVITY -> ChatActivityList(
                         state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },

@@ -224,6 +224,7 @@ fun ChatMessageList(
     onImmersiveChange: (Boolean) -> Unit = {},
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
+    onSentMessageHandled: (String) -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
@@ -372,11 +373,14 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(list, following, focusRowId, dragging) {
-        if (following && !dragging && focusRowId == null) {
+    val sentMessage = state.sentMessageToReveal
+    LaunchedEffect(list, following, focusRowId, dragging, sentMessage) {
+        if (following && !dragging && focusRowId == null && sentMessage == null) {
             snapshotFlow {
                 val viewport = list.layoutInfo
-                Triple(tailRevision, renderedTailLength, viewport.viewportEndOffset - viewport.viewportStartOffset)
+                // A projection can change before LazyColumn measures its new item count.
+                Triple(tailRevision, renderedTailLength,
+                    viewport.totalItemsCount to (viewport.viewportEndOffset - viewport.viewportStartOffset))
             }.conflate().collect { (revision, _, _) ->
                 withFrameNanos { }
                 list.moveToEnd()
@@ -415,6 +419,18 @@ fun ChatMessageList(
                 list.scrollToItem(itemIndex + historyOffset)
                 onFocusConsumed()
             }
+        }
+    }
+    LaunchedEffect(sentMessage, listItems, historyOffset, focusRowId, dragging) {
+        val id = sentMessage ?: return@LaunchedEffect
+        if (dragging || focusRowId != null) {
+            onSentMessageHandled(id)
+            return@LaunchedEffect
+        }
+        val index = listItems.indexOfFirst { it.key == replyAnchor(id) }
+        if (index >= 0) {
+            list.scrollToItem(index + historyOffset)
+            onSentMessageHandled(id)
         }
     }
     LaunchedEffect(answers, pendingQuestion) {
