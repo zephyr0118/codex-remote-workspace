@@ -246,7 +246,7 @@ test("primary and backup relays share one bridge epoch and keep streaming if one
   } finally { close(); }
 });
 
-function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn, beforeNativeReply } = {}) {
+function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn, beforeNativeReply, holdNativeReply } = {}) {
   const calls = [];
   const deliveries = [];
   const replies = new Map();
@@ -257,7 +257,7 @@ function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn,
     send(frame, guard) {
       if (guard) assert.equal(guard(), true);
       calls.push(frame);
-      if (frame.method) {
+      if (frame.method && !holdNativeReply?.(frame)) {
         const result = ({
           "thread/read": { thread: threadRoute?.(frame.params.threadId) ?? { status: { type: "notLoaded" } } },
           "project/read": { project: { roots: [{ path: "C:\\fixture" }] } },
@@ -283,6 +283,106 @@ function fixture({ selectProjectFolder, deliverEvent, threadRoute, onNativeTurn,
   }
   return { controller, calls, deliveries, request };
 }
+
+test("slow history reads leave connection status, replay, and current controls available", async () => {
+  const bridge = fixture({ holdNativeReply: ({ method }) => method === "thread/items/list" });
+  try {
+    const status = await bridge.request("remote/status");
+    const { epoch } = status.result;
+    const threadId = randomUUID();
+    const turnId = randomUUID();
+    bridge.controller.desktopOutput({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+    const reads = Array.from({ length: 20 }, (_, index) =>
+      bridge.request("thread/items/list", { threadId, cursor: `page-${index}` }, epoch));
+    await new Promise(setImmediate);
+    assert.equal(bridge.calls.filter(({ method }) => method === "thread/items/list").length, 20);
+    const [probe, replay, pending, receipt, stop] = await Promise.all([
+      bridge.request("remote/status"),
+      bridge.request("remote/sync", { epoch, after: 0 }, epoch),
+      bridge.request("remote/pending/list", {}, epoch),
+      bridge.request("remote/operation/status", { operationEpoch: epoch, operationId: randomUUID() }, epoch),
+      bridge.request("turn/interrupt", { threadId, turnId }, epoch),
+    ]);
+    assert.equal(probe.result?.epoch, epoch, JSON.stringify(probe));
+    assert.equal(replay.result?.events[0]?.method, "turn/started", JSON.stringify(replay));
+    assert.deepEqual(pending.result?.data, [], JSON.stringify(pending));
+    assert.equal(receipt.result?.state, "missing", JSON.stringify(receipt));
+    assert.equal(stop.ok, true, JSON.stringify(stop));
+    for (const call of bridge.calls.filter(({ method }) => method === "thread/items/list")) {
+      bridge.controller.desktopOutput({ id: call.id, result: { data: [], nextCursor: null } });
+    }
+    assert((await Promise.all(reads)).every(({ ok }) => ok));
+  } finally { bridge.controller.close(); }
+});
+
+test("overlapping requests for the same history page share one native read", async () => {
+  const bridge = fixture({ holdNativeReply: ({ method }) => method === "thread/items/list" });
+  try {
+    const { result: { epoch } } = await bridge.request("remote/status");
+    const ids = Array.from({ length: 8 }, () => randomUUID());
+    const args = { threadId: randomUUID(), limit: 16, sortDirection: "desc" };
+    const reads = ids.map((id) => bridge.request("thread/items/list", args, epoch, id));
+    await new Promise(setImmediate);
+    assert.equal(bridge.calls.length, 1);
+    const page = { data: [{ item: { type: "agentMessage", text: "原会话回复" } }], nextCursor: "next" };
+    bridge.controller.desktopOutput({ id: bridge.calls[0].id, result: page });
+    const replies = await Promise.all(reads);
+    assert.deepEqual(replies.map(({ id }) => id), ids);
+    assert(replies.every(({ ok }) => ok));
+    assert.deepEqual(replies.map(({ result }) => result), ids.map(() => page));
+  } finally { bridge.controller.close(); }
+});
+
+test("desktop events and mutations stop reusing in-flight history snapshots", async () => {
+  const bridge = fixture({ holdNativeReply: ({ method }) => method === "thread/items/list" });
+  try {
+    const { result: { epoch } } = await bridge.request("remote/status");
+    const threadId = randomUUID();
+    const turnId = randomUUID();
+    const args = { threadId, limit: 16 };
+    const readPage = () => bridge.request("thread/items/list", args, epoch);
+    const first = readPage();
+    await new Promise(setImmediate);
+    bridge.controller.desktopOutput({ method: "item/completed", params: { threadId, turnId, item: { id: "reply" } } });
+    const second = readPage();
+    await new Promise(setImmediate);
+    const stop = bridge.request("turn/interrupt", { threadId, turnId }, epoch);
+    const third = readPage();
+    assert.equal((await stop).ok, true);
+    const calls = bridge.calls.filter(({ method }) => method === "thread/items/list");
+    assert.equal(calls.length, 3);
+    for (const [index, call] of calls.entries()) {
+      bridge.controller.desktopOutput({ id: call.id, result: { data: [], nextCursor: `snapshot-${index}` } });
+    }
+    assert.deepEqual((await Promise.all([first, second, third])).map(({ result }) => result.nextCursor),
+      ["snapshot-0", "snapshot-1", "snapshot-2"]);
+  } finally { bridge.controller.close(); }
+});
+
+test("a desktop account change isolates outstanding history reads and a failed page can be retried", async () => {
+  const bridge = fixture({ holdNativeReply: ({ method }) => method === "thread/items/list" });
+  try {
+    const { result: { epoch } } = await bridge.request("remote/status");
+    const args = { threadId: randomUUID(), limit: 16 };
+    const old = bridge.request("thread/items/list", args, epoch);
+    await new Promise(setImmediate);
+    bridge.controller.desktopOutput({ method: "account/updated" });
+    const { result: { epoch: currentEpoch } } = await bridge.request("remote/status");
+    assert.notEqual(currentEpoch, epoch);
+    const current = bridge.request("thread/items/list", args, currentEpoch);
+    await new Promise(setImmediate);
+    assert.equal(bridge.calls.length, 2);
+    bridge.controller.desktopOutput({ id: bridge.calls[0].id, result: { data: [{ oldAccount: true }] } });
+    bridge.controller.desktopOutput({ id: bridge.calls[1].id, error: { code: -32603, message: "Local read failed" } });
+    assert.equal((await old).code, "OPERATION_SCOPE_CHANGED");
+    assert.equal((await current).code, -32603);
+    const retry = bridge.request("thread/items/list", args, currentEpoch);
+    await new Promise(setImmediate);
+    assert.equal(bridge.calls.length, 3);
+    bridge.controller.desktopOutput({ id: bridge.calls[2].id, result: { data: [], nextCursor: null } });
+    assert.equal((await retry).ok, true);
+  } finally { bridge.controller.close(); }
+});
 
 test("pairing key interoperates over Base64/AES-GCM and tampering is rejected", () => {
   const key = randomBytes(32);

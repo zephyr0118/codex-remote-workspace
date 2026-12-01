@@ -247,7 +247,14 @@ try {
   assert.equal(refreshed.roots.find((entry) => entry.key === "threads")?.children.find((entry) => entry.key === "project:" + project.id)?.label, "隔离项目已重命名");
   assert(refreshed.roots.find((entry) => entry.key === "pinned")?.children.some((entry) => entry.threadId === thread.id));
   await mobile("remote/thread/pin", { threadId: thread.id, pinned: false });
-  const items = await mobile("thread/items/list", { threadId: thread.id, limit: 12, sortDirection: "asc", deferOutput: { commandExecution: true, mcpToolCall: true } });
+  const pageArgs = { threadId: thread.id, limit: 12, sortDirection: "asc", deferOutput: { commandExecution: true, mcpToolCall: true } };
+  const [items, duplicatePage, statusDuringRead] = await Promise.all([
+    mobile("thread/items/list", pageArgs),
+    mobile("thread/items/list", pageArgs),
+    mobile("remote/status"),
+  ]);
+  assert.deepEqual(duplicatePage, items);
+  assert.equal(statusDuringRead.epoch, bridgeEpoch);
   assert(items.data.length > 0);
   const anchor = items.data[0];
   const afterAnchor = await mobile("thread/items/list", { threadId: thread.id, turnId: anchor.turnId, cursor: { type: "item", itemId: anchor.item.id }, sortDirection: "asc", limit: 12 });

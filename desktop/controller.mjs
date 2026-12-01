@@ -20,8 +20,9 @@ const approvals = new Set([
   "item/tool/requestUserInput", "tool/requestUserInput",
 ]);
 
+const localReads = new Set(["remote/status", "remote/sync", "remote/operation/status", "remote/pending/list"]);
 const readOnly = new Set([
-  "remote/status", "remote/sync", "remote/operation/status", "remote/pending/list", "project/list", "project/read", "model/list", "threadSection/list",
+  ...localReads, "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
   "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
   "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
@@ -34,7 +35,8 @@ const sidebarEvents = new Set([
 const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
 const projectCreate = "remote/project/create";
 const remoteMethods = [...methods, "remote/operation/status", workspaceList, workspaceProject, ...projectFileMethods];
-const heavyRead = new Set(["thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/sidebar/get"]);
+const historyPageMethods = new Set(["thread/items/list", "thread/turns/list", "thread/timeline/list"]);
+const heavyRead = new Set(["thread/list", ...historyPageMethods, "remote/sidebar/get"]);
 const readTimeout = 25_000;
 const defaultTimeout = 10_000;
 const diagnosticErrors = new Set(["TIMEOUT", "BRIDGE_CLOSED", "RPC_ERROR"]);
@@ -84,6 +86,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const threadWrites = new Map();
   const settled = new Map();
   const rpcCalls = new Map();
+  const historyReads = new Map();
   const operations = new Map();
   const uploads = createAttachmentUploads();
   const workspace = createWorkspaceBrowser(workspaceRoots);
@@ -122,6 +125,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     settled.clear();
     operations.clear();
     threadWrites.clear();
+    historyReads.clear();
     projectSelection?.abort();
     workspaceSession.abort();
     workspaceSession = new AbortController();
@@ -187,6 +191,20 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function rpc(method, params, alias = method, guard) {
+    if (!readOnly.has(method)) historyReads.clear();
+    if (guard || !historyPageMethods.has(method)) return nativeRpc(method, params, alias, guard);
+    const key = JSON.stringify([method, alias, params]);
+    const pendingRead = historyReads.get(key);
+    if (pendingRead) return pendingRead;
+    // Reuse only an outstanding read. An intervening desktop change starts a new snapshot.
+    const read = nativeRpc(method, params, alias).finally(() => {
+      if (historyReads.get(key) === read) historyReads.delete(key);
+    });
+    historyReads.set(key, read);
+    return read;
+  }
+
+  function nativeRpc(method, params, alias, guard) {
     if (closed) return Promise.reject(operationError("Codex 桌面连接已关闭", "BRIDGE_CLOSED"));
     if (unavailable.has(alias)) return Promise.reject(operationError(`当前 Codex 版本暂不支持 ${alias}`, -32601));
     const id = nativePrefix + randomUUID();
@@ -196,7 +214,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         reject(operationError("没有收到电脑回执。请先核对原会话，避免重复操作", "TIMEOUT"));
       }, heavyRead.has(method) ? readTimeout : defaultTimeout);
       timer.unref();
-      rpcCalls.set(id, { resolve, reject, timer, alias, serviceTier: method === "turn/start" ? params.serviceTier : undefined });
+      rpcCalls.set(id, { resolve, reject, timer, method, alias, serviceTier: method === "turn/start" ? params.serviceTier : undefined });
       Promise.resolve().then(() => send({ id, method, params }, guard)).catch((error) => {
         clearTimeout(timer);
         rpcCalls.delete(id);
@@ -258,6 +276,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function desktopInput(frame) {
+    if (typeof frame?.method === "string" && !readOnly.has(frame.method)) historyReads.clear();
     if (frame && !frame.method && definedId(frame.id) && ("result" in frame || "error" in frame)) resolveRequest(frame.id);
   }
 
@@ -268,6 +287,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (!call) return true;
       clearTimeout(call.timer);
       rpcCalls.delete(frame.id);
+      if (!readOnly.has(call.method)) historyReads.clear();
       if (call.serviceTier !== undefined) {
         try { onNativeTurn({ serviceTier: call.serviceTier, accepted: !frame.error }); }
         catch { /* Diagnostics must not delay the native response. */ }
@@ -298,6 +318,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (!peerOnline) try { notifyWake("approval_needed", pending.size); } catch {}
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
+      historyReads.clear();
       if (frame.method === "turn/completed") {
         const { threadId, turn } = frame.params;
         for (const request of waiting.values()) {
@@ -505,21 +526,23 @@ export function createController({ send, deliver, experimental = false, sidebarH
       reject("OPERATION_ID_CONFLICT", "操作编号已用于不同的请求");
       return;
     }
-    if (waitingCommands.has(id)) return;
+    if (waitingCommands.has(id) || waitingLocalReads.has(id)) return;
     const lane = typeof params.threadId === "string" && ["turn/start", "turn/steer", "review/start", "thread/compact/start"].includes(method)
       ? params.threadId : "";
     if (lane && threadWrites.has(lane)) {
       reject("BRIDGE_BUSY", "此会话正在确认另一项发送。请查看最新状态后再试");
       return;
     }
-    const capacity = readOnly.has(method) && method !== "remote/operation/status" ? 20 : 24;
-    if (waitingCommands.size >= capacity || (remember && operations.size >= 64_000)) {
+    const local = localReads.has(method);
+    const capacity = mutate ? 24 : 20;
+    if ((!local && waitingCommands.size >= capacity) || (remember && operations.size >= 64_000)) {
       reject("BRIDGE_BUSY", "电脑端忙，请稍后刷新");
       return;
     }
     if (operation) operations.set(id, operation);
     if (lane) threadWrites.set(lane, id);
-    waitingCommands.add(id);
+    const waitingPool = local ? waitingLocalReads : waitingCommands;
+    waitingPool.add(id);
     const owner = accountRevision;
     const started = performance.now();
     let failureCode;
@@ -546,7 +569,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       const code = applied ? "OPERATION_RECEIPT_EXPIRED" : failureCode;
       return { type: "result", id, ok: false, code, error: short(error?.message, 640) || "操作失败" };
     }).then((response) => {
-      waitingCommands.delete(id);
+      waitingPool.delete(id);
       if (lane && threadWrites.get(lane) === id) threadWrites.delete(lane);
       try { onRpc({ method, durationMs: Math.round(performance.now() - started), ok: response.ok, code: failureCode }); }
       catch { /* Diagnostics must not block the application response. */ }
@@ -564,6 +587,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   const waitingCommands = new Set();
+  const waitingLocalReads = new Set();
   return {
     receive, desktopInput, desktopOutput,
     peerChanged(online) {
@@ -595,6 +619,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         call.reject(operationError("Codex 桌面连接已关闭", "BRIDGE_CLOSED"));
       }
       rpcCalls.clear();
+      historyReads.clear();
       waiting.clear();
       pending.clear();
     },
