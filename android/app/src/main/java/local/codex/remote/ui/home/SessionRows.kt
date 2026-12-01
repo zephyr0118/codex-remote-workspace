@@ -101,6 +101,7 @@ internal fun HomeSessionRow(
 ) {
     val colors = CodexTheme.colors
     val pendingKind = remember(state.pending, thread.id) { state.pending.firstOrNull { it.threadId == thread.id }?.kind }
+    val unread = thread.id in state.unreadResultIds
     val open = { actions.onThread(thread.id) }
     val available = buildList {
         if (!thread.archived && state.supportsAction("remote/thread/pin")) {
@@ -123,9 +124,9 @@ internal fun HomeSessionRow(
         }
     }
     if (available.isEmpty()) {
-        SessionCard(thread, now, pendingKind, open, modifier, selected)
+        SessionCard(thread, now, pendingKind, open, modifier, selected, unread)
     } else {
-        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected)
+        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected, unread)
     }
 }
 
@@ -139,6 +140,7 @@ private fun SwipeSessionCard(
     onOpen: () -> Unit,
     modifier: Modifier,
     selected: Boolean,
+    unread: Boolean,
 ) {
     val density = LocalDensity.current
     val width = with(density) { (swipeActionWidth * actions.size).toPx() }
@@ -194,6 +196,7 @@ private fun SwipeSessionCard(
             onOpen = { if (exposed) close() else onOpen() },
             modifier = Modifier.offset { IntOffset(drag.offset.takeIf(Float::isFinite)?.roundToInt() ?: 0, 0) }.then(semantics),
             selected = selected,
+            unread = unread,
         )
     }
 }
@@ -206,6 +209,7 @@ private fun SessionCard(
     onOpen: () -> Unit,
     modifier: Modifier,
     selected: Boolean,
+    unread: Boolean,
 ) {
     val colors = CodexTheme.colors
     val time = remember(thread.updatedAt, now) { relativeTime(thread.updatedAt, now) }
@@ -267,12 +271,12 @@ private fun SessionCard(
                             StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
                             Text("执行中", color = colors.statusRunning, style = CodexTypography.captionMeta)
                         }
-                    } else if (thread.readyAttention) {
+                    } else if (unread) {
                         Spacer(Modifier.width(CodexSpacing.small))
                         Text(
-                            "已就绪",
-                            Modifier.background(colors.diffAddBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
-                            color = colors.diffAddText, style = CodexTypography.captionMeta,
+                            "新结果",
+                            Modifier.background(colors.accentSoftBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
+                            color = colors.accentPrimary, style = CodexTypography.captionMeta,
                         )
                     }
                 }

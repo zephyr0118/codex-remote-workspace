@@ -1,0 +1,85 @@
+package local.codex.remote.data.local
+
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import local.codex.remote.Json
+import org.json.JSONArray
+import org.json.JSONException
+
+internal data class UnreadResults(val profileId: String = "", val turns: Map<String, String> = emptyMap())
+
+/** Stores only thread and turn identifiers. A seen turn remains recorded to deduplicate replay. */
+internal class ResultMarks(encoded: String = "[]") {
+    private data class Mark(val turn: String, val unread: Boolean)
+    private val marks = LinkedHashMap<String, Mark>()
+
+    init {
+        val rows = try { Json.rows(JSONArray(encoded)) } catch (_: JSONException) { emptyList() }
+        for (row in rows.takeLast(MAX_THREADS)) {
+            val thread = Json.string(row, "thread")
+            val turn = Json.string(row, "turn")
+            if (thread.isNotEmpty() && turn.isNotEmpty()) marks[thread] = Mark(turn, row.optBoolean("unread"))
+        }
+    }
+
+    fun finish(thread: String, turn: String): Boolean {
+        if (thread.isEmpty() || turn.isEmpty() || marks[thread]?.turn == turn) return false
+        marks.remove(thread)
+        marks[thread] = Mark(turn, true)
+        if (marks.size > MAX_THREADS) marks.remove(marks.keys.first())
+        return true
+    }
+
+    fun markSeen(thread: String, turn: String): Boolean {
+        if (marks[thread] != Mark(turn, true)) return false
+        marks[thread] = Mark(turn, false)
+        return true
+    }
+
+    fun unread(): Map<String, String> = marks.filterValues { it.unread }.mapValues { it.value.turn }
+
+    fun encode(): String = JSONArray().apply {
+        marks.forEach { (thread, mark) -> put(Json.of("thread", thread, "turn", mark.turn, "unread", mark.unread)) }
+    }.toString()
+
+    private companion object { const val MAX_THREADS = 400 }
+}
+
+internal class ResultInbox(private val settings: SharedPreferences) {
+    private var profileId = ""
+    private var marks = ResultMarks()
+    private val snapshots = MutableStateFlow(UnreadResults())
+    val unread = snapshots.asStateFlow()
+
+    fun select(profile: String) {
+        if (profile == profileId) return
+        profileId = profile
+        marks = ResultMarks(if (profile.isEmpty()) "[]" else settings.getString(profile, "[]").orEmpty())
+        publish()
+    }
+
+    fun finish(profile: String, thread: String, turn: String) {
+        if (profile.isNotEmpty() && profile == profileId && marks.finish(thread, turn)) save()
+    }
+
+    fun markSeen(profile: String, thread: String, turn: String) {
+        if (profile.isNotEmpty() && profile == profileId && marks.markSeen(thread, turn)) save()
+    }
+
+    fun clear() {
+        if (profileId.isEmpty()) return
+        marks = ResultMarks()
+        settings.edit().remove(profileId).apply()
+        publish()
+    }
+
+    private fun save() {
+        settings.edit().putString(profileId, marks.encode()).apply()
+        publish()
+    }
+
+    private fun publish() {
+        snapshots.value = UnreadResults(profileId, marks.unread())
+    }
+}

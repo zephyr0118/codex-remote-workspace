@@ -1,6 +1,7 @@
 package local.codex.remote.data.remote
 
 import android.content.Context
+import local.codex.remote.data.local.ResultInbox
 import androidx.annotation.MainThread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -148,6 +149,10 @@ class RemoteRepository private constructor(private val application: Context) : R
     val accountChanges = accountChange.asStateFlow()
     private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
     val completions = finishedTurns.asStateFlow()
+    private val resultInbox = ResultInbox(
+        application.getSharedPreferences("remote-workspace-result-inbox", Context.MODE_PRIVATE),
+    )
+    internal val unreadResults = resultInbox.unread
     private val replyExcerpts = linkedMapOf<Pair<String, String>, String>()
 
     private val published = EventWatermark()
@@ -177,6 +182,7 @@ class RemoteRepository private constructor(private val application: Context) : R
         peerGeneration++
         outbox = EncryptedCache.forPairing(application, config)?.let(::OutboundJournal)
         connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
+        resultInbox.select(config?.id().orEmpty())
         published.reset()
         syncState.value = SynchronizationState()
         available.value = RemoteCapabilities()
@@ -272,6 +278,7 @@ class RemoteRepository private constructor(private val application: Context) : R
     @MainThread
     fun publishAccountChange() {
         peerGeneration++
+        resultInbox.clear()
         catalogState.value = CatalogState()
         pendingRequests.value = emptyList()
         finishedTurns.value = emptyList()
@@ -315,7 +322,13 @@ class RemoteRepository private constructor(private val application: Context) : R
         val entry = RemoteCompletion(scope, thread, id, status == "failed", summary)
         if (finishedTurns.value.none { it.scope == scope && it.thread == thread && it.turn == id }) {
             finishedTurns.value = (finishedTurns.value + entry).takeLast(64)
+            resultInbox.finish(scope.profileId, thread, id)
         }
+    }
+
+    @MainThread
+    internal fun markResultSeen(profile: String, thread: String, turn: String) {
+        resultInbox.markSeen(profile, thread, turn)
     }
 
     fun peerScope(): PeerScope = PeerScope(connection.value.profileId, synchronization.value.epoch, peerGeneration)

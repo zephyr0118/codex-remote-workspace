@@ -24,6 +24,7 @@ import java.net.URI
 internal val HomeFilter.label: String
     get() = when (this) {
         HomeFilter.ALL -> "全部"
+        HomeFilter.UNREAD -> "待查看"
         HomeFilter.RUNNING -> "进行中"
         HomeFilter.DESKTOP -> "桌面目录"
         HomeFilter.ARCHIVED -> "已归档"

@@ -380,6 +380,9 @@ private fun CompactPillChip(
 
 @Composable
 private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
+    val resultCount = remember(state.threads, state.unreadResultIds) {
+        state.threads.count { it.id in state.unreadResultIds }
+    }
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
             .padding(horizontal = CodexSpacing.pageHorizontal, vertical = 4.dp),
@@ -387,7 +390,7 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
     ) {
         for (filter in HomeFilter.entries) {
             CompactPillChip(
-                label = filter.label,
+                label = if (filter == HomeFilter.UNREAD && resultCount > 0) "${filter.label} $resultCount" else filter.label,
                 selected = filter == state.filter && state.selectedProject.isEmpty(),
                 onClick = { actions.onFilter(filter) },
             )
@@ -483,6 +486,7 @@ private fun HomeEmpty(state: HomeUiState, actions: HomeActions) {
         )
         state.query.isNotBlank() -> HomeEmptyContent(Icons.Rounded.Search, "没有匹配的会话", "试试项目名或会话标题。")
         state.filter == HomeFilter.RUNNING -> HomeEmptyContent(Icons.Rounded.HourglassTop, "没有正在执行的会话")
+        state.filter == HomeFilter.UNREAD -> HomeEmptyContent(Icons.Rounded.ChatBubbleOutline, "暂无待查看的结果")
         state.filter == HomeFilter.ARCHIVED -> HomeEmptyContent(Icons.Rounded.FolderOpen, "暂无归档会话")
         else -> HomeEmptyContent(
             Icons.Rounded.ChatBubbleOutline, "还没有会话", actionLabel = "新建会话",

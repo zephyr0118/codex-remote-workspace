@@ -47,14 +47,6 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var prefetchJob: Job? = null
 
     private val latestPreview = linkedMapOf<String, String>()
-    private val readyAttentionThreads = linkedSetOf<String>()
-
-    fun markThreadOpened(threadId: String) {
-        if (threadId.isEmpty() || !readyAttentionThreads.remove(threadId)) return
-        mutableState.update { state ->
-            state.copy(threads = state.threads.map { if (it.id == threadId) it.copy(readyAttention = false) else it })
-        }
-    }
 
     private fun rememberPreview(threadId: String, preview: String) {
         if (threadId.isEmpty() || preview.isBlank()) return
@@ -101,9 +93,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     val active = normalized.active.map { row ->
                         val preview = latestPreview[row.id] ?: row.preview
                         val count = counts[row.id] ?: 0
-                        val readyAtt = row.id in readyAttentionThreads && !row.running
-                        if (preview == row.preview && count == row.pendingCount && readyAtt == row.readyAttention) row
-                        else row.copy(preview = preview, pendingCount = count, readyAttention = readyAtt)
+                        if (preview == row.preview && count == row.pendingCount) row
+                        else row.copy(preview = preview, pendingCount = count)
                     }
                     state.copy(threads = active, archivedThreads = fetchedArchive ?: normalized.archived,
                         desktopFolders = normalized.folders, projects = normalized.projects,
@@ -114,23 +105,10 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             }
         }
         viewModelScope.launch {
-            var seenCompletions = repository.completions.value.toSet()
-            repository.completions.collect { entries ->
-                val newlyFinished = entries.filterNot { it in seenCompletions }
-                seenCompletions = entries.toSet()
-                if (newlyFinished.isEmpty()) return@collect
-                var changed = false
-                for (item in newlyFinished) {
-                    if (item.scope == repository.peerScope() && item.thread.isNotEmpty() && !item.failed) {
-                        if (readyAttentionThreads.add(item.thread)) changed = true
-                    }
-                }
-                if (changed) {
-                    mutableState.update { state ->
-                        state.copy(threads = state.threads.map { row ->
-                            if (row.id in readyAttentionThreads && !row.running) row.copy(readyAttention = true) else row
-                        })
-                    }
+            repository.unreadResults.collect { results ->
+                mutableState.update { state ->
+                    if (state.connection.profileId == results.profileId) state.copy(unreadResultIds = results.turns.keys)
+                    else state
                 }
             }
         }
@@ -200,7 +178,9 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             archiveJob = null
             refreshJob = null
             prefetchJob = null
-            mutableState.value = HomeUiState(connection, sync, methods, destination = old.destination)
+            val unread = repository.unreadResults.value.takeIf { it.profileId == connection.profileId }
+            mutableState.value = HomeUiState(connection, sync, methods, destination = old.destination,
+                unreadResultIds = unread?.turns?.keys.orEmpty())
         } else mutableState.update { it.copy(connection = connection, synchronization = sync, methods = methods) }
     }
 

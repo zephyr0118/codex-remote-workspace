@@ -122,6 +122,8 @@ internal fun ChatScreen(
     showBack: Boolean = true,
     dismissKeyboardAfterSend: Boolean = true,
     projectId: String = "",
+    unreadTurn: String? = null,
+    onResultSeen: (String) -> Unit = {},
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -337,7 +339,9 @@ internal fun ChatScreen(
                     SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
                         ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
                             headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 },
-                            onImmersiveChange = { immersiveReading = it })
+                            onImmersiveChange = { immersiveReading = it },
+                            unreadTurn = unreadTurn.takeIf { sheet == null && state.output == null && state.mediaPreview == null },
+                            onResultSeen = onResultSeen)
                     }
                     SessionTab.ACTIVITY -> ChatActivityList(
                         state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },

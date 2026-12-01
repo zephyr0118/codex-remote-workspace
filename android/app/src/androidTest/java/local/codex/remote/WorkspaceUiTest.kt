@@ -4,6 +4,7 @@ import android.graphics.Rect
 import android.graphics.Bitmap
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -11,6 +12,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import local.codex.remote.data.local.ResultInbox
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
@@ -18,6 +20,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.FileInputStream
 import java.io.File
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class WorkspaceUiTest {
@@ -156,6 +159,75 @@ class WorkspaceUiTest {
         tap("插队")
         awaitNode("插队消息进入当前对话") {
             it.isVisibleToUser && !it.isEditable && matches(it, "preview-format-steer", true)
+        }
+    }
+
+    @Test fun completedResultStaysUnreadUntilConversationIsRead() = withRenderingFixture {
+        enterFixturePrompt("preview-format-whitespace")
+        await("停止当前执行")
+        tap("执行过程")
+        tap("返回")
+        val before = openUnreadResults()
+        capture("unread-result")
+        if (InstrumentationRegistry.getArguments().getString("leaveResultUnread") != "true") readUnreadResult(before)
+    }
+
+    @Test fun unreadResultSurvivesAppRelaunch() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("recoverUnreadResult") == "true")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            readUnreadResult(openUnreadResults())
+        }
+    }
+
+    private fun openUnreadResults(): Int {
+        fun countChip() = awaitNode("待查看计数") { node ->
+            node.isVisibleToUser && node.text?.startsWith("待查看 ") == true
+        }
+        tap(countChip().text.toString())
+        awaitNode("待查看页面") { it.isVisibleToUser && matches(it, "待查看", true) }
+        awaitNode("待查看会话") { it.isVisibleToUser && matches(it, "preview-format-whitespace", true) }
+        awaitNode("新结果标记") { it.isVisibleToUser && matches(it, "新结果", true) }
+        return countChip().text.toString().substringAfterLast(' ').toInt()
+    }
+
+    private fun readUnreadResult(before: Int) {
+        tap("preview-format-whitespace")
+        tap("对话")
+        await("WHITESPACE-QA-END", exact = false)
+        await("引用回复")
+        SystemClock.sleep(700L)
+        tap("返回")
+        if (before == 1) await("暂无待查看的结果") else await("待查看 ${before - 1}")
+        val transitionDeadline = SystemClock.uptimeMillis() + 4_000L
+        while (findNow("preview-format-whitespace") != null && SystemClock.uptimeMillis() < transitionDeadline) {
+            SystemClock.sleep(150L)
+        }
+        assertTrue("已读会话应退出待查看列表", findNow("preview-format-whitespace") == null)
+        capture("result-seen")
+    }
+
+    @Test fun unreadResultsRestoreSeparatelyForTwoComputersWithTheSameThread() {
+        val context = runner.targetContext
+        val name = "unread-test-" + UUID.randomUUID()
+        val settings = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+        try {
+            val first = ResultInbox(settings)
+            first.select("computer-a")
+            first.finish("computer-a", "shared-thread-id", "turn-a")
+            first.select("computer-b")
+            first.finish("computer-b", "shared-thread-id", "turn-b")
+            first.markSeen("computer-a", "shared-thread-id", "turn-a")
+
+            val restored = ResultInbox(settings)
+            restored.select("computer-a")
+            assertEquals(mapOf("shared-thread-id" to "turn-a"), restored.unread.value.turns)
+            restored.markSeen("computer-a", "shared-thread-id", "turn-a")
+            restored.select("computer-b")
+            assertEquals(mapOf("shared-thread-id" to "turn-b"), restored.unread.value.turns)
+            restored.select("computer-a")
+            assertTrue(restored.unread.value.turns.isEmpty())
+        } finally {
+            context.deleteSharedPreferences(name)
         }
     }
 

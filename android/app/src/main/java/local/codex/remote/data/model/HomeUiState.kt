@@ -4,7 +4,7 @@ import local.codex.remote.DesktopSidebar
 import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.data.remote.SynchronizationState
 
-enum class HomeFilter { ALL, RUNNING, DESKTOP, ARCHIVED }
+enum class HomeFilter { ALL, UNREAD, RUNNING, DESKTOP, ARCHIVED }
 
 enum class HomeDestination { HOME, PAIRING, SEARCH }
 
@@ -22,7 +22,6 @@ data class ThreadUiState(
     val archived: Boolean = false,
     val pendingCount: Int = 0,
     val preview: String = "",
-    val readyAttention: Boolean = false,
 ) {
     val running: Boolean get() = when (status) {
         "active", "inProgress", "in_progress", "running" -> true
@@ -44,6 +43,7 @@ data class HomeUiState(
     val archivedThreads: List<ThreadUiState> = emptyList(),
     val desktopFolders: List<DesktopSidebar.Node> = emptyList(),
     val pending: List<PendingRequestUiState> = emptyList(),
+    val unreadResultIds: Set<String> = emptySet(),
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val loadingArchive: Boolean = false,
@@ -61,6 +61,7 @@ data class HomeUiState(
             val term = query.trim()
             return source.filter { thread ->
                 (filter != HomeFilter.RUNNING || thread.running) &&
+                    (filter != HomeFilter.UNREAD || thread.id in unreadResultIds) &&
                     (selectedProject.isEmpty() || thread.projectId == selectedProject) &&
                     (term.isEmpty() || thread.title.contains(term, ignoreCase = true) ||
                         thread.projectName.contains(term, ignoreCase = true) ||

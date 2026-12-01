@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MarkChatUnread
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -330,6 +331,7 @@ private fun DrawerHeading(themeMode: ThemeMode, actions: HomeActions) {
 
 private fun drawerFilterIcon(filter: HomeFilter): ImageVector = when (filter) {
     HomeFilter.ALL -> Icons.Rounded.ChatBubbleOutline
+    HomeFilter.UNREAD -> Icons.Rounded.MarkChatUnread
     HomeFilter.RUNNING -> Icons.Rounded.HourglassTop
     HomeFilter.DESKTOP -> Icons.Rounded.Computer
     HomeFilter.ARCHIVED -> Icons.Rounded.Archive

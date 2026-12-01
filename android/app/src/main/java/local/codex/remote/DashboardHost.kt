@@ -738,7 +738,7 @@ internal class DashboardHost(
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
                                         ChatPaneTransition(activeChat) { opened ->
                                             if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
-                                                ChatPane(opened, false, appearance)
+                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen)
                                             }
                                             else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
@@ -748,7 +748,7 @@ internal class DashboardHost(
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
                                 if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
-                                    ChatPane(opened, true, appearance)
+                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen)
                                 }
                                 else homeState.SaveableStateProvider(homeScope) {
                                     HomeScreen(state, homeActions, computer = repository.peerName(),
@@ -804,8 +804,10 @@ internal class DashboardHost(
     }
 
     @Composable
-    private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences) {
+    private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences, resultVisible: Boolean) {
         if (opened.desktopProfile != workspace.pairing()?.id()) return
+        val unread by repository.unreadResults.collectAsStateWithLifecycle()
+        val threadId = opened.viewModel.threadId
         val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
         val projectId = Json.string(opened.record, "projectId")
         ChatScreen(
@@ -828,6 +830,13 @@ internal class DashboardHost(
             showBack = showBack,
             dismissKeyboardAfterSend = appearance.dismissKeyboardAfterSend,
             projectId = projectId,
+            unreadTurn = unread.turns[threadId].takeIf { resultVisible && unread.profileId == opened.desktopProfile },
+            onResultSeen = { turn ->
+                if (navigation.chat.value?.viewModel === opened.viewModel && sheet.value == null &&
+                    home.uiState.value.destination == HomeDestination.HOME && !home.uiState.value.drawerOpen) {
+                    repository.markResultSeen(opened.desktopProfile, threadId, turn)
+                }
+            },
             onOpenInspector = { tab, file, line -> openInspector(projectId, tab, file, line) },
         )
     }

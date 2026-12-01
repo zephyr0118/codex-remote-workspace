@@ -100,8 +100,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import local.codex.remote.ConversationQuestions
@@ -218,6 +222,8 @@ fun ChatMessageList(
     headerScroll: Int = 0,
     onHeaderScrollConsumed: () -> Unit = {},
     onImmersiveChange: (Boolean) -> Unit = {},
+    unreadTurn: String? = null,
+    onResultSeen: (String) -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
@@ -266,6 +272,36 @@ fun ChatMessageList(
     var focusedActivity by remember { mutableStateOf<String?>(null) }
     var pendingQuestion by remember { mutableStateOf<QuestionTarget?>(null) }
     val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val markResultSeen by rememberUpdatedState(onResultSeen)
+    val readableResult = unreadTurn?.takeIf {
+        state.ready && state.history.loaded && !state.history.loading && state.latestTurn == it &&
+            state.activeTurn.isEmpty() && (state.latestStatus == "completed" || state.latestStatus == "failed")
+    }
+    val resultReply = latestReply?.takeIf { it.turnId() == readableResult && !it.questionFallback() }
+    val preparedResult = resultReply?.let { documents[it.id()] }
+    val replyReady = remember(listItems, resultReply, preparedResult) {
+        if (resultReply == null) true else {
+            val text = stripInternalDirectives(resultReply.text())
+            text.isBlank() || preparedResult?.source == text && listItems.asReversed().any {
+                it is ConversationListItem.ReplyFooter && it.row.id() == resultReply.id() &&
+                    it.row.revision() == resultReply.revision()
+            }
+        }
+    }
+    LaunchedEffect(lifecycle, list, readableResult, replyReady) {
+        if (readableResult == null || !replyReady) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                list.layoutInfo.visibleItemsInfo.isNotEmpty() && list.nearEnd(0) && !list.isScrollInProgress
+            }.collectLatest { atEnd ->
+                if (atEnd) {
+                    delay(250)
+                    markResultSeen(readableResult)
+                }
+            }
+        }
+    }
     val thinking = state.responseStartedAt != null &&
         (state.activeTurn.isEmpty() || state.rows.none { it.turnId() == state.activeTurn &&
             it.type() == "agentMessage" && it.text().isNotBlank() })
