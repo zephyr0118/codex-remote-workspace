@@ -153,7 +153,7 @@ fun HomeScreen(
 
     Column(modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
         HomeTopBar(state, actions, computer)
-        AppUpdateBanner()
+        AppUpdateBanner(state.connection.endpoint)
         if (profiles.size > 1) {
             HostSwitcherStrip(profiles, activeProfileId, onSelectProfile, actions.onPairing)
         }

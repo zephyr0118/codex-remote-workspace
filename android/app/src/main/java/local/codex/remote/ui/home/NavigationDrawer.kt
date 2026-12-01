@@ -42,6 +42,8 @@ import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
+import kotlinx.coroutines.launch
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
@@ -261,6 +263,33 @@ private fun DrawerContent(
             }
         }
         val drawerContext = androidx.compose.ui.platform.LocalContext.current
+        val drawerScope = androidx.compose.runtime.rememberCoroutineScope()
+        var checkingUpdate by remember { mutableStateOf(false) }
+        var updateMessage by remember { mutableStateOf("") }
+        var manualUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+        DrawerNavRow(
+            label = if (checkingUpdate) "正在检查更新…" else if (updateMessage.isNotEmpty()) updateMessage else "检查更新（v${local.codex.remote.BuildConfig.VERSION_NAME}）",
+            icon = Icons.Rounded.SystemUpdate,
+            selected = false,
+        ) {
+            if (checkingUpdate) return@DrawerNavRow
+            checkingUpdate = true
+            updateMessage = ""
+            drawerScope.launch {
+                when (val outcome = checkLatestRelease(drawerContext, state.connection.endpoint, force = true)) {
+                    is UpdateCheckOutcome.Available -> {
+                        manualUpdate = outcome.info
+                        updateMessage = "发现新版本 ${outcome.info.version}"
+                    }
+                    is UpdateCheckOutcome.UpToDate -> updateMessage = "已是最新版本 v${outcome.currentVersion}"
+                    is UpdateCheckOutcome.Failed -> updateMessage = outcome.message
+                }
+                checkingUpdate = false
+            }
+        }
+        manualUpdate?.let { info ->
+            AppUpdateSheet(info = info, onDismiss = { manualUpdate = null })
+        }
         DrawerNavRow("导出脱敏诊断", Icons.Rounded.BugReport, selected = false) {
             actions.onDrawerChange(false)
             shareDiagnosticsReport(drawerContext, state)

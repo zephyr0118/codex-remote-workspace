@@ -161,5 +161,8 @@ class V5UxHelpersTest {
         assertTrue(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.FILE_CHANGES, "accept"))
         assertFalse(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.QUESTION, "accept"))
         assertFalse(local.codex.remote.approvalShortcutAllowed(false, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))
+        assertEquals("https://relay.example.com", local.codex.remote.ui.home.relayBaseHttpUrl("wss://relay.example.com/v1/phone"))
+        assertEquals("http://192.168.1.10:8080", local.codex.remote.ui.home.relayBaseHttpUrl("ws://192.168.1.10:8080/v1/phone"))
+        assertEquals(null, local.codex.remote.ui.home.relayBaseHttpUrl(""))
     }
 }
