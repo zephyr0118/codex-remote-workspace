@@ -87,7 +87,7 @@ class WorkspaceUiTest {
 
     @Test fun deterministicRichReplyKeepsRaggedRowsAndCode() = withRenderingFixture {
         sendFixture("preview-format-rich", "RICH-QA-END")
-        await("表格 · 3 行")
+        scrollUntil("全屏查看表格", towardStart = true)
         tap("全屏查看表格")
         await("a|b")
         await("line\ntwo")
