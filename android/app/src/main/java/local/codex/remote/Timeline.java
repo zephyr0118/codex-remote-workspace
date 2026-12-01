@@ -383,12 +383,17 @@ public final class Timeline {
 
     public long revision() { return revision; }
 
+    public static boolean isRunningStatus(String status) {
+        return "active".equals(status) || "inProgress".equals(status)
+            || "in_progress".equals(status) || "running".equals(status);
+    }
+
     public void syncLatestTurn(JSONObject turn, long requested) {
         String id = Json.string(turn, "id");
         if (id.isEmpty() || turnChanged > requested) return;
         latestTurn = id;
         latestStatus = Json.string(turn, "status");
-        activeTurn = latestStatus.equals("inProgress") ? id : "";
+        activeTurn = isRunningStatus(latestStatus) ? id : "";
     }
 
     public Merge mergeEntries(List<JSONObject> descendingEntries, String before, long requested) {

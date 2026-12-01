@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import local.codex.remote.Timeline
 import local.codex.remote.data.model.QueuedItemUiState
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.theme.CodexShapes
@@ -66,7 +67,7 @@ fun ChatQueueSheet(
     val colors = CodexTheme.colors
     val busy = queue.loading || !queue.actionInProgress.isNullOrBlank()
     val canAct = state.ready && !busy
-    val idle = state.activeTurn.isEmpty() && state.latestStatus !in listOf("active", "inProgress", "in_progress", "running")
+    val idle = state.activeTurn.isEmpty() && !state.threadRunning && !Timeline.isRunningStatus(state.latestStatus)
     var expanded by rememberSaveable(state.threadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(state.threadId) { if (!busy) onRefresh() }
 

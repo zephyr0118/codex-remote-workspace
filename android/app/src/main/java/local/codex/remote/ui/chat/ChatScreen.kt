@@ -70,6 +70,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import local.codex.remote.RemoteLink
 import local.codex.remote.SessionThreadActions
+import local.codex.remote.Timeline
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.local.builtInPrompts
@@ -154,7 +155,7 @@ internal fun ChatScreen(
     val openThread by rememberUpdatedState(onOpenThread)
     val handleComposerFocus = remember { { focusComposer = false } }
     val changedFiles = state.diffDocument.files.size
-    val running = state.activeTurn.isNotEmpty() || state.latestStatus in setOf("active", "inProgress", "in_progress", "running")
+    val running = state.activeTurn.isNotEmpty() || state.threadRunning || Timeline.isRunningStatus(state.latestStatus)
 
     val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {

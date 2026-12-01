@@ -603,7 +603,22 @@ class ChatViewModel(
         val params = (event as ControlEvent).params()
         if (Json.string(params, "threadId") != threadId) return
         when (event.method) {
-            "thread/status/changed" -> threadStatus = Json.string(params.optJSONObject("status"), "type")
+            "thread/status/changed" -> {
+                val previous = threadStatus
+                val observed = Json.string(params.optJSONObject("status"), "type")
+                threadStatus = observed
+                val running = Timeline.isRunningStatus(observed)
+                mutableState.update { it.copy(threadRunning = running) }
+                if (observed != previous && running != timeline.activeTurn().isNotEmpty() && supports("thread/turns/list")) {
+                    val requestGeneration = generation
+                    viewModelScope.launch {
+                        // The turn notification usually follows the thread status. Read history only if it is still missing.
+                        delay(250)
+                        if (!closed && requestGeneration == generation && threadStatus == observed &&
+                            running != timeline.activeTurn().isNotEmpty()) refresh()
+                    }
+                }
+            }
             "turn/started" -> {
                 threadStatus = "active"
                 mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime()) }
@@ -667,6 +682,7 @@ class ChatViewModel(
         updateDiff(view)
         mutableState.update { state ->
             state.copy(rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
+                threadRunning = Timeline.isRunningStatus(threadStatus),
                 responseStartedAt = state.responseStartedAt.takeUnless {
                     state.activeTurn.isNotEmpty() && view.activeTurn().isEmpty() && !state.composer.sending
                 },
@@ -890,8 +906,8 @@ class ChatViewModel(
         }
     }
 
-    private fun turnIsActive(): Boolean = timeline.activeTurn().isNotEmpty() || threadStatus in runningStatuses ||
-        uiState.value.latestStatus in runningStatuses
+    private fun turnIsActive(): Boolean = timeline.activeTurn().isNotEmpty() || Timeline.isRunningStatus(threadStatus) ||
+        Timeline.isRunningStatus(uiState.value.latestStatus)
 
     private fun canQueue(items: List<AttachmentUiState>, methods: Set<String>): Boolean =
         if (items.isEmpty()) "remote/queue" in methods || "thread/queue/add" in methods
@@ -1210,8 +1226,6 @@ class ChatViewModel(
     }
 
     companion object {
-        private val runningStatuses = setOf("active", "inProgress", "in_progress", "running")
-
         fun factory(repository: RemoteRepository, threadId: String, title: String, projectName: String = "",
                     initialDraft: String = "", persistDraft: (String) -> Unit = {}, attachmentContext: Context? = null,
                     cache: EncryptedCache? = null) = object : ViewModelProvider.Factory {

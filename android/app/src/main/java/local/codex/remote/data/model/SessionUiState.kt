@@ -178,6 +178,7 @@ data class SessionUiState(
     val tab: SessionTab = SessionTab.CONVERSATION,
     val rows: List<Timeline.RenderRow> = emptyList(),
     val activeTurn: String = "",
+    val threadRunning: Boolean = false,
     val latestTurn: String = "",
     val latestStatus: String = "",
     val responseStartedAt: Long? = null,

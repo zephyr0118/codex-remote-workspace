@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -141,12 +140,9 @@ internal fun ChatComposer(
 ) {
     val colors = CodexTheme.colors
     val busy = composer.sending || composer.preparing || composer.upload != null
-    val availableModes = if (running) buildList {
-        if (composer.canQueue) add(SendMode.QUEUE)
-        if (activeTurn.isNotEmpty() && "turn/steer" in methods) add(SendMode.STEER)
-    } else if ("turn/start" in methods) listOf(SendMode.START) else emptyList()
-    var preferredMode by rememberSaveable(threadId) { mutableStateOf(SendMode.QUEUE.name) }
-    val mode = availableModes.firstOrNull { it.name == preferredMode } ?: availableModes.firstOrNull()
+    val steerSupported = "turn/steer" in methods
+    val canSteer = steerSupported && activeTurn.isNotEmpty()
+    val canQueue = composer.canQueue
     val reason = when {
         composer.validation.isNotEmpty() -> composer.validation
         composer.preparing -> "正在准备附件"
@@ -154,13 +150,16 @@ internal fun ChatComposer(
         composer.sending -> "正在等待电脑确认"
         !ready && connection == RemoteLink.State.ONLINE -> if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
         !ready -> "电脑离线，草稿会保存在手机。"
-        mode == null && running -> "当前会话暂时不能插队或排队。"
-        mode == null -> "当前电脑不支持发送。"
+        running && !canSteer && steerSupported &&
+            (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) -> "正在同步当前轮，插队将在同步后可用。"
+        running && !canQueue && !canSteer -> "当前会话暂时不能插队或排队。"
+        !running && "turn/start" !in methods -> "当前电脑不支持发送。"
         else -> ""
     }
-    val canSend = reason.isEmpty() && (composer.text.isNotBlank() || composer.attachments.isNotEmpty())
+    val canSubmit = ready && !busy && composer.validation.isEmpty() &&
+        (composer.text.isNotBlank() || composer.attachments.isNotEmpty())
+    val canSend = canSubmit && "turn/start" in methods
     var toolsOpen by remember { mutableStateOf(false) }
-    var modesOpen by remember { mutableStateOf(false) }
     var expanded by rememberSaveable(threadId) { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -295,23 +294,8 @@ internal fun ChatComposer(
                         }
                     },
                 )
-                if (running && mode != null && hasInputNow) {
-                    Box {
-                        TextButton(onClick = { modesOpen = true }, enabled = availableModes.size > 1,
-                            modifier = Modifier.sizeIn(minHeight = 48.dp)) {
-                            Text(mode.label(), maxLines = 1)
-                        }
-                        DropdownMenu(expanded = modesOpen, onDismissRequest = { modesOpen = false }) {
-                            availableModes.forEach { choice ->
-                                DropdownMenuItem(text = { Text(choice.label()) },
-                                    onClick = { preferredMode = choice.name; modesOpen = false })
-                            }
-                        }
-                    }
-                }
-                val hasInput = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
-                val showPrimaryStop = !hasInput && running && "turn/interrupt" in methods && activeTurn.isNotEmpty()
-                val showPrimaryVoice = !hasInput && !running && !busy
+                val showPrimaryStop = !hasInputNow && running && "turn/interrupt" in methods && activeTurn.isNotEmpty()
+                val showPrimaryVoice = !hasInputNow && !running && !busy
                 when {
                     showPrimaryStop -> FilledIconButton(
                         onClick = {
@@ -342,32 +326,49 @@ internal fun ChatComposer(
                     ) {
                         Icon(Icons.Rounded.Mic, "语音输入", Modifier.size(21.dp))
                     }
-                    else -> FilledIconButton(
+                    !running -> FilledIconButton(
                         onClick = {
-                            if (mode != null) {
-                                haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                actions.onSend(mode)
-                            }
+                            haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            actions.onSend(SendMode.START)
                         },
                         enabled = canSend, shape = CodexShapes.pill,
                         modifier = Modifier.size(48.dp).semantics {
                             stateDescription = reason.ifBlank { if (canSend) "可发送" else "请输入消息或添加附件" }
                         },
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, mode?.takeUnless { it == SendMode.START }?.let { "以${it.label()}方式发送" }
-                            ?: "发送消息", Modifier.size(21.dp))
+                        Icon(Icons.AutoMirrored.Rounded.Send, "发送消息", Modifier.size(21.dp))
                     }
+                    else -> Unit
+                }
+            }
+            if (running && (steerSupported || canQueue)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = CodexSpacing.grid),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
+                ) {
+                    if (canQueue) OutlinedButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            actions.onSend(SendMode.QUEUE)
+                        },
+                        enabled = canSubmit,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        shape = CodexShapes.pill,
+                    ) { Text("排队") }
+                    if (steerSupported) Button(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            actions.onSend(SendMode.STEER)
+                        },
+                        enabled = canSubmit && canSteer,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        shape = CodexShapes.pill,
+                    ) { Text("插队") }
                 }
             }
         }
     }
     if (expanded) ExpandedDraft(composer, editor, ::editField) { expanded = false }
-}
-
-private fun SendMode.label() = when (this) {
-    SendMode.START -> "发送"
-    SendMode.STEER -> "插队"
-    SendMode.QUEUE -> "排队"
 }
 
 @Composable

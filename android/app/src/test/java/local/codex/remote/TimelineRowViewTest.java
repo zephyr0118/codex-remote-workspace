@@ -9,6 +9,16 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class TimelineRowViewTest {
+    @Test public void latestTurnRestoresTheSteeringTargetForRunningStatusVariants() {
+        Timeline timeline = new Timeline();
+        for (String status : List.of("active", "inProgress", "in_progress", "running")) {
+            timeline.syncLatestTurn(Json.of("id", "current-turn", "status", status), timeline.revision());
+            assertEquals("current-turn", timeline.view().activeTurn());
+        }
+        timeline.syncLatestTurn(Json.of("id", "current-turn", "status", "completed"), timeline.revision());
+        assertEquals("", timeline.view().activeTurn());
+    }
+
     @Test public void streamingChangesKeepFiveThousandStableRowsAndNeverMutateAnOlderView() {
         Timeline timeline = new Timeline();
         for (int i = 0; i < 5_000; i++) timeline.sent("user-" + i, "消息 " + i);

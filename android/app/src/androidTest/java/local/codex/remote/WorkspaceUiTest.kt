@@ -135,6 +135,30 @@ class WorkspaceUiTest {
         capture("stopped-stream")
     }
 
+    @Test fun runningComposerCanSteerOrQueueDirectly() = withRenderingFixture {
+        enterFixturePrompt("preview-format-stop")
+        await("停止当前执行")
+        await("插队")
+        await("排队")
+
+        writeFixturePrompt("preview-format-queued")
+        tap("排队")
+        tap("待发 1")
+        await("待发送队列")
+        await("preview-format-queued")
+        capture("queued-follow-up")
+        runInput("input keyevent KEYCODE_BACK")
+        await("停止当前执行")
+
+        writeFixturePrompt("preview-format-steer")
+        awaitNode("可插队") { it.isVisibleToUser && it.isEnabled && matches(it, "插队", true) }
+        capture("running-send-actions")
+        tap("插队")
+        awaitNode("插队消息进入当前对话") {
+            it.isVisibleToUser && !it.isEditable && matches(it, "preview-format-steer", true)
+        }
+    }
+
     @Test fun longConversationOutlineJumpsToPromptAndReturnsToLatest() = withRenderingFixture {
         sendFixture("preview-format-whitespace", "WHITESPACE-QA-END")
         sendFixture("preview-format-rich", "RICH-QA-END")
@@ -250,12 +274,17 @@ class WorkspaceUiTest {
         }
     }
 
-    private fun enterFixturePrompt(prompt: String) {
+    private fun writeFixturePrompt(prompt: String) {
         require(prompt.matches(Regex("preview-format-[a-z]+")))
         tap("给 Codex 发消息")
-        val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
-        replaceEditorText(editor, prompt)
-        awaitNode("已填写测试消息") { it.isEditable && it.isVisibleToUser && it.text?.contains(prompt) == true }
+        awaitNode("已聚焦会话输入框") { it.isEditable && it.isVisibleToUser && it.isFocused }
+        runInput("input keycombination 113 29")
+        runInput("input text $prompt")
+        awaitNode("已填写测试消息") { it.isEditable && it.isVisibleToUser && it.text?.toString() == prompt }
+    }
+
+    private fun enterFixturePrompt(prompt: String) {
+        writeFixturePrompt(prompt)
         tap("发送消息")
     }
 
