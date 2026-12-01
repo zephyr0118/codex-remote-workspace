@@ -781,7 +781,7 @@ func router(h *relay, artifactDir string, downloadToken *[sha256.Size]byte) http
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, req *http.Request) {
 		host, _, err := net.SplitHostPort(req.RemoteAddr)
 		ip := net.ParseIP(host)
-		if err != nil || ip == nil || !ip.IsLoopback() {
+		if err != nil || ip == nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
