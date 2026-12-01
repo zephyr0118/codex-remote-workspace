@@ -30,8 +30,12 @@ jobs:
       - name: 安装 Android SDK 37 与构建工具
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platforms;android-37" "build-tools;37.0.0" "platform-tools" 
+          yes | "${SDKMANAGER}" --channel=3 --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" --channel=3 "platforms;android-37" "build-tools;37.0.0" "platform-tools" || (
+            echo "尝试列出可用 android-37/36 包："
+            "${SDKMANAGER}" --channel=3 --list | grep -E "platforms;android-3[567]|build-tools;3[567]" | head -n 30
+            exit 1
+          )
 
       - name: 缓存 Gradle 依赖
         uses: actions/cache@v4
@@ -57,7 +61,7 @@ jobs:
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="${ANDROID_HOME}/build-tools/37.0.0"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
           UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           VERSION_NAME="$(grep -E "versionName\s+'[^']+'" android/app/build.gradle | head -n 1 | sed -E "s/.*'([^']+)'.*/\1/")"
           VERSION_CODE="$(grep -E "versionCode\s+[0-9]+" android/app/build.gradle | head -n 1 | sed -E "s/.*versionCode\s+([0-9]+).*/\1/")"
