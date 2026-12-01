@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 import local.codex.remote.Timeline
 import local.codex.remote.ui.components.MarkdownBlock
 import local.codex.remote.ui.components.StreamingMarkdownDocument
+import java.time.ZoneId
+import java.util.RandomAccess
 
 private const val CachedReplies = 16
 private const val CachedCharacters = 768_000
@@ -98,6 +100,75 @@ internal sealed interface ConversationListItem {
     }
 }
 
+// Keep the immutable prefix and tail independently addressable for LazyColumn.
+internal class JoinedChatList<T>(val prefix: List<T>, private val tail: List<T>) : AbstractList<T>(), RandomAccess {
+    override val size: Int get() = prefix.size + tail.size
+    override fun get(index: Int): T = if (index < prefix.size) prefix[index] else tail[index - prefix.size]
+
+    override fun equals(other: Any?): Boolean = when {
+        this === other -> true
+        other is JoinedChatList<*> && prefix === other.prefix -> tail == other.tail
+        else -> super.equals(other)
+    }
+
+    fun withoutLast(): List<T> = if (tail.size == 1) prefix else subList(0, lastIndex)
+}
+
+internal fun <T> List<T>.withoutTail(): List<T> =
+    (this as? JoinedChatList<T>)?.withoutLast() ?: subList(0, lastIndex)
+
+internal fun <T> samePrefixByIdentity(first: List<T>, second: List<T>, count: Int): Boolean {
+    if (first === second) return true
+    for (index in 0 until count) if (first[index] !== second[index]) return false
+    return true
+}
+
+internal class ConversationListProjector {
+    private data class Prefix(
+        val entries: List<ConversationEntry>,
+        val historicalDocuments: Map<String, PreparedReply>,
+        val items: List<ConversationListItem>,
+        val endingTimestamp: Long,
+        val timezone: ZoneId,
+        val tailId: String,
+        val turnId: String,
+    )
+
+    private var prefix: Prefix? = null
+
+    fun update(
+        entries: List<ConversationEntry>,
+        activeTurn: String,
+        documents: Map<String, PreparedReply>,
+    ): List<ConversationListItem> {
+        val last = entries.lastOrNull() as? ConversationEntry.Message
+        if (last == null || last.row.questionFallback() || !last.row.isStreamingReply(activeTurn)) {
+            prefix = null
+            return conversationListItems(entries, activeTurn, documents)
+        }
+        val earlier = entries.withoutTail()
+        val timezone = ZoneId.systemDefault()
+        val id = last.row.id()
+        val previous = prefix
+        val historyDocumentCount = documents.size - if (id in documents) 1 else 0
+        val history = if (previous != null && previous.tailId == id && previous.turnId == activeTurn &&
+            previous.timezone == timezone && previous.entries.size == earlier.size &&
+            samePrefixByIdentity(earlier, previous.entries, earlier.size) &&
+            previous.historicalDocuments.size == historyDocumentCount
+        ) previous.takeIf { cached -> documents.all { (key, reply) -> key == id || cached.historicalDocuments[key] === reply } }
+        else null
+        val stable = history ?: run {
+            val items = mutableListOf<ConversationListItem>()
+            val timestamp = items.appendConversationItems(earlier, activeTurn, documents, timezone, 0)
+            Prefix(earlier, documents.filterKeys { it != id }, items, timestamp, timezone, id, activeTurn).also { prefix = it }
+        }
+        val suffix = buildList {
+            appendConversationItems(listOf(last), activeTurn, documents, timezone, stable.endingTimestamp)
+        }
+        return JoinedChatList(stable.items, suffix)
+    }
+}
+
 internal fun replyAnchor(id: String): String = "message/$id"
 
 internal fun conversationListItems(
@@ -105,8 +176,17 @@ internal fun conversationListItems(
     activeTurn: String,
     documents: Map<String, PreparedReply>,
 ): List<ConversationListItem> = buildList {
-    var lastTimestamp = 0L
-    val timezone = java.time.ZoneId.systemDefault()
+    appendConversationItems(entries, activeTurn, documents, ZoneId.systemDefault(), 0)
+}
+
+private fun MutableList<ConversationListItem>.appendConversationItems(
+    entries: List<ConversationEntry>,
+    activeTurn: String,
+    documents: Map<String, PreparedReply>,
+    timezone: ZoneId,
+    initialTimestamp: Long,
+): Long {
+    var lastTimestamp = initialTimestamp
     entries.forEach { entry ->
         val row = (entry as? ConversationEntry.Message)?.row
         val cleanText = if (row?.type() == "agentMessage") stripInternalDirectives(row.text()) else ""
@@ -144,6 +224,7 @@ internal fun conversationListItems(
         }
         if (row.hasReplyFooter(cleanText)) add(ConversationListItem.ReplyFooter(row))
     }
+    return lastTimestamp
 }
 
 private fun Timeline.RenderRow.hasReplyFooter(cleanText: String): Boolean =

@@ -71,6 +71,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -164,11 +165,12 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
     return result
 }
 
+private fun hiddenInternalReply(row: Timeline.RenderRow): Boolean =
+    row.type() == "agentMessage" && !row.questionFallback() && row.questions().isEmpty() && isInternalDirectiveOnly(row.text())
+
 internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: String = ""): List<ConversationEntry> {
     fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
-    val visibleRows = rows.filterNot { row ->
-        row.type() == "agentMessage" && !row.questionFallback() && row.questions().isEmpty() && isInternalDirectiveOnly(row.text())
-    }
+    val visibleRows = rows.filterNot(::hiddenInternalReply)
     val finalReplyByTurn = hashMapOf<String, String>()
     for (row in visibleRows) {
         val turn = row.turnId()
@@ -208,6 +210,30 @@ internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: Str
     return result
 }
 
+// A delta usually changes only the last reply. The reducer keeps unchanged render rows by identity.
+internal class ConversationEntryProjector {
+    private var publishedRows: List<Timeline.RenderRow> = emptyList()
+    private var publishedTurn = ""
+    private var published: List<ConversationEntry> = emptyList()
+
+    fun update(rows: List<Timeline.RenderRow>, activeTurn: String): List<ConversationEntry> {
+        if (publishedRows === rows && publishedTurn == activeTurn) return published
+        val tail = rows.lastOrNull()
+        val oldTail = (published.lastOrNull() as? ConversationEntry.Message)?.row
+        val canReuse = activeTurn == publishedTurn && tail != null && oldTail != null &&
+            tail.id() == oldTail.id() && tail.isStreamingReply(activeTurn) && oldTail.isStreamingReply(activeTurn) &&
+            oldTail === publishedRows.lastOrNull() && rows.size == publishedRows.size &&
+            samePrefixByIdentity(rows, publishedRows, rows.lastIndex) && !hiddenInternalReply(tail)
+        val next = if (canReuse) {
+            JoinedChatList(published.withoutTail(), listOf(ConversationEntry.Message(tail)))
+        } else conversationEntries(rows, activeTurn)
+        publishedRows = rows
+        publishedTurn = activeTurn
+        published = next
+        return next
+    }
+}
+
 private data class QuestionKey(val item: String, val index: Int, val title: String)
 private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
     val key: QuestionKey get() = QuestionKey(item, question.index(), question.title())
@@ -230,19 +256,25 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val projectedEntries by produceState<List<ConversationEntry>?>(null, state.rows, state.activeTurn) {
-        // Keep the current projection when history grows past the background-work threshold.
-        value = if (state.rows.size <= 64) conversationEntries(state.rows, state.activeTurn)
-        else withContext(Dispatchers.Default) { conversationEntries(state.rows, state.activeTurn) }
+    val profile = state.connection.profileId
+    val entryProjector = remember(state.threadId, profile) { ConversationEntryProjector() }
+    val listProjector = remember(state.threadId, profile) { ConversationListProjector() }
+    val projectionWorker = remember(entryProjector) { Dispatchers.Default.limitedParallelism(1) }
+    var projectedEntries by remember(entryProjector) {
+        mutableStateOf<List<ConversationEntry>?>(null, referentialEqualityPolicy())
+    }
+    LaunchedEffect(entryProjector, state.rows, state.activeTurn) {
+        projectedEntries = withContext(projectionWorker) { entryProjector.update(state.rows, state.activeTurn) }
     }
     val entries = projectedEntries.orEmpty()
-    val markdown = remember(state.threadId, state.connection.profileId) { ReplyMarkdownCache() }
-    val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
+    val markdown = remember(state.threadId, profile) { ReplyMarkdownCache() }
+    val thumbnails = remember(state.threadId, profile) { MessageThumbnails() }
     val documents = markdown.documents
-    val listItems by produceState(emptyList<ConversationListItem>(), entries, state.activeTurn, documents) {
-        val projectedEntries = entries
-        val project = { conversationListItems(projectedEntries, state.activeTurn, documents) }
-        value = if (projectedEntries.size <= 64) project() else withContext(Dispatchers.Default) { project() }
+    var listItems by remember(listProjector) {
+        mutableStateOf<List<ConversationListItem>>(emptyList(), referentialEqualityPolicy())
+    }
+    LaunchedEffect(listProjector, entries, state.activeTurn, documents) {
+        listItems = withContext(projectionWorker) { listProjector.update(entries, state.activeTurn, documents) }
     }
     val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
         state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()

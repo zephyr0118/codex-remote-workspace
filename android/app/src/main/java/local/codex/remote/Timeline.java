@@ -95,10 +95,11 @@ public final class Timeline {
 
         RenderRow render() {
             if (rendered == null || rendered.revision() != changed || rendered.fromHistory() != nativeSeen) {
-                rendered = new RenderRow(id, turn, type, title, displayText().toString(), detail, status, settled,
+                String display = displayText().toString();
+                rendered = new RenderRow(id, turn, type, title, display, detail, status, settled,
                     outputDeferred, clipped, nativeSeen, startedAtMs, changed, questions, questionReplies,
                     ConversationQuestions.isQuestionFallback(text, questions),
-                    body == null || !questionReplies.isEmpty() ? displayText().toString() : body, exitCode, fileChanges, media);
+                    body == null || !questionReplies.isEmpty() ? display : body, exitCode, fileChanges, media);
             }
             return rendered;
         }

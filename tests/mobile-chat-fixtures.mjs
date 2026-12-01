@@ -49,6 +49,26 @@ const readingPosition = [
   "READ-POSITION-END",
 ].join("\n\n");
 
+// A long-running local model fixture used by the emulator frame and memory check.
+function streamingBudgetChunks() {
+  const sections = ["STREAM-BUDGET-START"];
+  for (let index = 1; index <= 360; index++) {
+    sections.push(
+      `### 流式验收第 ${index} 节`,
+      "这段文本用于确认长会话仍可流畅滚动。**中文**、Latin  words、标点与换行应与桌面输出一致。".repeat(2),
+      "- 解析 `src/Demo.kt:1` 的代码引用。\n- 保留两处  空格，支持逐步输出。",
+    );
+    if (index % 12 === 0) {
+      sections.push([fence + "kotlin", "val first = 1", "", "val last = 2", fence].join("\n"));
+    }
+  }
+  sections.push("STREAM-BUDGET-END");
+  const characters = [...sections.join("\n\n")];
+  const count = 5_000;
+  return Array.from({ length: count }, (_, index) =>
+    characters.slice(Math.floor(index * characters.length / count), Math.floor((index + 1) * characters.length / count)).join(""));
+}
+
 const examples = new Map([
   ["preview-format-whitespace", { text: whitespace, intervalMs: 38 }],
   ["preview-format-rich", { text: rich, intervalMs: 30 }],
@@ -66,6 +86,7 @@ const examples = new Map([
 ]);
 
 export function mobileChatFixture(prompt) {
+  if (prompt === "preview-format-stream-budget") return { chunks: streamingBudgetChunks(), intervalMs: 120 };
   const example = examples.get(prompt);
   if (!example) return undefined;
   if (example.chunks) return example;

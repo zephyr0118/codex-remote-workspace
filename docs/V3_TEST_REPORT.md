@@ -183,3 +183,31 @@ S3 补充实现限制了超大代码的高亮成本，5001 行和 20,000 字符�
 原始启动文件在 `v3-perf/delivery-baseline`、`v3-perf/delivery-candidate` 和 `v3-perf/delivery-candidate-retry`。逐轮帧和内存文件在 `v3-perf/delivery-baseline-stream` 和 `v3-perf/delivery-candidate-retry`。汇总为 `v3-perf/delivery-comparison.json`。
 
 另采集一轮交付包的 26 秒冷启动 Perfetto 轨迹 `v3-perf/delivery-cold-start.pftrace`（1,132,544 字节），用于后续定位。该轮的 Android 启动等待超时，详见 `delivery-cold-trace-startup.txt`，未计入上表。Android 拒绝清理该次采集在系统轨迹目录中的副本，主机侧原始轨迹保留。
+
+
+## 3.2.17 长会话流式对比
+
+使用同一台 1440 × 3168、510 dpi 的 API 36 模拟器和隔离的官方 Codex App Server。历史列表基准预载 5,000 条历史，70 次追加中交替调用旧版完整生成与新版复用，每次断言两套输出完全相同。去掉各 10 次预热后，列表计算 p50 从 39.19 ms 降至 0.84 ms，p95 从 43.78 ms 降至 1.11 ms。
+
+端到端压测从新会话发出 `preview-format-stream-budget`。以 120 ms 间隔发送 5,000 个分片、62,780 字符。会话收到结束标记后，重新打开并通过「复制全文」校验 SHA-256。复制内容与合成模型输出一致。
+
+| 十分钟 Debug 对照 | 3.2.16 | 3.2.17 |
+| --- | ---: | ---: |
+| `gfxinfo` 卡顿帧 | 4,118 / 7,129（57.76%） | 4,390 / 7,657（57.33%） |
+| 界面线程从处理输入到提交渲染任务 p95 | 18.31 ms | 14.17 ms |
+| 分钟采样帧从预期 VSync 到完成 p95 | 304.49 ms | 290.67 ms |
+| 第十分钟 App PSS | 152.71 MiB | 147.55 MiB |
+| 末段 270 秒 Perfetto 后台 GC | 132 次 | 102 次 |
+
+帧阶段百分位基于每分钟记录中的有效帧去重样本，基线 1,190 帧和候选 1,187 帧。基线阶段同时发生了本地候选编译，两组端到端各跑一轮。模拟器卡顿率仍高于目标。20–60 分片/秒、每秒持续编辑草稿、并行工具事件与一小时混合压力属于后续独立验收。
+
+启动本地独立测试桥接并导入生成的测试配对文件。在新会话发送上述验收用语，发送前用 `adb shell dumpsys gfxinfo local.codex.remote.debug reset` 清零，每分钟采集 `adb shell dumpsys gfxinfo local.codex.remote.debug framestats` 和 `adb shell dumpsys meminfo local.codex.remote.debug`。
+
+```powershell
+$env:ANDROID_SERIAL = "emulator-5564"
+node scripts/usb-preview.mjs --emulator-lan --chat-showcase --no-qr
+adb -s emulator-5564 shell am instrument -w -e class local.codex.remote.ConversationProjectionBenchmark -e conversationProjectionBenchmark true local.codex.remote.debug.test/androidx.test.runner.AndroidJUnitRunner
+adb -s emulator-5564 logcat -d -s ConversationBench:I *:S
+```
+
+窄屏回归使用 1080 × 2376、480 dpi、1.15 倍字体。断网后原草稿可编辑并保留，恢复网络后发送成功。含连续空格、非断行空格、全角空格和强制换行的回复可正常引用。执行中的输入框同时显示「排队」与「插队」，队列和同一回合插队均成功。三个 UI 用例均通过。

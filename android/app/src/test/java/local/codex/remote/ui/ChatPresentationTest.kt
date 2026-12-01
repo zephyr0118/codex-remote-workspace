@@ -6,7 +6,9 @@ import local.codex.remote.RemoteLink
 import local.codex.remote.Timeline
 import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ConversationEntry
+import local.codex.remote.ui.chat.ConversationEntryProjector
 import local.codex.remote.ui.chat.ConversationListItem
+import local.codex.remote.ui.chat.ConversationListProjector
 import local.codex.remote.ui.chat.MarkdownRequest
 import local.codex.remote.data.model.PatchLine
 import local.codex.remote.ui.chat.PreparedReply
@@ -238,6 +240,60 @@ class ChatPresentationTest {
         assertSame((started.first() as ConversationListItem.Block).value, (finished.first() as ConversationListItem.Block).value)
         assertTrue(finished.filterIsInstance<ConversationListItem.Block>().none { it.partial })
         assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
+    }
+
+    @Test fun `streaming projections keep the settled prefix and match full rebuilds after history changes`() {
+        val timeline = Timeline()
+        val entries = ConversationEntryProjector()
+        val list = ConversationListProjector()
+        val parser = StreamingMarkdownDocument()
+        val historicalText = "带 **格式** 的往期回复"
+        timeline.mergeEntries(listOf(Json.of(
+            "turnId", "history", "startedAtMs", 1_760_000_000_000L, "completedAtMs", 1_760_000_001_000L,
+            "item", Json.of("id", "earlier", "type", "agentMessage", "text", historicalText),
+        )), "", timeline.revision())
+
+        fun delta(text: String) {
+            assertTrue(timeline.acceptDelta("item/agentMessage/delta", "current", "stream", text, 0))
+        }
+        fun check(activeTurn: String, documents: Map<String, PreparedReply>): List<ConversationListItem> {
+            val rows = timeline.view().rows()
+            val currentEntries = entries.update(rows, activeTurn)
+            val reference = conversationEntries(rows, activeTurn)
+            assertEquals(reference, currentEntries)
+            return list.update(currentEntries, activeTurn, documents).also {
+                assertEquals(conversationListItems(reference, activeTurn, documents), it)
+            }
+        }
+        fun display(source: String) = PreparedReply(source, parser.update(source))
+
+        delta("第一段继续输出")
+        val first = check("current", mapOf("stream" to display("第一段继续输出")))
+        assertTrue(first.first() is ConversationListItem.DateMarker)
+        val tail = "\n\n" + "### 标题\n\n中文  API\n\n".repeat(410)
+        delta(tail)
+        val streamed = display("第一段继续输出" + tail)
+        val second = check("current", mapOf("stream" to streamed))
+        assertSame(first.first(), second.first())
+        assertSame(first[1], second[1])
+        assertTrue((second.last() as ConversationListItem.Block).partial)
+
+        val prepared = PreparedReply(historicalText, StreamingMarkdownDocument().update(historicalText))
+        val current = mapOf("earlier" to prepared, "stream" to streamed)
+        assertTrue(check("current", current)[1] is ConversationListItem.ReplyContent)
+        assertTrue(check("current", mapOf("stream" to streamed))[1] is ConversationListItem.AwaitingReply)
+
+        timeline.mergeEntries(listOf(Json.of(
+            "turnId", "older", "startedAtMs", 1_759_999_100_000L, "completedAtMs", 1_759_999_101_000L,
+            "item", Json.of("id", "older", "type", "agentMessage", "text", "上一页"),
+        )), "", timeline.revision())
+        assertTrue(check("current", current).any { it.key == "message/older" })
+
+        timeline.accept("item/completed", Json.of("turnId", "current", "item",
+            Json.of("id", "stream", "type", "agentMessage", "text", streamed.source)))
+        val settled = check("", current)
+        assertTrue(settled.filterIsInstance<ConversationListItem.Block>().none { it.partial })
+        assertEquals("message/stream/footer", settled.last().key)
     }
 
     @Test fun `timestamp markers separate dates and a fifteen minute pause`() {

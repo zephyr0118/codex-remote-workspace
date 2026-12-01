@@ -814,6 +814,32 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun completedLongStreamingReplyCopiesEveryCharacter() {
+        val expected = InstrumentationRegistry.getArguments().getString("streamingBudgetSha").orEmpty()
+        assumeTrue(Build.HARDWARE == "ranchu" && Regex("[a-f0-9]{64}").matches(expected))
+        ActivityScenario.launch(MainActivity::class.java).use {
+            tap("preview-format-stream-budget")
+            await("STREAM-BUDGET-END", exact = false)
+            tap("复制全文")
+            val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+            var copied = ""
+            val until = SystemClock.elapsedRealtime() + 5_000L
+            do {
+                runner.runOnMainSync {
+                    copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                }
+                if (copied.endsWith("STREAM-BUDGET-END")) break
+                SystemClock.sleep(100L)
+            } while (SystemClock.elapsedRealtime() < until)
+            assertEquals(62_780, copied.length)
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(copied.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            assertEquals(expected, digest)
+            capture("streaming-budget-copy")
+        }
+    }
+
     @Test fun cachedLongConversationReopensAfterProcessRestartsOffline() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("offlineHistoryFixture") == "true" && Build.HARDWARE == "ranchu")
