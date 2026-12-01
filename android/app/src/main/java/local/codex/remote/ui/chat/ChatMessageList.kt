@@ -692,8 +692,9 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
         val maximum = maxWidth * .82f
         Surface(Modifier.align(Alignment.CenterEnd).widthIn(max = maximum).then(options),
             shape = CodexShapes.userBubble, color = colors.accentSoftBg,
+            border = BorderStroke(CodexSpacing.hairline, colors.accentPrimary.copy(alpha = 0.16f)),
             contentColor = colors.textPrimary) {
-            Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+            Column(Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                 if (row.bodyText().isNotEmpty()) {
                     if (row.bodyText().startsWith("> ")) MarkdownRenderer(row.bodyText())

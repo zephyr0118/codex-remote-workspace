@@ -3,6 +3,8 @@ package local.codex.remote.ui.chat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import local.codex.remote.ui.components.compactLocalPathLabel
+import local.codex.remote.ui.components.looksLikeLongLocalPath
 import org.junit.Test
 
 class V5UxHelpersTest {
@@ -33,5 +35,22 @@ class V5UxHelpersTest {
         val raw = "\u001B[32mPASS\u001B[0m tests/unit.test.mjs (12ms)"
         assertEquals("PASS tests/unit.test.mjs (12ms)", stripAnsiCodes(raw))
         assertEquals("plain output", stripAnsiCodes("plain output"))
+    }
+
+    @Test
+    fun compactsLongWindowsAndUnixPathsCleanly() {
+        val winFile = "E:\\????\\??\\codex-remote-workspace\\android\\app\\src\\main\\java\\ChatScreen.kt"
+        assertTrue(looksLikeLongLocalPath(winFile))
+        assertEquals("ChatScreen.kt:215", compactLocalPathLabel(winFile, 215))
+
+        val genericGo = "E:\\????\\??\\codex-remote-workspace\\relay\\cmd\\relay\\main.go"
+        assertEquals("relay/main.go", compactLocalPathLabel(genericGo))
+
+        val unixDir = "/var/lib/dc-remote/codex-remote/artifacts"
+        assertTrue(looksLikeLongLocalPath(unixDir))
+        assertEquals("artifacts", compactLocalPathLabel(unixDir))
+
+        assertFalse(looksLikeLongLocalPath("bridge.mjs"))
+        assertEquals("bridge.mjs", compactLocalPathLabel("bridge.mjs"))
     }
 }

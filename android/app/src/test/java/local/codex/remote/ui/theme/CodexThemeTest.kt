@@ -20,17 +20,17 @@ class CodexThemeTest {
     fun palettesMatchTheDesignSpecification() {
         assertEquals(
             listOf(
-                0x0E1014, 0x151820, 0x1C202A, 0x232836, 0x262B38, 0x363D4F, 0xF2F4F8, 0x9CA3B2,
-                0x6B7280, 0x6E9BFF, 0x1A2742, 0x34D399, 0x60A5FA, 0xFBBF24, 0x2B2212, 0xF87171,
+                0x0D0F13, 0x14171F, 0x1C202B, 0x242938, 0x262C3A, 0x384054, 0xF3F5F9, 0xA6AEBF,
+                0x6B7385, 0x7CA7FF, 0x192642, 0x34D399, 0x60A5FA, 0xFBBF24, 0x2B2212, 0xF87171,
                 0x2E1619, 0x0B0D11, 0x141820, 0x122B1E, 0x6EE7B7, 0x2F1519, 0xFCA5A5,
             ),
             rgb(ObsidianDark),
         )
         assertEquals(
             listOf(
-                0xF8F7F4, 0xFFFFFF, 0xF1EFEA, 0xE8E5DE, 0xE6E3DC, 0xCFCBC2, 0x181B22, 0x5A6270,
-                0x8A92A0, 0x2553B8, 0xEBF1FC, 0x15803D, 0x2563EB, 0xB45309, 0xFEF3C7, 0xDC2626,
-                0xFEE2E2, 0xF4F3EF, 0xEAE8E1, 0xDCFCE7, 0x166534, 0xFEE2E2, 0x991B1B,
+                0xF7F8FA, 0xFFFFFF, 0xF0F2F6, 0xE5E9F0, 0xE5E8EF, 0xCBD2DF, 0x111827, 0x465060,
+                0x8892A2, 0x1A56DB, 0xEFF4FF, 0x15803D, 0x2563EB, 0xB45309, 0xFEF3C7, 0xDC2626,
+                0xFEE2E2, 0xF3F5F8, 0xE9EDF3, 0xDCFCE7, 0x166534, 0xFEE2E2, 0x991B1B,
             ),
             rgb(WarmAlabaster),
         )
@@ -81,10 +81,10 @@ class CodexThemeTest {
                 listOf(grid, small, compact, pageHorizontal, comfortable, large))
         }
         with(CodexShapes) {
-            assertEquals(listOf(6f, 12f, 16f, 16f, 24f, 28f, 999f),
+            assertEquals(listOf(8f, 16f, 16f, 16f, 26f, 28f, 999f),
                 listOf(badge, card, field, bubble, composer, sheet, pill).map(::topRadius))
             val size = Size(100f, 100f)
-            assertEquals(4f, userBubble.bottomEnd.toPx(size, Density(1f)))
+            assertEquals(6f, userBubble.bottomEnd.toPx(size, Density(1f)))
             assertEquals(0f, sheet.bottomEnd.toPx(size, Density(1f)))
         }
     }

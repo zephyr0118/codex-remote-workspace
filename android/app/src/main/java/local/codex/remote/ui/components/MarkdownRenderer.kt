@@ -34,7 +34,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -192,37 +195,110 @@ private fun StyledText(
         }
         parsed?.takeIf { it.first == source && it.second == streaming }?.third
     }
+    var inspectedPath by remember { mutableStateOf<InspectedLocalPath?>(null) }
+    val onInspect: (InspectedLocalPath) -> Unit = { inspectedPath = it }
     val styled = remember(tokens, source, colors, openFile) {
-        if (tokens == null) AnnotatedString(source) else buildAnnotatedString { appendTokens(tokens, colors, openFile) }
+        if (tokens == null) AnnotatedString(source) else buildAnnotatedString { appendTokens(tokens, colors, openFile, onInspect) }
     }
     Text(styled, modifier = modifier, style = style, color = color)
+    inspectedPath?.let { target ->
+        LocalPathInspectDialog(
+            target = target,
+            canOpen = target.fileToken != null && openFile?.available?.invoke(target.fileToken.path) == true,
+            onOpen = {
+                val tok = target.fileToken
+                inspectedPath = null
+                if (tok != null) openFile?.open(tok)
+            },
+            onDismiss = { inspectedPath = null },
+        )
+    }
+}
+
+private data class InspectedLocalPath(
+    val shortLabel: String,
+    val fullPath: String,
+    val fileToken: MarkdownInline.FilePath? = null,
+)
+
+private val genericFileNames = setOf(
+    "index.js", "index.ts", "index.tsx", "index.jsx", "index.html",
+    "main.go", "main.kt", "main.java", "main.py", "main.rs", "main.c", "main.cpp",
+    "build.gradle", "build.gradle.kts", "settings.gradle", "package.json",
+    "readme.md", "skill.md", "mod.rs", "lib.rs", "__init__.py", "dockerfile",
+)
+
+private val localAbsolutePathPattern = Regex("^(?:[A-Za-z]:[\\\\/]|/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/).+")
+
+internal fun looksLikeLongLocalPath(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.length <= 26 || '\n' in trimmed) return false
+    return localAbsolutePathPattern.matches(trimmed) && (trimmed.count { it == '/' || it == '\\' } >= 2)
+}
+
+internal fun compactLocalPathLabel(raw: String, line: Int? = null): String {
+    val trimmed = raw.trim().trimEnd('/', '\\')
+    if (trimmed.length <= 26) return trimmed
+    val normalized = trimmed.replace('\\', '/')
+    val segments = normalized.split('/').filter { it.isNotBlank() }
+    if (segments.size < 2) return trimmed
+    val last = segments.last()
+    val baseNoLine = last.substringBefore(':')
+    val label = if (baseNoLine.lowercase() in genericFileNames && segments.size >= 2) {
+        segments[segments.size - 2] + "/" + last
+    } else {
+        last
+    }
+    return if (line != null && !label.contains(':')) "$label:$line" else label
 }
 
 private fun AnnotatedString.Builder.appendTokens(
     tokens: List<MarkdownInline>,
     colors: CodexColors,
     openFile: MarkdownFileLinks?,
+    onInspect: (InspectedLocalPath) -> Unit,
 ) {
     for (token in tokens) when (token) {
         is MarkdownInline.Plain -> append(token.text)
         is MarkdownInline.Code -> {
-            pushStyle(SpanStyle(background = colors.surfaceElevated, fontFamily = FontFamily.Monospace))
-            append(token.text)
-            pop()
+            if (looksLikeLongLocalPath(token.text)) {
+                val shortLabel = compactLocalPathLabel(token.text)
+                val chip = SpanStyle(
+                    background = colors.accentSoftBg,
+                    color = colors.accentPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                )
+                pushLink(LinkAnnotation.Clickable(token.text, TextLinkStyles(style = chip)) {
+                    onInspect(InspectedLocalPath(shortLabel, token.text.trim()))
+                })
+                append(" $shortLabel ")
+                pop()
+            } else {
+                pushStyle(SpanStyle(background = colors.surfaceElevated, fontFamily = FontFamily.Monospace))
+                append(token.text)
+                pop()
+            }
         }
         is MarkdownInline.FilePath -> {
-            val chip = SpanStyle(background = colors.accentSoftBg, color = colors.accentPrimary, fontFamily = FontFamily.Monospace)
-            if (openFile?.available?.invoke(token.path) == true) {
-                pushLink(LinkAnnotation.Clickable(token.path, TextLinkStyles(style = chip)) { openFile.open(token) })
-            } else pushStyle(chip)
-            append(token.text)
+            val shortLabel = compactLocalPathLabel(token.text, token.line)
+            val chip = SpanStyle(
+                background = colors.accentSoftBg,
+                color = colors.accentPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            )
+            pushLink(LinkAnnotation.Clickable(token.path, TextLinkStyles(style = chip)) {
+                onInspect(InspectedLocalPath(shortLabel, token.text, token))
+            })
+            append(" $shortLabel ")
             pop()
         }
         is MarkdownInline.Emphasis -> {
             pushStyle(SpanStyle(fontWeight = if (token.bold) FontWeight.Bold else null,
                 fontStyle = if (token.italic) FontStyle.Italic else null,
                 textDecoration = if (token.strike) TextDecoration.LineThrough else null))
-            appendTokens(token.content, colors, openFile)
+            appendTokens(token.content, colors, openFile, onInspect)
             pop()
         }
         is MarkdownInline.Link -> {
@@ -230,6 +306,70 @@ private fun AnnotatedString.Builder.appendTokens(
                 color = colors.accentPrimary, textDecoration = TextDecoration.Underline))))
             append(token.label)
             pop()
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun LocalPathInspectDialog(
+    target: InspectedLocalPath,
+    canOpen: Boolean,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = CodexTheme.colors
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(target.fullPath) { mutableStateOf(false) }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CodexShapes.composer,
+            color = colors.surfaceBase,
+            border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+            shadowElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(CodexSpacing.comfortable),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(target.shortLabel, Modifier.weight(1f), style = CodexTypography.screenTitle, color = colors.textPrimary)
+                    IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭") }
+                }
+                Text("完整本机路径", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                SelectionContainer {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CodexShapes.card,
+                        color = colors.codeBg,
+                        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+                    ) {
+                        Text(
+                            target.fullPath,
+                            modifier = Modifier.padding(CodexSpacing.compact),
+                            style = CodexTypography.codeBlock,
+                            color = colors.textPrimary,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
+                ) {
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(target.fullPath))
+                        copied = true
+                    }) {
+                        Text(if (copied) "已复制路径" else "复制路径")
+                    }
+                    if (canOpen) {
+                        Button(onClick = onOpen) {
+                            Text("打开文件")
+                        }
+                    }
+                }
+            }
         }
     }
 }

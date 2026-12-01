@@ -194,9 +194,9 @@ internal fun ChatComposer(
     val haptics = LocalHapticFeedback.current
     Surface(
         modifier = modifier.fillMaxWidth()
-            .padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = CodexSpacing.small),
+            .padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = 10.dp),
         shape = CodexShapes.composer, color = colors.surfaceBase,
-        border = BorderStroke(CodexSpacing.hairline, border), shadowElevation = 2.dp,
+        border = BorderStroke(1.dp, border), shadowElevation = 5.dp,
     ) {
         Column {
             val slash = slashQuery(composer.text)

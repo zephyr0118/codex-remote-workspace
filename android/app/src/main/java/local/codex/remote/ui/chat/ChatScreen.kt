@@ -325,6 +325,7 @@ internal fun ChatScreen(
             headerScroll++
         }) { openSheet(ChatOverlay.More) }
         ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
+        androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             tabs.SaveableStateProvider(state.tab.name) {
                 when (state.tab) {
@@ -549,8 +550,8 @@ private fun ChatTopBar(
 private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit) {
     val colors = CodexTheme.colors
     BoxWithConstraints(Modifier.fillMaxWidth().padding(
-        horizontal = CodexSpacing.pageHorizontal, vertical = 4.dp,
-    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(2.dp)) {
+        horizontal = CodexSpacing.pageHorizontal, vertical = 6.dp,
+    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(3.dp)) {
         val segmentWidth = maxWidth / SessionTab.entries.size
         val offset by animateDpAsState(segmentWidth * active.ordinal, label = "当前会话视图")
         Box(Modifier.matchParentSize()) {

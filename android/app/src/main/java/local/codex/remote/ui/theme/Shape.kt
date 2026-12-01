@@ -16,12 +16,12 @@ object CodexSpacing {
 }
 
 object CodexShapes {
-    val badge = RoundedCornerShape(6.dp)
-    val card = RoundedCornerShape(12.dp)
+    val badge = RoundedCornerShape(8.dp)
+    val card = RoundedCornerShape(16.dp)
     val field = RoundedCornerShape(16.dp)
     val bubble = field
-    val userBubble = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
-    val composer = RoundedCornerShape(24.dp)
+    val userBubble = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
+    val composer = RoundedCornerShape(26.dp)
     val sheet = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     val pill = RoundedCornerShape(999.dp)
 }

@@ -75,7 +75,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val sessionShape = RoundedCornerShape(14.dp)
+private val sessionShape = RoundedCornerShape(16.dp)
 private val swipeActionWidth = 64.dp
 private val shortDate = DateTimeFormatter.ofPattern("M月d日", Locale.SIMPLIFIED_CHINESE)
 private val fullDate = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.SIMPLIFIED_CHINESE)
@@ -217,8 +217,8 @@ private fun SessionCard(
         Box {
             if (thread.running) RunningStripe(Modifier.matchParentSize())
             Column(
-                Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
-                verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterVertically),
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
             ) {
                 Row(
                     Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -234,7 +234,7 @@ private fun SessionCard(
                 }
                 if (thread.preview.isNotBlank() && thread.preview != thread.title) {
                     Text(thread.preview, color = colors.textSecondary, style = CodexTypography.captionMeta,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val project = thread.projectName.ifEmpty {

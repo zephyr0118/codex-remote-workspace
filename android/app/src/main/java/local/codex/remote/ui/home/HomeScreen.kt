@@ -289,14 +289,14 @@ private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
         state.projects.sortedWith(compareByDescending<local.codex.remote.data.model.ProjectUiState> { it.id == state.selectedProject }
             .thenByDescending { recent[it.id] ?: 0L }).take(8)
     }
-    LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
+    LazyRow(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
         item("all-projects") {
-            FilterChip(selected = state.selectedProject.isEmpty(), onClick = { actions.onProject("") }, label = { Text("全部项目") })
+            CompactPillChip("全部项目", selected = state.selectedProject.isEmpty()) { actions.onProject("") }
         }
         items(projects, key = { it.id }) { project ->
-            FilterChip(selected = state.selectedProject == project.id, onClick = { actions.onProject(project.id) },
-                label = { Text(project.title, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            CompactPillChip(project.title, selected = state.selectedProject == project.id) { actions.onProject(project.id) }
         }
     }
 }
@@ -345,29 +345,50 @@ private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: Strin
         IconButton(onClick = actions.onSearch) {
             Icon(Icons.Rounded.Search, "搜索会话", Modifier.size(22.dp), tint = colors.textPrimary)
         }
-        FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.card) {
+        FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.pill) {
             Icon(Icons.Rounded.Add, "新建会话", Modifier.size(22.dp))
         }
     }
 }
 
 @Composable
-private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
+private fun CompactPillChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
     val colors = CodexTheme.colors
+    Surface(
+        onClick = onClick,
+        shape = CodexShapes.pill,
+        color = if (selected) colors.accentSoftBg else colors.surfaceElevated,
+        contentColor = if (selected) colors.accentPrimary else colors.textSecondary,
+        border = if (selected) BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.25f)) else null,
+    ) {
+        Text(
+            label,
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+            style = CodexTypography.captionMeta.copy(
+                fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
     Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = CodexSpacing.pageHorizontal),
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+            .padding(horizontal = CodexSpacing.pageHorizontal, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
     ) {
         for (filter in HomeFilter.entries) {
-            FilterChip(
+            CompactPillChip(
+                label = filter.label,
                 selected = filter == state.filter && state.selectedProject.isEmpty(),
                 onClick = { actions.onFilter(filter) },
-                label = { Text(filter.label, style = CodexTypography.captionMeta, maxLines = 1) },
-                shape = CodexShapes.pill, border = null,
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = colors.surfaceElevated, labelColor = colors.textSecondary,
-                    selectedContainerColor = colors.accentSoftBg, selectedLabelColor = colors.accentPrimary,
-                ),
             )
         }
     }
