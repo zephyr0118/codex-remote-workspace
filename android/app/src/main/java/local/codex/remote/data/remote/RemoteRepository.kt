@@ -16,6 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.ConnectionConfig
 import local.codex.remote.EncryptedCache
 import local.codex.remote.RemoteLink
+import local.codex.remote.data.model.ModelOptionUiState
 import org.json.JSONObject
 import java.util.Collections
 
@@ -429,6 +430,45 @@ class RemoteRepository private constructor(private val application: Context) : R
 
     private fun snapshots(values: Collection<JSONObject>): List<JsonSnapshot> =
         if (values.isEmpty()) emptyList() else Collections.unmodifiableList(values.map { JsonSnapshot.capture(it) })
+
+
+    private data class CachedModels(val scope: PeerScope, val items: List<ModelOptionUiState>, val savedAtMs: Long)
+    private val memoryLock = Any()
+    private val memoryThreads = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 12
+    }
+    @Volatile private var cachedModels: CachedModels? = null
+
+    private fun memoryKey(scope: PeerScope, threadId: String): String =
+        "$scope|$threadId"
+
+    fun getMemoryThreadCache(scope: PeerScope, threadId: String): JSONObject? {
+        if (threadId.isEmpty()) return null
+        val raw = synchronized(memoryLock) { memoryThreads[memoryKey(scope, threadId)] } ?: return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+    }
+
+    fun hasMemoryThreadCache(scope: PeerScope, threadId: String): Boolean =
+        threadId.isNotEmpty() && synchronized(memoryLock) { memoryThreads.containsKey(memoryKey(scope, threadId)) }
+
+    fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: JSONObject) {
+        if (threadId.isEmpty()) return
+        val serialized = record.toString()
+        if (serialized.length > 1_200_000) return
+        synchronized(memoryLock) { memoryThreads[memoryKey(scope, threadId)] = serialized }
+    }
+
+    fun getCachedModels(scope: PeerScope, maxAgeMs: Long = 600_000L): List<ModelOptionUiState>? {
+        val current = cachedModels ?: return null
+        if (current.scope != scope) return null
+        if (System.currentTimeMillis() - current.savedAtMs > maxAgeMs) return null
+        return current.items
+    }
+
+    fun putCachedModels(scope: PeerScope, items: List<ModelOptionUiState>) {
+        if (items.isEmpty()) return
+        cachedModels = CachedModels(scope, items, System.currentTimeMillis())
+    }
 
     companion object {
         @Volatile private var instance: RemoteRepository? = null

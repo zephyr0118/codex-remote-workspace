@@ -15,10 +15,12 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.codex.remote.DesktopSidebar
 import local.codex.remote.Json
+import local.codex.remote.Timeline
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
@@ -42,6 +44,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var fetchedArchive: List<ThreadUiState>? = null
     private var archiveJob: Job? = null
     private var refreshJob: Job? = null
+    private var prefetchJob: Job? = null
 
     private val latestPreview = linkedMapOf<String, String>()
 
@@ -97,6 +100,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         loading = catalog.loading, verifiedCatalog = catalog.verified, warning = parsed?.warning().orEmpty(),
                         catalogError = catalog.error.orEmpty(), catalogLimited = catalog.limited, lastVerifiedAt = catalog.lastVerifiedAt)
                 }
+                scheduleSilentPrefetch(normalized.active)
             }
         }
         viewModelScope.launch {
@@ -161,8 +165,10 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             archiveCursor = ""
             archiveJob?.cancel()
             refreshJob?.cancel()
+            prefetchJob?.cancel()
             archiveJob = null
             refreshJob = null
+            prefetchJob = null
             mutableState.value = HomeUiState(connection, sync, methods, destination = old.destination)
         } else mutableState.update { it.copy(connection = connection, synchronization = sync, methods = methods) }
     }
@@ -183,6 +189,63 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     }
 
     fun editQuery(query: String) { mutableState.update { it.copy(query = query) } }
+
+
+    private fun scheduleSilentPrefetch(threads: List<ThreadUiState>) {
+        if (!readyFor("thread/items/list") || threads.isEmpty()) return
+        val scope = repository.peerScope()
+        val epoch = repository.synchronization.value.epoch
+        val candidates = threads
+            .asSequence()
+            .filter { !it.archived && !repository.hasMemoryThreadCache(scope, it.id) }
+            .sortedByDescending { it.updatedAt }
+            .take(4)
+            .toList()
+        if (candidates.isEmpty()) return
+        prefetchJob?.cancel()
+        prefetchJob = viewModelScope.launch {
+            delay(600L)
+            for (thread in candidates) {
+                if (!isCurrentDesktop(scope.profileId, epoch) || !repository.synchronization.value.ready) return@launch
+                if (repository.hasMemoryThreadCache(scope, thread.id)) continue
+                runCatching {
+                    val args = Json.of(
+                        "threadId", thread.id,
+                        "sortDirection", "desc",
+                        "limit", 12,
+                        "deferOutput", Json.of("commandExecution", true, "mcpToolCall", true),
+                    )
+                    val response = withTimeout(5_000L) { repository.call("thread/items/list", args) }
+                    val rows = Json.rows(response.optJSONArray("data"))
+                    if (rows.isNotEmpty()) {
+                        val timeline = Timeline()
+                        timeline.mergeEntries(rows, "", timeline.revision())
+                        val snapshot = timeline.snapshot()
+                        val record = Json.of(
+                            "version", 1,
+                            "threadId", thread.id,
+                            "title", thread.title,
+                            "seenEpoch", epoch,
+                            "seenSequence", 0,
+                            "nativeHistory", true,
+                            "legacyHistory", false,
+                            "olderCursor", Json.string(response, "nextCursor"),
+                            "olderAnchor", "",
+                            "gapCursor", "",
+                            "gapAnchor", "",
+                            "forwardCursor", Json.string(response, "backwardsCursor"),
+                            "savedMarker", "",
+                            "latestStartedAt", 0,
+                            "needOlderCursor", false,
+                            "history", snapshot.json(),
+                        )
+                        repository.putMemoryThreadCache(scope, thread.id, record)
+                    }
+                }
+                delay(300L)
+            }
+        }
+    }
 
     fun clearActionError() { mutableState.update { it.copy(actionError = "") } }
 

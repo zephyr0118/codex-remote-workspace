@@ -199,7 +199,16 @@ class ChatViewModel(
                 mutableState.update { it.copy(pending = pending) }
             }
         }
-        cache?.read(cacheRecord, ::restoreCache)
+        val currentScope = repository.peerScope()
+        repository.getCachedModels(currentScope)?.let { cached ->
+            mutableState.update { it.copy(models = ModelListUiState(cached)) }
+        }
+        val memSnapshot = repository.getMemoryThreadCache(currentScope, threadId)
+        if (memSnapshot != null) {
+            restoreCache(memSnapshot)
+        } else {
+            cache?.read(cacheRecord, ::restoreCache)
+        }
         cache?.readConfirmed(composerRecord, ::restoreComposerDraft)
     }
 
@@ -351,6 +360,19 @@ class ChatViewModel(
         while (duringCache.isNotEmpty()) accept(duringCache.removeFirst())
         cacheEventGap = false
         if (repository.synchronization.value.ready) refresh()
+    }
+
+    private fun snapshotToMemoryCache() {
+        if (!timeline.hasNativeItems()) return
+        val snapshot = timeline.snapshot()
+        val record = history.checkpoint(snapshot)
+            .put("version", 1)
+            .put("threadId", threadId)
+            .put("title", uiState.value.title)
+            .put("seenEpoch", epoch)
+            .put("seenSequence", seenSequence)
+            .put("history", snapshot.json())
+        repository.putMemoryThreadCache(repository.peerScope(), threadId, record)
     }
 
     fun flushCache() {
@@ -525,6 +547,7 @@ class ChatViewModel(
                     mutableState.update { it.copy(ready = true) }
                 }
                 publishTimeline(loaded = true)
+                snapshotToMemoryCache()
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -823,6 +846,11 @@ class ChatViewModel(
     }
 
     fun loadModels() {
+        val currentScope = repository.peerScope()
+        repository.getCachedModels(currentScope)?.let { cached ->
+            mutableState.update { it.copy(models = ModelListUiState(cached)) }
+            return
+        }
         if (!supports("model/list") || !repository.synchronization.value.ready || modelJob?.isActive == true) return
         val requestGeneration = generation
         mutableState.update { it.copy(models = it.models.copy(loading = true, error = "")) }
@@ -852,7 +880,9 @@ class ChatViewModel(
                     cursor = Json.string(result, "nextCursor")
                     if (cursor.isEmpty()) break
                 }
-                if (requestGeneration == generation) mutableState.update { it.copy(models = ModelListUiState(models.values.toList())) }
+                val list = models.values.toList()
+                repository.putCachedModels(currentScope, list)
+                if (requestGeneration == generation) mutableState.update { it.copy(models = ModelListUiState(list)) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (requestGeneration == generation) mutableState.update { it.copy(models = it.models.copy(loading = false, error = failure.message.orEmpty())) }
@@ -1170,6 +1200,7 @@ class ChatViewModel(
 
     override fun onCleared() {
         flushComposerDraft()
+        snapshotToMemoryCache()
         closed = true
         flushCache()
         cancelAttachmentWork()

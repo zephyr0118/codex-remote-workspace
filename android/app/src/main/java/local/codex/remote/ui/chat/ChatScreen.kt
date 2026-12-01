@@ -511,8 +511,8 @@ private fun ChatTopBar(
         else format.format(state.latestRequestTokens) + "/" + format.format(state.contextWindow) + " Token"
     }
     val status = when {
-        state.ready && running -> "执行中"
-        state.ready -> "桌面已连接"
+        (state.ready || state.rows.isNotEmpty()) && running -> "执行中"
+        state.ready || (state.connection.state == RemoteLink.State.ONLINE && state.rows.isNotEmpty()) -> "桌面已连接"
         state.connection.state == RemoteLink.State.ONLINE -> "正在同步"
         state.connection.state == RemoteLink.State.RETRYING -> "正在重连"
         else -> "桌面离线"
