@@ -164,7 +164,10 @@ internal class SessionHistory(
                 val type = Json.string(entry.optJSONObject("item"), "type")
                 type == "userMessage" || type == "agentMessage"
             }
-            val batch = timeline.mergeEntries(pageRows, cursor?.anchor.orEmpty(), revision)
+            val effectiveAnchor = cursor?.anchor?.ifEmpty {
+                if (start != null) timeline.view().rows().firstOrNull()?.id().orEmpty() else ""
+            }.orEmpty()
+            val batch = timeline.mergeEntries(pageRows, effectiveAnchor, revision)
             val anchor = batch.oldest().ifEmpty { cursor?.anchor.orEmpty() }
             val next = nextToken.takeIf { it.isNotEmpty() }?.let { Cursor(it, anchor) }
             if (start == null && pass == 0) forward = Json.string(response, "backwardsCursor")

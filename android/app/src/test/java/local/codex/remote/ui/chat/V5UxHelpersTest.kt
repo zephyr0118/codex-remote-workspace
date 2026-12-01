@@ -7,6 +7,12 @@ import local.codex.remote.ui.components.MarkdownInline
 import local.codex.remote.ui.components.inlineMarkdown
 import local.codex.remote.ui.components.compactLocalPathLabel
 import local.codex.remote.ui.components.looksLikeLongLocalPath
+import kotlinx.coroutines.test.runTest
+import local.codex.remote.Json
+import local.codex.remote.Timeline
+import local.codex.remote.data.model.SessionHistory
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Test
 
 class V5UxHelpersTest {
@@ -85,5 +91,25 @@ class V5UxHelpersTest {
 
         val runtimeCmd = "\"C:\\Program Files\\WindowsApps\\OpenAI.CodexPrimaryRuntime.v26-1130\\pwsh.exe\" -NoProfile -Command npm test"
         assertEquals("npm test", compactCommandDisplay(runtimeCmd))
+    }
+
+    @Test
+    fun loadEarlierWithEmptyAnchorStillPrependsOlderMessagesBeforeNewest() = runTest {
+        val timeline = Timeline()
+        fun entry(id: String, text: String) = Json.of(
+            "turnId", "turn-$id",
+            "item", Json.of("id", id, "type", "agentMessage", "text", text),
+            "completedAtMs", 1L,
+        )
+        timeline.mergeEntries(listOf(entry("newest", "latest reply")), "", timeline.revision())
+        val history = SessionHistory("t1", timeline, { it == "thread/items/list" }) { _, args ->
+            val cursor = Json.string(args, "cursor")
+            assertEquals("older-cur", cursor)
+            Json.of("data", JSONArray().put(entry("older", "earlier reply")), "nextCursor", "")
+        }
+        // Simulate a restored cache record whose olderAnchor was empty
+        history.restoreCheckpoint(Json.of("olderCursor", "older-cur", "olderAnchor", "", "legacyHistory", false))
+        history.loadEarlier()
+        assertEquals(listOf("older", "newest"), timeline.view().rows().map { it.id() })
     }
 }

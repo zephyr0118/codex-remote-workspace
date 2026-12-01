@@ -219,7 +219,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     val rows = Json.rows(response.optJSONArray("data"))
                     if (rows.isNotEmpty()) {
                         val timeline = Timeline()
-                        timeline.mergeEntries(rows, "", timeline.revision())
+                        val merged = timeline.mergeEntries(rows, "", timeline.revision())
                         val snapshot = timeline.snapshot()
                         val record = Json.of(
                             "version", 1,
@@ -230,7 +230,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                             "nativeHistory", true,
                             "legacyHistory", false,
                             "olderCursor", Json.string(response, "nextCursor"),
-                            "olderAnchor", "",
+                            "olderAnchor", merged.oldest(),
                             "gapCursor", "",
                             "gapAnchor", "",
                             "forwardCursor", Json.string(response, "backwardsCursor"),

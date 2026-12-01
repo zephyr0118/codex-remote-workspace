@@ -261,9 +261,10 @@ fun ChatMessageList(
     })
     val markdownRequests by rememberUpdatedState(remember(state.rows, runningReplies, documents) {
         state.rows.mapNotNull { row ->
+            val cleanedText = stripInternalDirectives(row.text())
             val loaded = documents[row.id()]
-            if ((loaded != null || row.id() in runningReplies) && loaded?.source != row.text())
-                MarkdownRequest(row.id(), row.text()) else null
+            if ((loaded != null || row.id() in runningReplies) && loaded?.source != cleanedText)
+                MarkdownRequest(row.id(), cleanedText) else null
         }
     })
     suspend fun prepareReply(request: MarkdownRequest) {
