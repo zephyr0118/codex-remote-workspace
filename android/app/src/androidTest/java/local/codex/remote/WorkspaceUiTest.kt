@@ -304,6 +304,14 @@ class WorkspaceUiTest {
         awaitNode("可插队") { it.isVisibleToUser && it.isEnabled && matches(it, "插队", true) }
         capture("running-send-actions")
         tap("插队")
+        awaitNode("插队回执清空输入框", timeoutMs = 8_000L) {
+            it.isEditable && it.isVisibleToUser && !matches(it, "preview-format-steer", false)
+        }
+        tap("会话操作")
+        tap("查找会话内容")
+        val search = awaitNode("关键词输入框") { it.isEditable && it.isVisibleToUser }
+        replaceEditorText(search, "preview-format-steer")
+        await("找到 1 条消息")
         awaitNode("插队消息进入当前对话") {
             it.isVisibleToUser && !it.isEditable && matches(it, "preview-format-steer", true)
         }
@@ -595,12 +603,12 @@ class WorkspaceUiTest {
     }
 
     private fun writeFixturePrompt(prompt: String) {
-        require(prompt.matches(Regex("preview-format-[a-z]+")))
-        tap("给 Codex 发消息")
-        awaitNode("已聚焦会话输入框") { it.isEditable && it.isVisibleToUser && it.isFocused }
-        runInput("input keycombination 113 29")
-        runInput("input text $prompt")
-        awaitNode("已填写测试消息") { it.isEditable && it.isVisibleToUser && it.text?.toString() == prompt }
+        val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
+        replaceEditorText(editor, prompt)
+        awaitNode("测试消息可提交") {
+            it.isVisibleToUser && it.isEnabled &&
+                (matches(it, "发送消息", true) || matches(it, "插队", true))
+        }
     }
 
     private fun enterFixturePrompt(prompt: String) {
