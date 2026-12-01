@@ -44,6 +44,14 @@ RELAY_ADDITIONAL_PAIRS='[{"desktopTokenSha256":"<新电脑的 DESKTOP_TOKEN_SHA2
 
 将签名安装包保存为 `artifacts/codex-remote-android.apk`，手册保存为 `artifacts/user-guide.md`，校验值可保存为 `artifacts/sha256.txt`。使用下载令牌作为密码和用户名 `download`，在浏览器经 HTTPS 访问 `/downloads/codex-remote-android.apk` 或 `/downloads/user-guide.md`。下载支持 Range 请求，可继续中断的下载。服务容器仅以只读方式挂载该目录。
 
+使用 Nginx 示例时，客户端通过 HTTPS 的 `/downloads/latest.json` 读取公开更新清单。将已核对的 `artifacts/latest.json` 放到独立的静态目录，确保 Nginx 能访问该文件。首次应用站点片段时运行 `nginx -t` 并平滑重载，后续替换清单即可。
+
+```sh
+sudo install -d -m 0755 /var/www/codex-remote-releases
+sudo install -m 0644 artifacts/latest.json /var/www/codex-remote-releases/.latest.json.next
+sudo mv -T /var/www/codex-remote-releases/.latest.json.next /var/www/codex-remote-releases/latest.json
+```
+
 ## 自助添加电脑
 
 为管理页单独生成一个随机 32 字节以上的口令。将小写十六进制 SHA-256 摘要设置为 `RELAY_SETUP_ADMIN_SHA256`，或通过 `RELAY_SETUP_ADMIN_TOKEN_FILE` 提供口令文件。同时设置独立可写的 `RELAY_SETUP_REGISTRY`。Docker 部署可叠加 `compose.setup.yaml`，预先创建 `RELAY_SETUP_STATE_DIR` 并授予容器用户 65532 写入权限。将该目录加入私有备份。自助注册成功后新档案即时可用，已有静态配对保留，总共最多 16 台电脑。

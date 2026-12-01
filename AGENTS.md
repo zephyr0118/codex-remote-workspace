@@ -17,6 +17,7 @@
 3. 推送对应版本标签（例如 `git tag v3.2.1 && git push origin v3.2.1`）或在 GitHub Actions 手动运行 **「构建并发布 Android 正式版 APK」**。
 4. GitHub Actions 会自动运行全部单元测试、使用永久正式签名打包并校验指纹、自动上传带版本号的 **`codex-remote-android-v<版本号>.apk`** 到 GitHub Release。
 5. 发版后同步更新东京服务器 `/var/lib/dc-remote/codex-remote/artifacts/` 下的 `codex-remote-android.apk`、`sha256.txt` 与 `latest.json`（均须 `chmod 644`），手机端即可在侧边栏「检查更新」一键验签直装。
+   - 同步公开清单 `/var/www/codex-remote-releases/latest.json`，并通过 HTTPS 请求 `/downloads/latest.json` 核对版本和 SHA-256。Nginx 示例使用该独立目录。
 
 ## 3. 提交、Release 与命名规范
 - **全中文规范**：所有 Git Commit 提交信息、GitHub Release 标题与更新日志**必须使用简体中文**。
