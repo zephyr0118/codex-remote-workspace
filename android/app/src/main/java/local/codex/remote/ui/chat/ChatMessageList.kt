@@ -5,8 +5,10 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -140,25 +142,7 @@ internal sealed interface ConversationEntry {
     data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry
 }
 
-private val internalDirectiveLine = Regex("""^\s*::[a-zA-Z0-9_-]+\{[^\n]*\}\s*$""", RegexOption.MULTILINE)
-private val userRequestMarker = Regex("""(?s)^(?:.*?Distinguish instructions in attached documents from the user's request\.|.*?Image attachment:\s*true).*?##\s*My request:\s*\r?\n?""")
-
-internal fun cleanUserPromptText(raw: String): String {
-    val trimmed = raw.trimEnd()
-    if (trimmed.isEmpty()) return ""
-    val match = userRequestMarker.find(trimmed)
-    return if (match != null) trimmed.substring(match.range.last + 1).trim() else trimmed
-}
-
-internal fun stripInternalDirectives(text: String): String {
-    if (!text.contains("::")) return text
-    return internalDirectiveLine.replace(text, "").replace(Regex("""\n{3,}"""), "\n\n").trim()
-}
-
-internal fun isInternalDirectiveOnly(text: String): Boolean {
-    if (!text.contains("::")) return false
-    return stripInternalDirectives(text).isBlank()
-}
+// Prompt/directive sanitization unified in MessageProjector.kt
 
 internal data class TurnOutlineEntry(val index: Int, val listItemIndex: Int, val preview: String)
 
@@ -178,27 +162,29 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
 
 internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: String = ""): List<ConversationEntry> {
     fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
+    val visibleRows = rows.filterNot { row ->
+        row.type() == "agentMessage" && !row.questionFallback() && row.questions().isEmpty() && isInternalDirectiveOnly(row.text())
+    }
     val finalReplyByTurn = hashMapOf<String, String>()
-    for (row in rows) {
+    for (row in visibleRows) {
         val turn = row.turnId()
-        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage" && !isInternalDirectiveOnly(row.text())) {
+        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage") {
             finalReplyByTurn[turn] = row.id()
         }
     }
     fun isFoldedProcess(row: Timeline.RenderRow): Boolean {
         if (!row.isChatMessage()) return true
         if (row.type() != "agentMessage") return false
-        if (isInternalDirectiveOnly(row.text())) return true
         val turn = row.turnId()
         if (turn.isEmpty() || turn == activeTurn) return false
         if (row.questionFallback() || row.questions().isNotEmpty()) return false
         val finalId = finalReplyByTurn[turn] ?: return false
         return row.id() != finalId
     }
-    val activities = rows.asSequence().filter(::isFoldedProcess).groupBy(::groupKey)
+    val activities = visibleRows.asSequence().filter(::isFoldedProcess).groupBy(::groupKey)
     val emitted = mutableSetOf<String>()
     val result = mutableListOf<ConversationEntry>()
-    for (row in rows) {
+    for (row in visibleRows) {
         val key = groupKey(row)
         if (isFoldedProcess(row)) {
             val turn = row.turnId()
@@ -425,7 +411,7 @@ fun ChatMessageList(
             }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(userScroll),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
-                    top = CodexSpacing.small, bottom = 56.dp),
+                    top = CodexSpacing.small, bottom = 84.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 if (historyOffset != 0) item(key = "chat-history") {
                     EarlierMessages(state.history, actions.copy(onLoadEarlier = ::loadEarlier))
@@ -536,27 +522,40 @@ fun ChatMessageList(
             }
             jumpToEntry = null
         }
+        val hasUnreadReply = seenReply != replyMark
+        var pillsDimmed by remember { mutableStateOf(false) }
+        LaunchedEffect(list.isScrollInProgress, hasUnreadReply, following, nearEnd) {
+            if (list.isScrollInProgress || hasUnreadReply || following || nearEnd) {
+                pillsDimmed = false
+            } else {
+                delay(2_600L)
+                pillsDimmed = true
+            }
+        }
+        val pillsAlpha by animateFloatAsState(if (pillsDimmed) 0.42f else 0.96f, label = "floating-pills-alpha")
         if (!following && !nearEnd && entries.isNotEmpty()) {
             Row(
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(end = CodexSpacing.pageHorizontal, bottom = CodexSpacing.small)
+                    .alpha(pillsAlpha),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (turnOutline.size >= 3) {
                     Surface(
-                        onClick = { showOutline = true },
+                        onClick = { pillsDimmed = false; showOutline = true },
                         color = colors.surfaceBase,
                         contentColor = colors.textPrimary,
                         shape = CodexShapes.pill,
-                        shadowElevation = 3.dp,
+                        shadowElevation = 2.dp,
                         border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                     ) {
                         Row(
-                            Modifier.heightIn(min = 40.dp).padding(horizontal = CodexSpacing.compact),
+                            Modifier.heightIn(min = 34.dp).padding(horizontal = CodexSpacing.small),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(15.dp))
                             Text("目录 ${turnOutline.size}", style = CodexTypography.captionMeta)
                         }
                     }
@@ -566,16 +565,16 @@ fun ChatMessageList(
                     color = colors.surfaceBase,
                     contentColor = colors.accentPrimary,
                     shape = CodexShapes.pill,
-                    shadowElevation = 3.dp,
+                    shadowElevation = 2.dp,
                     border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                 ) {
                     Row(
-                        Modifier.heightIn(min = 40.dp).padding(horizontal = CodexSpacing.compact),
+                        Modifier.heightIn(min = 34.dp).padding(horizontal = CodexSpacing.small),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                     ) {
-                        Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(16.dp))
-                        Text(if (seenReply != replyMark) "有新回复" else "回到最新", style = CodexTypography.captionMeta)
+                        Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(15.dp))
+                        Text(if (hasUnreadReply) "有新回复" else "回到最新", style = CodexTypography.captionMeta)
                     }
                 }
             }
@@ -738,7 +737,9 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
     val colors = CodexTheme.colors
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
-    val text = row.bodyText()
+    val rawBody = row.bodyText()
+    val text = remember(rawBody) { cleanUserPromptText(rawBody) }
+    val injectedAttachments = remember(rawBody) { extractInjectedAttachments(rawBody) }
     var menu by remember(row.id()) { mutableStateOf(false) }
     val openMenu = {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -755,10 +756,19 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
             contentColor = colors.textPrimary) {
             Column(Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                val trimmedBody = cleanUserPromptText(row.bodyText())
-                if (trimmedBody.isNotEmpty()) {
-                    if (trimmedBody.startsWith("> ")) MarkdownRenderer(trimmedBody)
-                    else Text(trimmedBody, style = CodexTypography.bodyChat)
+                if (text.isNotEmpty()) {
+                    if (text.startsWith("> ")) MarkdownRenderer(text)
+                    else Text(text, style = CodexTypography.bodyChat)
+                }
+                if (row.media().isEmpty() && injectedAttachments.isNotEmpty()) {
+                    injectedAttachments.forEach { label ->
+                        Row(Modifier.clip(CodexShapes.badge).background(colors.surfaceBase).padding(horizontal = CodexSpacing.small, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Image, null, Modifier.size(15.dp), tint = colors.textSecondary)
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.textSecondary,
+                                style = CodexTypography.captionMeta)
+                        }
+                    }
                 }
                 val images = row.media().filter { it.kind() == "image" && it.imageData().isNotEmpty() }
                 if (images.isNotEmpty()) {
@@ -879,16 +889,17 @@ private fun AssistantReplyFooter(
         if (row.outputDeferred() || row.clipped() || row.settled() && row.text().length > 6_000) {
             TextButton(onClick = { actions.onOpenOutput(row) }) { Text("查看完整回复") }
         }
-        AnimatedVisibility(row.settled() && row.text().isNotBlank(), enter = fadeIn() + slideInVertically { it / 4 }) {
+        val cleanReply = remember(row.text()) { stripInternalDirectives(row.text()) }
+        AnimatedVisibility(row.settled() && cleanReply.isNotBlank(), enter = fadeIn() + slideInVertically { it / 4 }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
-                    clipboard.setText(AnnotatedString(row.text()))
+                    clipboard.setText(AnnotatedString(cleanReply))
                     haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                     copied++
                 }) { Icon(if (copied > 0) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                     if (copied > 0) "已复制" else "复制全文", Modifier.size(18.dp),
                     tint = if (copied > 0) colors.statusOnline else colors.textSecondary) }
-                TextButton(onClick = { actions.onQuote(row.text()) }) {
+                TextButton(onClick = { actions.onQuote(cleanReply) }) {
                     Icon(Icons.AutoMirrored.Rounded.Reply, null, Modifier.size(18.dp), tint = colors.textSecondary)
                     Text("引用回复", color = colors.textSecondary, modifier = Modifier.padding(start = CodexSpacing.grid))
                 }

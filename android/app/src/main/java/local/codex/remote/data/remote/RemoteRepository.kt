@@ -434,8 +434,8 @@ class RemoteRepository private constructor(private val application: Context) : R
 
     private data class CachedModels(val scope: PeerScope, val items: List<ModelOptionUiState>, val savedAtMs: Long)
     private val memoryLock = Any()
-    private val memoryThreads = object : LinkedHashMap<String, String>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 12
+    private val memoryThreads = object : LinkedHashMap<String, String>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 16
     }
     @Volatile private var cachedModels: CachedModels? = null
 

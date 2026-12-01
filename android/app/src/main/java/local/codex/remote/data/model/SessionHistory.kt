@@ -35,9 +35,11 @@ internal class SessionHistory(
     }
 
     fun restoreCheckpoint(record: JSONObject) {
+        val fallbackOldest = timeline.view().rows().firstOrNull()?.id().orEmpty()
         fun read(tokenKey: String, anchorKey: String): Cursor? {
             val token = Json.string(record, tokenKey).ifEmpty { return null }
-            val anchor = Json.string(record, anchorKey)
+            val rawAnchor = Json.string(record, anchorKey)
+            val anchor = rawAnchor.ifEmpty { fallbackOldest }
             if (anchor.isNotEmpty() && timeline.renderedItem(anchor) == null) return null
             return Cursor(token, anchor)
         }
@@ -210,7 +212,10 @@ internal class SessionHistory(
                         } while (cursor.isNotEmpty())
                     }
                 }
-                val batch = timeline.mergeEntries(entries, start?.anchor.orEmpty(), revision)
+                val effectiveAnchor = start?.anchor?.ifEmpty {
+                    timeline.view().rows().firstOrNull()?.id().orEmpty()
+                }.orEmpty()
+                val batch = timeline.mergeEntries(entries, effectiveAnchor, revision)
                 older = response.nextAfter(token).takeIf { it.isNotEmpty() }?.let { Cursor(it, batch.oldest()) }
                 return
             } catch (failure: RemoteException) {
@@ -278,8 +283,43 @@ internal class SessionHistory(
 
     private fun rows(response: JSONObject): List<JSONObject> = Json.rows(response.optJSONArray("data"))
 
-    private companion object {
-        const val ITEMS = "thread/items/list"
-        const val TURNS = "thread/turns/list"
+    companion object {
+        private const val ITEMS = "thread/items/list"
+        private const val TURNS = "thread/turns/list"
+        const val CACHE_SCHEMA_VERSION = 2
+
+        /** Single invariant-enforcing snapshot builder for prefetched thread caches. */
+        fun buildPrefetchRecord(
+            threadId: String,
+            title: String,
+            epoch: String,
+            response: JSONObject,
+            timeline: Timeline,
+            mergedOldest: String,
+        ): JSONObject {
+            val olderCursor = Json.string(response, "nextCursor")
+            val olderAnchor = if (olderCursor.isNotEmpty()) {
+                mergedOldest.ifEmpty { timeline.view().rows().firstOrNull()?.id().orEmpty() }
+            } else ""
+            return Json.of(
+                "version", 1,
+                "schemaVersion", CACHE_SCHEMA_VERSION,
+                "threadId", threadId,
+                "title", title,
+                "seenEpoch", epoch,
+                "seenSequence", 0,
+                "nativeHistory", true,
+                "legacyHistory", false,
+                "olderCursor", olderCursor,
+                "olderAnchor", olderAnchor,
+                "gapCursor", "",
+                "gapAnchor", "",
+                "forwardCursor", Json.string(response, "backwardsCursor"),
+                "savedMarker", "",
+                "latestStartedAt", 0,
+                "needOlderCursor", false,
+                "history", timeline.snapshot().json(),
+            )
+        }
     }
 }

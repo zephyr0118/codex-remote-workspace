@@ -199,7 +199,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             .asSequence()
             .filter { !it.archived && !repository.hasMemoryThreadCache(scope, it.id) }
             .sortedByDescending { it.updatedAt }
-            .take(4)
+            .take(6)
             .toList()
         if (candidates.isEmpty()) return
         prefetchJob?.cancel()
@@ -220,24 +220,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     if (rows.isNotEmpty()) {
                         val timeline = Timeline()
                         val merged = timeline.mergeEntries(rows, "", timeline.revision())
-                        val snapshot = timeline.snapshot()
-                        val record = Json.of(
-                            "version", 1,
-                            "threadId", thread.id,
-                            "title", thread.title,
-                            "seenEpoch", epoch,
-                            "seenSequence", 0,
-                            "nativeHistory", true,
-                            "legacyHistory", false,
-                            "olderCursor", Json.string(response, "nextCursor"),
-                            "olderAnchor", merged.oldest(),
-                            "gapCursor", "",
-                            "gapAnchor", "",
-                            "forwardCursor", Json.string(response, "backwardsCursor"),
-                            "savedMarker", "",
-                            "latestStartedAt", 0,
-                            "needOlderCursor", false,
-                            "history", snapshot.json(),
+                        val record = local.codex.remote.data.model.SessionHistory.buildPrefetchRecord(
+                            thread.id, thread.title, epoch, response, timeline, merged.oldest(),
                         )
                         repository.putMemoryThreadCache(scope, thread.id, record)
                     }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -61,17 +62,7 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
-private val windowsRuntimePrefix = Regex("""^"?[A-Za-z]:[\\/]+Program Files[\\/]+WindowsApps[\\/]+OpenAI\.Codex[^"]*"?\s*(?:-NoProfile|-NonInteractive|-Command|-c|/c|\s)*""", RegexOption.IGNORE_CASE)
-
-internal fun compactCommandDisplay(raw: String): String {
-    val cleaned = stripAnsiCodes(raw).trim()
-    val stripped = windowsRuntimePrefix.replace(cleaned, "").trim()
-    return stripped.ifEmpty { cleaned }
-}
-
-private val ansiEscapePattern = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
-internal fun stripAnsiCodes(text: String): String =
-    if ('\u001B' in text) ansiEscapePattern.replace(text, "") else text
+// Command & ANSI sanitization unified in MessageProjector.kt
 
 private val chatItemTypes = setOf("agentMessage", "userMessage")
 private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan", "agentMessage")
@@ -85,7 +76,7 @@ fun ChatActivityList(
     focusRowId: String? = null,
     onFocusConsumed: () -> Unit = {},
 ) {
-    val activities = remember(state.rows) { state.rows.filterNot { it.isChatMessage() } }
+    val activities = remember(state.rows) { state.rows.filterNot { it.isChatMessage() || isInternalDirectiveOnly(it.text()) } }
     val list = rememberLazyListState()
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
     LaunchedEffect(focusRowId, activities, historyOffset) {
@@ -218,15 +209,33 @@ internal fun TimelineActivityGroup(
                 )
             }
             if (expanded) {
-                if (failure != null) {
-                    TextButton(onClick = { actions.onOpenFailedActivity(failure.id()) },
-                        modifier = Modifier.padding(start = CodexSpacing.grid)) { Text("查看失败步骤") }
-                }
+                androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
                 rows.forEach { row ->
                     ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow || row.id() == liveCommand?.id())
                 }
-                TextButton(onClick = actions.onOpenActivity, modifier = Modifier.padding(start = CodexSpacing.grid)) {
-                    Text("查看完整执行过程")
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (failure != null) {
+                        Text(
+                            "定位失败步骤",
+                            style = CodexTypography.captionMeta,
+                            color = colors.diffDelText,
+                            modifier = Modifier.clickable(role = Role.Button) { actions.onOpenFailedActivity(failure.id()) }
+                                .padding(vertical = 4.dp),
+                        )
+                    } else {
+                        Box(Modifier.size(1.dp))
+                    }
+                    Text(
+                        "完整执行过程 ›",
+                        style = CodexTypography.captionMeta,
+                        color = colors.accentPrimary,
+                        modifier = Modifier.clickable(role = Role.Button, onClick = actions.onOpenActivity)
+                            .padding(vertical = 4.dp),
+                    )
                 }
             }
         }
@@ -241,34 +250,45 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
     val canShow = row.text().isNotBlank() || row.outputDeferred() || row.clipped()
     val openImage = (type == "imageView") && row.turnId().isNotEmpty()
     val subtitle = if (row.exitCode() == null) row.status() else row.status().substringBeforeLast(" · ")
-    Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
-        verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+    val openable = openImage || (canShow && type != "reasoning" && type != "plan")
+    val rowModifier = if (openable) {
+        Modifier.fillMaxWidth()
+            .clickable(role = Role.Button) {
+                if (openImage) actions.onOpenImage(row) else actions.onOpenOutput(row)
+            }
+            .padding(horizontal = CodexSpacing.compact, vertical = 7.dp)
+    } else {
+        Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = 7.dp)
+    }
+    Column(rowModifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
             verticalAlignment = Alignment.CenterVertically) {
-            Text(row.title(), style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold),
-                modifier = Modifier.weight(1f))
+            Text(row.title(), style = CodexTypography.captionMeta.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (active) Text("执行中", style = CodexTypography.captionMeta, color = colors.accentPrimary)
             else if (subtitle.isNotEmpty()) Text(Json.mapStatus(subtitle), style = CodexTypography.captionMeta, color = colors.textSecondary)
             row.exitCode()?.let { result ->
                 Text(result.toString(), style = CodexTypography.captionMeta,
                     color = if (result == 0) colors.diffAddText else colors.diffDelText,
                     modifier = Modifier.background(if (result == 0) colors.diffAddBg else colors.diffDelBg, CodexShapes.badge)
-                        .padding(horizontal = CodexSpacing.small, vertical = 2.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp))
+            }
+            if (openable) {
+                Icon(Icons.Rounded.ChevronRight, if (openImage) "预览截图" else "查看输出",
+                    Modifier.size(16.dp), tint = colors.textTertiary)
             }
         }
         val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else row.detail()
-        if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.bodyDefault,
-            color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
-        if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) MarkdownRenderer(row.text())
-        else if (expanded && row.text().isNotBlank()) {
+        if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.captionMeta,
+            color = colors.textSecondary, maxLines = if (expanded) 4 else 1, overflow = TextOverflow.Ellipsis)
+        if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) {
+            val cleaned = remember(row.text()) { stripInternalDirectives(row.text()) }
+            if (cleaned.isNotBlank()) MarkdownRenderer(cleaned)
+        } else if (expanded && row.text().isNotBlank()) {
             val cleaned = remember(row.text()) { stripAnsiCodes(row.text()) }
             if (type == "commandExecution" && active) LiveCommandOutput(cleaned)
-            else Text(cleaned.take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
-                maxLines = 5, overflow = TextOverflow.Ellipsis)
-        }
-        if (openImage) TextButton(onClick = { actions.onOpenImage(row) }) { Text("预览桌面截图") }
-        else if (canShow && type != "reasoning" && type != "plan") {
-            TextButton(onClick = { actions.onOpenOutput(row) }) { Text(if (type == "commandExecution") "查看终端输出" else "查看完整内容") }
+            else Text(cleaned.take(600), color = colors.textSecondary, style = CodexTypography.codeBlock,
+                maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
     }
 }

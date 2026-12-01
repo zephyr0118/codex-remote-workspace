@@ -109,7 +109,8 @@ internal fun conversationListItems(
     val timezone = java.time.ZoneId.systemDefault()
     entries.forEach { entry ->
         val row = (entry as? ConversationEntry.Message)?.row
-        if (row?.type() == "agentMessage" && !row.questionFallback() && row.text().isBlank() && !row.hasReplyFooter()) {
+        val cleanText = if (row?.type() == "agentMessage") stripInternalDirectives(row.text()) else ""
+        if (row?.type() == "agentMessage" && !row.questionFallback() && cleanText.isBlank() && !row.hasReplyFooter(cleanText)) {
             return@forEach
         }
         val timestamp = row?.startedAtMs() ?: 0L
@@ -123,30 +124,30 @@ internal fun conversationListItems(
         }
         val streaming = row.isStreamingReply(activeTurn)
         val prepared = documents[row.id()]
-        if (row.text().isBlank()) {
-            if (row.hasReplyFooter()) add(ConversationListItem.ReplyFooter(row))
+        if (cleanText.isBlank()) {
+            if (row.hasReplyFooter(cleanText)) add(ConversationListItem.ReplyFooter(row))
             return@forEach
         }
 
         if (prepared == null) {
-            add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), row.text())))
+            add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), cleanText)))
         } else if (prepared.blocks.isEmpty()) {
             // Keep the first key even when a stream consists only of Markdown whitespace.
             add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), prepared.source)))
         } else if (sharedMarkdownSelection(prepared)) {
-            add(ConversationListItem.ReplyContent(row.id(), prepared.blocks, streaming || prepared.source != row.text()))
+            add(ConversationListItem.ReplyContent(row.id(), prepared.blocks, streaming || prepared.source != cleanText))
         } else {
             prepared.blocks.forEachIndexed { index, block ->
                 add(ConversationListItem.Block(row.id(), index, block,
-                    index == prepared.blocks.lastIndex && (streaming || prepared.source != row.text())))
+                    index == prepared.blocks.lastIndex && (streaming || prepared.source != cleanText)))
             }
         }
-        if (row.hasReplyFooter()) add(ConversationListItem.ReplyFooter(row))
+        if (row.hasReplyFooter(cleanText)) add(ConversationListItem.ReplyFooter(row))
     }
 }
 
-private fun Timeline.RenderRow.hasReplyFooter(): Boolean =
-    questions().isNotEmpty() || outputDeferred() || clipped() || settled() && text().isNotBlank()
+private fun Timeline.RenderRow.hasReplyFooter(cleanText: String): Boolean =
+    questions().isNotEmpty() || outputDeferred() || clipped() || settled() && cleanText.isNotBlank()
 
 internal fun sharedMarkdownSelection(reply: PreparedReply): Boolean =
     reply.source.length <= 6_000 || (reply.source.length <= 36_000 && reply.blocks.size <= 12)
