@@ -140,6 +140,26 @@ internal sealed interface ConversationEntry {
     data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry
 }
 
+private val internalDirectiveLine = Regex("""^\s*::[a-zA-Z0-9_-]+\{[^\n]*\}\s*$""", RegexOption.MULTILINE)
+private val userRequestMarker = Regex("""(?s)^(?:.*?Distinguish instructions in attached documents from the user's request\.|.*?Image attachment:\s*true).*?##\s*My request:\s*\r?\n?""")
+
+internal fun cleanUserPromptText(raw: String): String {
+    val trimmed = raw.trimEnd()
+    if (trimmed.isEmpty()) return ""
+    val match = userRequestMarker.find(trimmed)
+    return if (match != null) trimmed.substring(match.range.last + 1).trim() else trimmed
+}
+
+internal fun stripInternalDirectives(text: String): String {
+    if (!text.contains("::")) return text
+    return internalDirectiveLine.replace(text, "").replace(Regex("""\n{3,}"""), "\n\n").trim()
+}
+
+internal fun isInternalDirectiveOnly(text: String): Boolean {
+    if (!text.contains("::")) return false
+    return stripInternalDirectives(text).isBlank()
+}
+
 internal data class TurnOutlineEntry(val index: Int, val listItemIndex: Int, val preview: String)
 
 internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutlineEntry> {
@@ -147,7 +167,7 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
     var turnNumber = 0
     entries.forEachIndexed { idx, entry ->
         if (entry is ConversationEntry.Message && entry.row.type() == "userMessage") {
-            val preview = entry.row.text().lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+            val preview = cleanUserPromptText(entry.row.text()).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
                 ?.take(72) ?: "图片 / 附件消息"
             turnNumber += 1
             result += TurnOutlineEntry(turnNumber, idx, preview)
@@ -161,13 +181,14 @@ internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: Str
     val finalReplyByTurn = hashMapOf<String, String>()
     for (row in rows) {
         val turn = row.turnId()
-        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage") {
+        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage" && !isInternalDirectiveOnly(row.text())) {
             finalReplyByTurn[turn] = row.id()
         }
     }
     fun isFoldedProcess(row: Timeline.RenderRow): Boolean {
         if (!row.isChatMessage()) return true
         if (row.type() != "agentMessage") return false
+        if (isInternalDirectiveOnly(row.text())) return true
         val turn = row.turnId()
         if (turn.isEmpty() || turn == activeTurn) return false
         if (row.questionFallback() || row.questions().isNotEmpty()) return false
@@ -441,10 +462,13 @@ fun ChatMessageList(
                                 if (row.type() == "userMessage") UserBubble(row, thumbnails, actions)
                                 else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                                     val streaming = row.isStreamingReply(state.activeTurn)
-                                    if (!row.questionFallback() && (row.text().isNotBlank() || streaming)) MarkdownRenderer(row.text(), streaming)
-                                    AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
-                                        "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers, completedUsage(row)) { question, option ->
-                                        pendingQuestion = QuestionTarget(row.id(), question, option)
+                                    val displayText = remember(row.text()) { stripInternalDirectives(row.text()) }
+                                    if (!row.questionFallback() && (displayText.isNotBlank() || streaming)) MarkdownRenderer(displayText, streaming)
+                                    if (!streaming && (row.settled() || row.questions().isNotEmpty())) {
+                                        AssistantReplyFooter(row, state.ready, "thread/fork" in state.methods,
+                                            "thread/revert" in state.methods, state.activeTurn.isEmpty(), actions, answers, completedUsage(row)) { question, option ->
+                                            pendingQuestion = QuestionTarget(row.id(), question, option)
+                                        }
                                     }
                                 }
                             }
@@ -730,7 +754,7 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
             contentColor = colors.textPrimary) {
             Column(Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                val trimmedBody = row.bodyText().trimEnd()
+                val trimmedBody = cleanUserPromptText(row.bodyText())
                 if (trimmedBody.isNotEmpty()) {
                     if (trimmedBody.startsWith("> ")) MarkdownRenderer(trimmedBody)
                     else Text(trimmedBody, style = CodexTypography.bodyChat)

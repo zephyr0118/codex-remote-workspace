@@ -61,6 +61,14 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
+private val windowsRuntimePrefix = Regex("""^"?[A-Za-z]:[\\/]+Program Files[\\/]+WindowsApps[\\/]+OpenAI\.Codex[^"]*"?\s*(?:-NoProfile|-NonInteractive|-Command|-c|/c|\s)*""", RegexOption.IGNORE_CASE)
+
+internal fun compactCommandDisplay(raw: String): String {
+    val cleaned = stripAnsiCodes(raw).trim()
+    val stripped = windowsRuntimePrefix.replace(cleaned, "").trim()
+    return stripped.ifEmpty { cleaned }
+}
+
 private val ansiEscapePattern = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
 internal fun stripAnsiCodes(text: String): String =
     if ('\u001B' in text) ansiEscapePattern.replace(text, "") else text
@@ -133,23 +141,20 @@ internal fun TimelineActivityGroup(
     val colors = CodexTheme.colors
     val haptic = LocalHapticFeedback.current
     val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
-    var expanded by rememberSaveable { mutableStateOf(ongoing) }
-    var userOverrodeOngoing by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
     var wasOngoing by remember { mutableStateOf(ongoing) }
     LaunchedEffect(ongoing) {
-        if (ongoing && !userOverrodeOngoing) {
-            expanded = true
-        } else if (wasOngoing && !ongoing) {
-            // Turn just settled: automatically collapse process details so only the final reply stands out.
+        if (wasOngoing && !ongoing) {
+            // Turn just settled: auto-collapse if user had expanded it while running.
             expanded = false
-            userOverrodeOngoing = false
         }
         wasOngoing = ongoing
     }
     LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
     val failure = rows.lastOrNull { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
     val liveCommand = if (ongoing) rows.lastOrNull { it.type() == "commandExecution" && !it.settled() } else null
-    val current = liveCommand?.detail().orEmpty()
+    val current = liveCommand?.detail()?.let(::compactCommandDisplay)
+        ?: if (ongoing) rows.lastOrNull { it.type() == "reasoning" && it.text().isNotBlank() }?.text()?.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim().orEmpty() else ""
     val reasoningTime = thought?.takeIf { value -> rows.any { it.turnId() == value.turnId && it.type() == "reasoning" } }
     val elapsed by produceState<Long?>(null, ongoing, startedAt) {
         value = null
@@ -177,7 +182,6 @@ internal fun TimelineActivityGroup(
                     .heightIn(min = if (quietCollapsed) 34.dp else 46.dp)
                     .clickable(role = Role.Button) {
                         expanded = !expanded
-                        if (ongoing) userOverrodeOngoing = true
                         haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                     }
                     .padding(
@@ -213,11 +217,11 @@ internal fun TimelineActivityGroup(
                     tint = colors.textTertiary,
                 )
             }
-            if (failure != null) {
-                TextButton(onClick = { actions.onOpenFailedActivity(failure.id()) },
-                    modifier = Modifier.padding(start = CodexSpacing.grid)) { Text("查看失败步骤") }
-            }
             if (expanded) {
+                if (failure != null) {
+                    TextButton(onClick = { actions.onOpenFailedActivity(failure.id()) },
+                        modifier = Modifier.padding(start = CodexSpacing.grid)) { Text("查看失败步骤") }
+                }
                 rows.forEach { row ->
                     ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow || row.id() == liveCommand?.id())
                 }
@@ -252,7 +256,8 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
                         .padding(horizontal = CodexSpacing.small, vertical = 2.dp))
             }
         }
-        if (row.detail().isNotBlank()) Text(row.detail(), style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.bodyDefault,
+        val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else row.detail()
+        if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.bodyDefault,
             color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) MarkdownRenderer(row.text())
         else if (expanded && row.text().isNotBlank()) {
