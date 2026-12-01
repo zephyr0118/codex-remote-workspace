@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
 import { createBridgeStatusWriter } from "./bridge-status.mjs";
+import { scheduleBridgeAutoUpdate } from "./bridge-updater.mjs";
 import { createController } from "./controller.mjs";
 import { connectRelay, serviceUrl } from "./protocol.mjs";
 
@@ -489,10 +490,18 @@ function main() {
   const writeStatus = capture && statusFolder && isAbsolute(statusFolder)
     ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), { executable: real, pid: process.pid, childPid: child.pid })
     : undefined;
-  const cleanup = capture ? wireDesktop(child, {
+  const bridgeDir = dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json"));
+  const stopAutoUpdate = capture && config?.relayUrl
+    ? scheduleBridgeAutoUpdate({ relayUrl: config.relayUrl, bridgeDir, logger })
+    : () => {};
+  const wireCleanup = capture ? wireDesktop(child, {
     config, logger, writeStatus, codexVersion, bridgeMode,
-    lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")),
+    lockFolder: bridgeDir,
   }) : () => {};
+  const cleanup = () => {
+    stopAutoUpdate();
+    wireCleanup();
+  };
   if (sidecar && capture) {
     child.stdin.write(JSON.stringify({
       id: "codex-remote-sidecar-init",

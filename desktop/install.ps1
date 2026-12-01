@@ -7,9 +7,23 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
-$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
+$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 if ($UpdateOnly) {
-    if (!(Test-Path -LiteralPath (Join-Path $destination 'desktop-pairing.json') -PathType Leaf)) {
+    $targets = @()
+    if (Test-Path -LiteralPath (Join-Path $destination 'desktop-pairing.json') -PathType Leaf) {
+        $targets += $destination
+    }
+    $packagesRoot = Join-Path $env:LOCALAPPDATA 'Packages'
+    if (Test-Path -LiteralPath $packagesRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $packagesRoot -Directory -Filter 'OpenAI.Codex*' -ErrorAction SilentlyContinue | ForEach-Object {
+            $virt = Join-Path $_.FullName 'LocalCache\Local\CodexRemoteBridge'
+            if (Test-Path -LiteralPath (Join-Path $virt 'desktop-pairing.json') -PathType Leaf) {
+                $targets += $virt
+            }
+        }
+    }
+    $targets = @($targets | Select-Object -Unique)
+    if ($targets.Count -eq 0) {
         throw 'The existing Windows bridge pairing could not be found.'
     }
     $modules = $bundle | Where-Object { $_ -like '*.mjs' }
@@ -18,20 +32,23 @@ if ($UpdateOnly) {
             throw "The Windows release is missing $name."
         }
     }
-    foreach ($name in $modules) {
-        $source = Join-Path $PSScriptRoot $name
-        $target = Join-Path $destination $name
-        $staged = Join-Path $destination ('.update-' + [Guid]::NewGuid().ToString('N'))
-        $backup = $staged + '.previous'
-        try {
-            Copy-Item -LiteralPath $source -Destination $staged
-            if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
-            else { [IO.File]::Move($staged, $target) }
-        } finally {
-            foreach ($path in $staged, $backup) {
-                if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    foreach ($dir in $targets) {
+        foreach ($name in $modules) {
+            $source = Join-Path $PSScriptRoot $name
+            $target = Join-Path $dir $name
+            $staged = Join-Path $dir ('.update-' + [Guid]::NewGuid().ToString('N'))
+            $backup = $staged + '.previous'
+            try {
+                Copy-Item -LiteralPath $source -Destination $staged
+                if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
+                else { [IO.File]::Move($staged, $target) }
+            } finally {
+                foreach ($path in $staged, $backup) {
+                    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+                }
             }
         }
+        Write-Host "Updated Windows bridge modules in: $dir"
     }
     return
 }

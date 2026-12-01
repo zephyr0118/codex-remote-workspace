@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  checkAndStageBridgeUpdate,
+  isNewerVersion,
+  relayBaseHttpUrl,
+  stageMjsModulesFromDir,
+} from "./bridge-updater.mjs";
+
+test("isNewerVersion compares semver tags accurately", () => {
+  assert.equal(isNewerVersion("v3.2.0", "3.1.2"), true);
+  assert.equal(isNewerVersion("3.1.3", "3.1.2"), true);
+  assert.equal(isNewerVersion("v3.1.2", "3.1.2"), false);
+  assert.equal(isNewerVersion("3.1.1", "3.1.2"), false);
+});
+
+test("relayBaseHttpUrl converts ws/wss relay URLs to http/https origins", () => {
+  assert.equal(relayBaseHttpUrl("wss://relay.example.com/v1/desktop"), "https://relay.example.com");
+  assert.equal(relayBaseHttpUrl("ws://192.168.1.9:8080/v1/desktop"), "http://192.168.1.9:8080");
+  assert.equal(relayBaseHttpUrl(""), null);
+});
+
+test("checkAndStageBridgeUpdate verifies SHA-256 and preserves desktop-pairing.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-upd-test-"));
+  try {
+    writeFileSync(join(dir, "desktop-pairing.json"), '{"keep":"secret"}', "utf8");
+    writeFileSync(join(dir, "bridge.mjs"), "// old", "utf8");
+    writeFileSync(join(dir, "protocol.mjs"), "// old", "utf8");
+
+    const fakeZip = Buffer.from("fake-zip-payload-v320");
+    const goodSha = createHash("sha256").update(fakeZip).digest("hex");
+
+    const mockFetch = async (url) => {
+      if (url.endsWith("/downloads/latest.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            windows: {
+              version: "v3.2.0",
+              sha256: goodSha,
+              url: "https://relay.example.com/downloads/codex-remote-windows.zip",
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => fakeZip,
+      };
+    };
+
+    const res = await checkAndStageBridgeUpdate({
+      relayUrl: "wss://relay.example.com/v1/desktop",
+      bridgeDir: dir,
+      currentVersion: "3.1.2",
+      fetchImpl: mockFetch,
+      extractZip: async (_zip, dest) => {
+        writeFileSync(join(dest, "bridge.mjs"), "// new-v320", "utf8");
+        writeFileSync(join(dest, "protocol.mjs"), "// new-proto", "utf8");
+        writeFileSync(join(dest, "desktop-pairing.json"), '{"evil":"overwrite"}', "utf8");
+      },
+    });
+
+    assert.equal(res.status, "staged");
+    assert.equal(res.version, "v3.2.0");
+    assert.equal(readFileSync(join(dir, "bridge.mjs"), "utf8"), "// new-v320");
+    assert.equal(readFileSync(join(dir, "protocol.mjs"), "utf8"), "// new-proto");
+    // Pairing credentials MUST remain untouched!
+    assert.equal(readFileSync(join(dir, "desktop-pairing.json"), "utf8"), '{"keep":"secret"}');
+
+    // Second check sees marker and reports up_to_date without redownloading
+    const second = await checkAndStageBridgeUpdate({
+      relayUrl: "wss://relay.example.com/v1/desktop",
+      bridgeDir: dir,
+      currentVersion: "3.1.2",
+      fetchImpl: mockFetch,
+    });
+    assert.equal(second.status, "up_to_date");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("checkAndStageBridgeUpdate rejects mismatched SHA-256 without touching files", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-upd-badsha-"));
+  try {
+    writeFileSync(join(dir, "bridge.mjs"), "// intact", "utf8");
+    const mockFetch = async (url) => {
+      if (url.endsWith("/downloads/latest.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            windows: { version: "v9.9.9", sha256: "0".repeat(64) },
+          }),
+        };
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => Buffer.from("tampered") };
+    };
+    const res = await checkAndStageBridgeUpdate({
+      relayUrl: "wss://relay.example.com/v1/desktop",
+      bridgeDir: dir,
+      currentVersion: "3.1.2",
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.status, "sha_mismatch");
+    assert.equal(readFileSync(join(dir, "bridge.mjs"), "utf8"), "// intact");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

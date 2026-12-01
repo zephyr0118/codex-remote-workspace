@@ -30,7 +30,7 @@ try {
         'Show-PhoneQr.ps1' = 'setup/Show-PhoneQr.ps1'
         'New-Pairing.ps1' = '../scripts/New-Pairing.ps1'
     }
-    foreach ($name in 'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','controller.mjs','operations.mjs','protocol.mjs',
+    foreach ($name in 'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs',
         'sidebar.mjs','workspace.mjs','environment.ps1','install.ps1','uninstall.ps1') { $copy[$name] = $name }
     foreach ($item in $copy.GetEnumerator()) {
         $source = Join-Path $PSScriptRoot $item.Value
