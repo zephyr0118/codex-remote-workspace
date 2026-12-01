@@ -268,6 +268,7 @@ fun ChatMessageList(
     val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
     val nearEnd by remember(list, threshold) { derivedStateOf { list.nearEnd(threshold) } }
     var following by rememberSaveable(state.threadId) { mutableStateOf(true) }
+    var heldSentMessage by remember(state.threadId, state.connection.profileId) { mutableStateOf<String?>(null) }
     var dragging by remember { mutableStateOf(false) }
     var hasDragged by remember { mutableStateOf(false) }
     var focusedActivity by remember { mutableStateOf<String?>(null) }
@@ -325,6 +326,7 @@ fun ChatMessageList(
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
                     hasDragged = true
                     following = false
+                    heldSentMessage = null
                     jumpRequested = false
                     if (available.y < -18f && list.firstVisibleItemIndex > 0) onImmersiveChange(true)
                     else if (available.y > 14f) onImmersiveChange(false)
@@ -339,6 +341,8 @@ fun ChatMessageList(
 
     fun loadEarlier() {
         following = false
+        heldSentMessage = null
+        state.sentMessageToReveal?.let { onSentMessageHandled(it.id) }
         // Stable list keys preserve the current item even if the user scrolls during the fetch.
         actions.onLoadEarlier()
     }
@@ -359,7 +363,13 @@ fun ChatMessageList(
     LaunchedEffect(list) {
         list.interactionSource.interactions.collect { interaction ->
             when (interaction) {
-                is DragInteraction.Start -> { dragging = true; hasDragged = true; following = false; jumpRequested = false }
+                is DragInteraction.Start -> {
+                    dragging = true
+                    hasDragged = true
+                    following = false
+                    heldSentMessage = null
+                    jumpRequested = false
+                }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
                 else -> Unit
             }
@@ -396,6 +406,8 @@ fun ChatMessageList(
     }
     LaunchedEffect(jumpRequested) {
         if (jumpRequested) {
+            heldSentMessage = null
+            sentMessage?.let { onSentMessageHandled(it.id) }
             list.moveToEnd()
             if (jumpRequested) following = true
             jumpRequested = false
@@ -421,16 +433,31 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(sentMessage, listItems, historyOffset, focusRowId, dragging) {
-        val id = sentMessage ?: return@LaunchedEffect
+    val sentAnchorId = sentMessage?.id ?: heldSentMessage
+    LaunchedEffect(sentMessage, sentAnchorId, listItems, historyOffset, focusRowId, dragging) {
+        val id = sentAnchorId ?: return@LaunchedEffect
         if (dragging || focusRowId != null) {
-            onSentMessageHandled(id)
+            heldSentMessage = null
+            if (sentMessage != null) onSentMessageHandled(id)
             return@LaunchedEffect
         }
-        val index = listItems.indexOfFirst { it.key == replyAnchor(id) }
+        val key = replyAnchor(id)
+        if (sentMessage == null && list.layoutInfo.visibleItemsInfo.any { it.key == key }) return@LaunchedEffect
+        val index = listItems.indexOfFirst { it.key == key }
         if (index >= 0) {
-            list.scrollToItem(index + historyOffset)
-            onSentMessageHandled(id)
+            if (sentMessage != null) {
+                // A steer can move when the desktop replaces streaming items with the completed turn.
+                heldSentMessage = id.takeIf { sentMessage.keepInView }
+                if (sentMessage.keepInView) {
+                    following = false
+                    hasDragged = false
+                }
+                list.scrollToItem(index + historyOffset)
+                if (!list.nearEnd(threshold)) following = false
+                onSentMessageHandled(id)
+            } else {
+                list.scrollToItem(index + historyOffset)
+            }
         }
     }
     LaunchedEffect(answers, pendingQuestion) {
@@ -616,6 +643,8 @@ fun ChatMessageList(
                                     val position = listItems.indexOfFirst { it.key == item.messageKey }
                                     if (position >= 0) {
                                         following = false
+                                        heldSentMessage = null
+                                        sentMessage?.let { onSentMessageHandled(it.id) }
                                         list.requestScrollToItem(position + historyOffset)
                                     }
                                 },

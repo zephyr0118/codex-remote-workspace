@@ -51,6 +51,7 @@ import local.codex.remote.data.model.QueueUiState
 import local.codex.remote.data.model.QueuedItemUiState
 import local.codex.remote.data.model.ResponseSpeed
 import local.codex.remote.data.model.ResponseTiming
+import local.codex.remote.data.model.SentMessageReveal
 import local.codex.remote.data.model.SessionAttachments
 import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionTab
@@ -217,7 +218,7 @@ class ChatViewModel(
     }
 
     fun consumeSentMessage(id: String) {
-        mutableState.update { if (it.sentMessageToReveal == id) it.copy(sentMessageToReveal = null) else it }
+        mutableState.update { if (it.sentMessageToReveal?.id == id) it.copy(sentMessageToReveal = null) else it }
     }
 
     internal suspend fun exportSource(loadHistory: Boolean): ExportSource {
@@ -687,7 +688,7 @@ class ChatViewModel(
         }
     }
 
-    private fun publishTimeline(loaded: Boolean? = null, error: String? = null, sentMessage: String? = null) {
+    private fun publishTimeline(loaded: Boolean? = null, error: String? = null, sentMessage: SentMessageReveal? = null) {
         val view = timeline.view()
         updateDiff(view)
         mutableState.update { state ->
@@ -1025,7 +1026,7 @@ class ChatViewModel(
                     response.optJSONObject("turn")?.let { timeline.syncLatestTurn(it, revision) }
                     if (selected.isEmpty()) timeline.sent(receipt.operationId, text)
                     else timeline.sent(receipt.operationId, text, selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) })
-                    publishTimeline(loaded = true, sentMessage = receipt.operationId)
+                    publishTimeline(loaded = true, sentMessage = SentMessageReveal(receipt.operationId, keepInView = mode == SendMode.STEER))
                     cacheChanged()
                 }
                 if (selected.isNotEmpty()) {

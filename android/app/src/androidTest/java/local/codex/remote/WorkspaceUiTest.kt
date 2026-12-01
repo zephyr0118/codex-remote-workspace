@@ -201,11 +201,11 @@ class WorkspaceUiTest {
             it.isVisibleToUser && it.isEnabled && matches(it, "插队", true)
         }
         tapNode(steer)
-        awaitNode("原草稿进入当前执行轮") {
+        awaitLiveConnectionStatus("桌面已连接", timeoutMs = 20_000L)
+        awaitNode("原草稿在回复结束后仍可见", freshTree = true) {
             it.isVisibleToUser && !it.isEditable && matches(it, draft, true)
         }
         capture("relay-restored-steering")
-        tap("停止当前执行")
     }
 
     private fun setNetworkDraft(text: String) {

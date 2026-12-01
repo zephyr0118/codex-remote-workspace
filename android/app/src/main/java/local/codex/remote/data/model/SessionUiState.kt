@@ -168,6 +168,7 @@ data class ComposerUiState(
 )
 
 data class ResponseTiming(val turnId: String, val elapsedSeconds: Long)
+data class SentMessageReveal(val id: String, val keepInView: Boolean)
 
 data class SessionUiState(
     val threadId: String,
@@ -192,7 +193,7 @@ data class SessionUiState(
     val diffDocument: DiffDocument = DiffDocument("", emptyList()),
     val history: HistoryUiState = HistoryUiState(),
     val composer: ComposerUiState = ComposerUiState(),
-    val sentMessageToReveal: String? = null,
+    val sentMessageToReveal: SentMessageReveal? = null,
     val attachmentLimits: AttachmentLimits = AttachmentLimits(),
     val models: ModelListUiState = ModelListUiState(),
     val speedControl: Boolean = false,
