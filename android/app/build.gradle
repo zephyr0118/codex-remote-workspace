@@ -3,6 +3,8 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
 }
 
+def buildLegacyUpgrade = providers.gradleProperty('codexRemoteLegacyUpgrade').isPresent()
+
 android {
     namespace 'local.codex.remote'
     compileSdk 37
@@ -32,6 +34,12 @@ android {
         debug {
             applicationIdSuffix '.debug'
             manifestPlaceholders.put('applicationLabel', 'Codex 远程工作台')
+        }
+        release {
+            if (buildLegacyUpgrade) {
+                applicationIdSuffix '.debug'
+                manifestPlaceholders.put('applicationLabel', 'Codex 远程工作台')
+            }
         }
     }
 }

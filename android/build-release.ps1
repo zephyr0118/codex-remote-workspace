@@ -1,7 +1,8 @@
 param(
     [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$GradleLauncher,
-    [switch]$Online
+    [switch]$Online,
+    [string]$PreviousApk
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,8 +32,31 @@ $aapt = Join-Path $buildTools 'aapt2.exe'
 foreach ($tool in @($java, $keytool, $signer, $align, $aapt)) {
     if (!(Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Missing build tool: $tool" }
 }
+
+function Get-ApkSignerDigest([string]$Path) {
+    $report = & $java -jar $signer verify --print-certs $Path
+    if ($LASTEXITCODE -ne 0) { throw "APK signature failed verification: $Path" }
+    $digests = @($report | Select-String 'certificate SHA-256 digest:\s*([a-fA-F0-9]{64})\s*$')
+    if ($digests.Count -ne 1) { throw "Expected one signing certificate: $Path" }
+    return $digests[0].Matches[0].Groups[1].Value
+}
+
 $gradleArguments = @('--no-daemon', '--console=plain', ':app:assembleRelease')
 if (!$Online) { $gradleArguments = @('--offline') + $gradleArguments }
+if ($PreviousApk) {
+    $previousApkPath = (Resolve-Path -LiteralPath $PreviousApk).Path
+    $previousMetadata = & $aapt dump badging $previousApkPath
+    if ($LASTEXITCODE -ne 0 -or !($previousMetadata | Select-String "^package: name='local\.codex\.remote\.debug' versionCode='\d+'")) {
+        throw 'Previous APK must belong to the existing local.codex.remote.debug installation.'
+    }
+    $previousVersion = [long]($previousMetadata | Select-String "^package:.* versionCode='(\d+)'" | Select-Object -First 1).Matches[0].Groups[1].Value
+    $previousDigest = Get-ApkSignerDigest $previousApkPath
+    $legacyKey = Join-Path $env:USERPROFILE '.android\debug.keystore'
+    if (!(Test-Path -LiteralPath $legacyKey -PathType Leaf)) {
+        throw "Restore the keystore used to sign the previous APK: $legacyKey"
+    }
+    $gradleArguments = @('-PcodexRemoteLegacyUpgrade') + $gradleArguments
+}
 $selectedGradle = (Resolve-Path -LiteralPath $GradleLauncher).Path
 if ((Test-Path -LiteralPath $localGradle) -and $selectedGradle -eq (Resolve-Path -LiteralPath $localGradle).Path) {
     $mirror = Join-Path $installedTools 'maven-mirrors.init.gradle'
@@ -51,7 +75,8 @@ $temp = if (Test-Path -LiteralPath 'C:\tg' -PathType Container) {
 [void](New-Item -ItemType Directory -Path $temp -Force)
 $env:TEMP = $temp
 $env:TMP = $temp
-$env:JAVA_TOOL_OPTIONS = if ($temp.Contains(' ')) { ('-Djava.io.tmpdir="{0}"' -f $temp) } else { "-Djava.io.tmpdir=$temp" }
+$tempJavaOption = if ($temp.Contains(' ')) { ('-Djava.io.tmpdir="{0}"' -f $temp) } else { "-Djava.io.tmpdir=$temp" }
+$env:JAVA_TOOL_OPTIONS = "$env:JAVA_TOOL_OPTIONS $tempJavaOption".Trim()
 
 Push-Location -LiteralPath $root
 try {
@@ -61,9 +86,42 @@ try {
 
 $original = Join-Path $root 'app\build\outputs\apk\release\app-release-unsigned.apk'
 if (!(Test-Path -LiteralPath $original -PathType Leaf)) { throw 'Gradle did not produce an unsigned release APK.' }
-$aligned = Join-Path $temp 'codex-remote-release-aligned.apk'
+$alignedName = if ($PreviousApk) { 'codex-remote-upgrade-aligned.apk' } else { 'codex-remote-release-aligned.apk' }
+$aligned = Join-Path $temp $alignedName
 & $align -f -P 16 4 $original $aligned
 if ($LASTEXITCODE -ne 0) { throw 'APK alignment failed.' }
+
+$artifacts = Join-Path $root 'artifacts'
+if ($PreviousApk) {
+    $candidate = Join-Path $temp ('codex-remote-upgrade-' + [guid]::NewGuid().ToString('N') + '.apk')
+    try {
+        & $java -jar $signer sign --ks $legacyKey --ks-key-alias androiddebugkey --ks-pass pass:android --v4-signing-enabled false --out $candidate $aligned
+        if ($LASTEXITCODE -ne 0) { throw 'Could not sign the upgrade APK with the previous installation key.' }
+        if ((Get-ApkSignerDigest $candidate) -ne $previousDigest) {
+            throw 'The APK signing certificate differs from the previous installation.'
+        }
+        & $align -c -P 16 4 $candidate
+        if ($LASTEXITCODE -ne 0) { throw 'APK alignment did not verify.' }
+        $metadata = & $aapt dump badging $candidate
+        $packageLine = $metadata | Select-String "^package: name='local\.codex\.remote\.debug' versionCode='(\d+)'"
+        if ($LASTEXITCODE -ne 0 -or !$packageLine -or ($metadata | Select-String '^application-debuggable')) {
+            throw 'The upgrade APK must use the previous application ID and a non-debuggable release build.'
+        }
+        if ([long]$packageLine.Matches[0].Groups[1].Value -le $previousVersion) {
+            throw 'The upgrade APK version code must be greater than the previous APK version code.'
+        }
+        [void](New-Item -ItemType Directory -Path $artifacts -Force)
+        $apk = Join-Path $artifacts 'codex-remote-android-in-place-upgrade.apk'
+        Move-Item -LiteralPath $candidate -Destination $apk -Force
+        $metadata | Select-String '^package:|^sdkVersion:|^targetSdkVersion:|^application-label:'
+        "Signing certificate SHA-256: $previousDigest"
+        Get-FileHash -LiteralPath $apk -Algorithm SHA256 | Format-List
+        Get-Item -LiteralPath $apk | Select-Object FullName,Length | Format-List
+    } finally {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { Remove-Item -LiteralPath $candidate }
+    }
+    return
+}
 
 [void](New-Item -ItemType Directory -Path $keyDir -Force)
 $keystore = Join-Path $keyDir 'release.p12'
@@ -85,7 +143,6 @@ try {
         & $keytool -genkeypair -alias codex-remote-release -keystore $keystore -storetype PKCS12 -storepass:env CODEX_REMOTE_APK_STORE_PASS -keyalg RSA -keysize 3072 -validity 7300 -dname 'CN=Remote Workspace Android Release'
         if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Android release signing key.' }
     }
-    $artifacts = Join-Path $root 'artifacts'
     [void](New-Item -ItemType Directory -Path $artifacts -Force)
     $apk = Join-Path $artifacts 'codex-remote-android.apk'
     & $java -jar $signer sign --ks $keystore --ks-key-alias codex-remote-release --ks-pass env:CODEX_REMOTE_APK_STORE_PASS --out $apk $aligned
