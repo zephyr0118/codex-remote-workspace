@@ -670,11 +670,33 @@ class WorkspaceUiTest {
         await("TABLE-QA-END", exact = false)
     }
 
+    @Test fun longMarkdownReadingPositionSurvivesTabChange() = withRenderingFixture {
+        sendFixture("preview-format-reading-position", "READ-POSITION-END")
+        fun section(): AccessibilityNodeInfo = awaitNode("长回复第 22 节", timeoutMs = 8_000L, freshTree = true) {
+            it.isVisibleToUser && matches(it, "READ-BOOKMARK-22", true)
+        }
+        scrollUntil("READ-BOOKMARK-22", towardStart = true)
+        await("回到最新")
+        val original = Rect().also(section()::getBoundsInScreen)
+        capture("markdown-reading-before")
+        tap("文件变更")
+        await("当前轮暂无文件变更")
+        tap("对话")
+        val restored = Rect().also(section()::getBoundsInScreen)
+        capture("markdown-reading-after")
+        val tolerance = (48 * runner.targetContext.resources.displayMetrics.density).toInt()
+        assertTrue("长回复段落的阅读位置超出 48dp", kotlin.math.abs(original.top - restored.top) <= tolerance)
+        android.util.Log.i("CodexHistoryQa", "markdown-section-22-top-before=${original.top} after-tabs=${restored.top}")
+        tap("回到最新")
+        await("READ-POSITION-END", exact = false)
+    }
+
     @Test fun searchLoadsOlderPagesAndOpensMatchingReply() {
         val args = InstrumentationRegistry.getArguments()
         val index = args.getString("historySearchTarget").orEmpty()
         assumeTrue(args.getString("fixtureProfile") == "10.0.2.2" && index in setOf("193", "160"))
         val baseline = args.getString("historySearchBaseline") == "true"
+        val checkReadingPosition = args.getString("historyReadingPosition") == "true"
         ActivityScenario.launch(MainActivity::class.java).use {
             try {
                 tap("历史查找 · 220 轮")
@@ -690,15 +712,22 @@ class WorkspaceUiTest {
                     capture("history-search-before")
                     return@use
                 }
-                await("已载入的消息中无匹配")
-                var result: AccessibilityNodeInfo? = null
+                fun resultRow(node: AccessibilityNodeInfo): Boolean =
+                    node.isVisibleToUser && !node.isEditable && matches(node, "合成历史回复 QA-HISTORY-$index", false)
+                var result = if (checkReadingPosition) {
+                    awaitNode("已有匹配或需加载历史", freshTree = true) {
+                        resultRow(it) || matches(it, "已载入的消息中无匹配", true)
+                    }.takeIf(::resultRow)
+                } else {
+                    await("已载入的消息中无匹配")
+                    null
+                }
                 for (batch in 1..3) {
+                    if (result != null) break
                     val started = SystemClock.elapsedRealtime()
                     tap("查找更早")
                     try {
-                        result = awaitNode("较早回复", timeoutMs = 5_000L) {
-                            it.isVisibleToUser && !it.isEditable && matches(it, "合成历史回复 QA-HISTORY-$index", false)
-                        }
+                        result = awaitNode("较早回复", timeoutMs = 5_000L, freshTree = true, match = ::resultRow)
                         android.util.Log.i("CodexHistoryQa",
                             "history-$index-batches=$batch final-batch-to-result-ms=${SystemClock.elapsedRealtime() - started}")
                         break
@@ -710,10 +739,38 @@ class WorkspaceUiTest {
                 capture("history-search-result")
                 tapNode(checkNotNull(result))
                 await("会话操作")
-                awaitNode("原对话中的较早回复") {
-                    it.isVisibleToUser && matches(it, "合成历史回复 QA-HISTORY-$index", false)
+                fun visibleReply(label: String): AccessibilityNodeInfo {
+                    return awaitNode(label, timeoutMs = 8_000L, freshTree = true) {
+                        it.isVisibleToUser && matches(it, "合成历史回复 QA-HISTORY-$index", false)
+                    }
                 }
+                val original = Rect().also(visibleReply("原对话中的较早回复")::getBoundsInScreen)
                 capture("history-search-jump")
+                if (checkReadingPosition) {
+                    tap("执行过程")
+                    tap("文件变更")
+                    await("当前轮暂无文件变更")
+                    tap("对话")
+                    val afterTabs = Rect().also(visibleReply("切换标签后仍可见原回复")::getBoundsInScreen)
+                    capture("history-position-after-tabs")
+                    tap("返回")
+                    awaitNode("会话列表已显示", freshTree = true) {
+                        it.isVisibleToUser && matches(it, "最近会话", true)
+                    }
+                    // Wait for the outgoing chat pane to release input during its transition.
+                    SystemClock.sleep(450L)
+                    tap("历史查找 · 220 轮")
+                    awaitNode("已重新打开会话", freshTree = true) {
+                        it.isVisibleToUser && matches(it, "会话操作", true)
+                    }
+                    val afterReopen = Rect().also(visibleReply("重新打开后仍可见原回复")::getBoundsInScreen)
+                    capture("history-position-after-reopen")
+                    val tolerance = (48 * runner.targetContext.resources.displayMetrics.density).toInt()
+                    assertTrue("切换标签后的阅读位置超出 48dp", kotlin.math.abs(original.top - afterTabs.top) <= tolerance)
+                    assertTrue("重新打开后的阅读位置超出 48dp", kotlin.math.abs(original.top - afterReopen.top) <= tolerance)
+                    android.util.Log.i("CodexHistoryQa",
+                        "history-$index-top-before=${original.top} after-tabs=${afterTabs.top} after-reopen=${afterReopen.top}")
+                }
                 tap("回到最新")
                 await("QA-HISTORY-220", exact = false)
             } catch (failure: AssertionError) {

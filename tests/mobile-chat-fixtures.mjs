@@ -40,11 +40,21 @@ const reader = [
   "CODE-READER-QA-END",
 ].join("\n");
 
+const readingPosition = [
+  ...Array.from({ length: 28 }, (_, index) => {
+    const heading = `## READ-BOOKMARK-${index + 1}`;
+    const paragraph = "这一节包含足够长的正文。在切换标签后，应当继续显示之前阅读的段落。".repeat(9);
+    return `${heading}\n\n${paragraph}`;
+  }),
+  "READ-POSITION-END",
+].join("\n\n");
+
 const examples = new Map([
   ["preview-format-whitespace", { text: whitespace, intervalMs: 38 }],
   ["preview-format-rich", { text: rich, intervalMs: 30 }],
   ["preview-format-table", { text: table, intervalMs: 20 }],
   ["preview-format-reader", { chunks: reader.match(/.{1,240}/gsu) ?? [reader], intervalMs: 35 }],
+  ["preview-format-reading-position", { chunks: readingPosition.match(/.{1,240}/gsu), intervalMs: 35 }],
   ["preview-format-stop", { text: "STOP-QA-START\n\n" + "可中断的长回复。\n\n".repeat(200), intervalMs: 500 }],
   ["preview-format-viewport", {
     chunks: [

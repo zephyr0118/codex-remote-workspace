@@ -11,6 +11,7 @@ import local.codex.remote.ui.chat.MarkdownRequest
 import local.codex.remote.data.model.PatchLine
 import local.codex.remote.ui.chat.PreparedReply
 import local.codex.remote.ui.chat.ReplyMarkdownCache
+import local.codex.remote.ui.chat.ReadingPosition
 import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.chatConnectionStatus
 import local.codex.remote.ui.chat.conversationEntries
@@ -40,6 +41,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatPresentationTest {
+    @Test fun `reading position follows the same Markdown block when earlier rows are prepended`() {
+        val request = MarkdownRequest("reply-193", "答复正文")
+        val first = ConversationListItem.AwaitingReply(request)
+        val code = MarkdownBlock.Code("kotlin", "val result = 193", closed = true)
+        val laterBlock = ConversationListItem.Block("reply-193", 3, code, false)
+        val prior = ConversationListItem.AwaitingReply(MarkdownRequest("reply-181", "先前的答复"))
+        val position = ReadingPosition(laterBlock.key, first.key, .35f)
+        assertEquals(2, position.findIndex(listOf(prior, first, laterBlock)))
+        assertEquals(1, position.findIndex(listOf(prior, first)))
+        assertEquals(-1, position.findIndex(listOf(prior)))
+    }
+
     @Test fun `connection state takes priority over a cached running turn`() {
         val disconnected = mapOf(
             RemoteLink.State.NO_NETWORK to ChatConnectionStatus.PHONE_OFFLINE,

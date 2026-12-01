@@ -66,6 +66,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +79,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -228,11 +230,12 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val entries by produceState(emptyList<ConversationEntry>(), state.rows, state.activeTurn) {
+    val projectedEntries by produceState<List<ConversationEntry>?>(null, state.rows, state.activeTurn) {
         // Keep the current projection when history grows past the background-work threshold.
         value = if (state.rows.size <= 64) conversationEntries(state.rows, state.activeTurn)
         else withContext(Dispatchers.Default) { conversationEntries(state.rows, state.activeTurn) }
     }
+    val entries = projectedEntries.orEmpty()
     val markdown = remember(state.threadId, state.connection.profileId) { ReplyMarkdownCache() }
     val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
     val documents = markdown.documents
@@ -268,6 +271,9 @@ fun ChatMessageList(
     val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
     val nearEnd by remember(list, threshold) { derivedStateOf { list.nearEnd(threshold) } }
     var following by rememberSaveable(state.threadId) { mutableStateOf(true) }
+    val reading = rememberSaveable(state.threadId, state.connection.profileId, saver = ConversationReadingState.Saver) {
+        ConversationReadingState()
+    }
     var heldSentMessage by remember(state.threadId, state.connection.profileId) { mutableStateOf<String?>(null) }
     var dragging by remember { mutableStateOf(false) }
     var hasDragged by remember { mutableStateOf(false) }
@@ -317,6 +323,11 @@ fun ChatMessageList(
     var jumpRequested by remember { mutableStateOf(false) }
     var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
+    SideEffect {
+        reading.capture = {
+            if (following) null else reading.pending ?: list.captureReadingPosition(listItems, historyOffset)
+        }
+    }
     val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
         thinking, replyMark))
     val renderedTailLength by rememberUpdatedState(documents[latestReply?.id()]?.source?.length)
@@ -326,6 +337,7 @@ fun ChatMessageList(
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
                     hasDragged = true
                     following = false
+                    reading.pending = null
                     heldSentMessage = null
                     jumpRequested = false
                     if (available.y < -18f && list.firstVisibleItemIndex > 0) onImmersiveChange(true)
@@ -341,6 +353,7 @@ fun ChatMessageList(
 
     fun loadEarlier() {
         following = false
+        reading.pending = null
         heldSentMessage = null
         state.sentMessageToReveal?.let { onSentMessageHandled(it.id) }
         // Stable list keys preserve the current item even if the user scrolls during the fetch.
@@ -367,6 +380,7 @@ fun ChatMessageList(
                     dragging = true
                     hasDragged = true
                     following = false
+                    reading.pending = null
                     heldSentMessage = null
                     jumpRequested = false
                 }
@@ -384,6 +398,31 @@ fun ChatMessageList(
         }
     }
     val sentMessage = state.sentMessageToReveal
+    val restore = reading.pending
+    LaunchedEffect(restore, listItems, historyOffset, focusRowId, sentMessage, following) {
+        if (restore == null) return@LaunchedEffect
+        if (focusRowId != null || sentMessage != null || following) {
+            reading.pending = null
+            return@LaunchedEffect
+        }
+        val index = restore.findIndex(listItems)
+        if (index < 0) {
+            // The saved message can fall outside the cached history after a cold restart.
+            if (listItems.isNotEmpty() || state.rows.isEmpty() && state.history.loaded) reading.pending = null
+            return@LaunchedEffect
+        }
+        val item = listItems[index]
+        val waiting = item as? ConversationListItem.AwaitingReply
+        if (waiting != null && (item.key != restore.key || restore.offsetFraction > 0f) &&
+            documents[waiting.request.rowId]?.source != waiting.request.source) {
+            // Rebuild the saved Markdown section before restoring within it.
+            markdown.prepare(waiting.request) { it == waiting.request.rowId }
+            return@LaunchedEffect
+        }
+        list.restoreReadingPosition(index + historyOffset, item.key,
+            if (item.key == restore.key) restore.offsetFraction else 0f)
+        reading.pending = null
+    }
     LaunchedEffect(list, following, focusRowId, dragging, sentMessage) {
         if (following && !dragging && focusRowId == null && sentMessage == null) {
             snapshotFlow {
@@ -399,13 +438,14 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(headerScroll) {
+    LaunchedEffect(headerScroll, listItems.isEmpty()) {
         if (headerScroll == 0 || listItems.isEmpty()) return@LaunchedEffect
         jumpRequested = true
         onHeaderScrollConsumed()
     }
     LaunchedEffect(jumpRequested) {
         if (jumpRequested) {
+            reading.pending = null
             heldSentMessage = null
             sentMessage?.let { onSentMessageHandled(it.id) }
             list.moveToEnd()
@@ -471,7 +511,8 @@ fun ChatMessageList(
                 pulledToRefresh = true
                 if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
-            LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(userScroll),
+            val restoring = restore != null && state.rows.isNotEmpty()
+            LazyColumn(state = list, modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f).nestedScroll(userScroll),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = 84.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
@@ -539,7 +580,8 @@ fun ChatMessageList(
                 }
             }
         }
-        if (entries.isEmpty() && !thinking && state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
+        if (projectedEntries?.isEmpty() == true && !thinking &&
+            state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
             Column(
                 modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -643,6 +685,7 @@ fun ChatMessageList(
                                     val position = listItems.indexOfFirst { it.key == item.messageKey }
                                     if (position >= 0) {
                                         following = false
+                                        reading.pending = null
                                         heldSentMessage = null
                                         sentMessage?.let { onSentMessageHandled(it.id) }
                                         list.requestScrollToItem(position + historyOffset)
