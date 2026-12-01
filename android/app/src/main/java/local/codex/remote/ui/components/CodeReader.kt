@@ -17,7 +17,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.WrapText
+import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -90,7 +90,7 @@ private fun WrapCodeButton(wrap: Boolean, onClick: () -> Unit) {
     val colors = CodexTheme.colors
     IconButton(onClick = onClick, modifier = Modifier.semantics {
         stateDescription = if (wrap) "换行已开启" else "换行已关闭"
-    }) { Icon(Icons.Rounded.WrapText, "自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
+    }) { Icon(Icons.AutoMirrored.Rounded.WrapText, "自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
 }
 
 @Suppress("DEPRECATION")

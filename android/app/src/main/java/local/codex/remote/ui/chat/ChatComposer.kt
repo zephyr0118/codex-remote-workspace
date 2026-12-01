@@ -252,7 +252,8 @@ internal fun ChatComposer(
                 }
             }
             ComposerTransfer(composer, actions.onCancelUpload)
-            val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason }
+            val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
+            val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
             if (feedback.isNotBlank()) Text(feedback,
                 Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
                     .semantics { liveRegion = LiveRegionMode.Polite },
@@ -423,8 +424,8 @@ private fun ComposerTools(
                 Modifier.clip(CodexShapes.pill).background(colors.surfaceElevated)
                     .clickable(enabled = ready && "model/list" in methods,
                         onClickLabel = "选择模型与推理强度", onClick = actions.onChooseModel)
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 8.dp, vertical = CodexSpacing.grid),
+                    .heightIn(min = 34.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(14.dp), tint = colors.accentPrimary)
@@ -436,9 +437,19 @@ private fun ComposerTools(
             }
         }
         if (composer.queueCount > 0) {
-            TextButton(onClick = actions.onQueue, enabled = ready && "thread/queue/list" in methods,
-                modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("队列 ${composer.queueCount}", style = CodexTypography.captionMeta, maxLines = 1)
+            Surface(
+                onClick = actions.onQueue,
+                enabled = ready && "thread/queue/list" in methods,
+                shape = CodexShapes.pill,
+                color = colors.accentSoftBg,
+                contentColor = colors.accentPrimary,
+            ) {
+                Text(
+                    "待发 ${composer.queueCount}",
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = CodexTypography.captionMeta,
+                    maxLines = 1,
+                )
             }
         }
         trailing()

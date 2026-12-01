@@ -41,8 +41,9 @@ internal fun connectionBadge(state: HomeUiState): ConnectionBadge {
                 state.connection.lanMode -> "局域网"
                 else -> "公网"
             }
-            val delay = state.connection.rttMs?.let { "${it}ms" } ?: "在线"
-            ConnectionBadge("$route · $delay", colors.statusOnline, pulsating = true)
+            val rtt = state.connection.rttMs
+            val label = if (rtt != null && rtt >= 800) "$route · ${rtt}ms" else "${route}在线"
+            ConnectionBadge(label, colors.statusOnline, pulsating = false)
         } else ConnectionBadge("正在同步", colors.statusRunning, pulsating = true)
         RemoteLink.State.CONNECTING -> ConnectionBadge("正在连接", colors.statusPending)
         RemoteLink.State.PEER_OFFLINE -> ConnectionBadge("等待电脑", colors.statusPending)

@@ -37,6 +37,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -137,6 +138,22 @@ internal sealed interface ConversationEntry {
     val key: String
     data class Message(val row: Timeline.RenderRow) : ConversationEntry { override val key = "message/${row.id()}" }
     data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry
+}
+
+internal data class TurnOutlineEntry(val index: Int, val listItemIndex: Int, val preview: String)
+
+internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutlineEntry> {
+    val result = mutableListOf<TurnOutlineEntry>()
+    var turnNumber = 0
+    entries.forEachIndexed { idx, entry ->
+        if (entry is ConversationEntry.Message && entry.row.type() == "userMessage") {
+            val preview = entry.row.text().lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                ?.take(72) ?: "图片 / 附件消息"
+            turnNumber += 1
+            result += TurnOutlineEntry(turnNumber, idx, preview)
+        }
+    }
+    return result
 }
 
 internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<ConversationEntry> {
@@ -444,14 +461,103 @@ fun ChatMessageList(
                 }
             }
         }
+        val turnOutline = remember(entries) { extractTurnOutline(entries) }
+        var showOutline by remember { mutableStateOf(false) }
+        var jumpToEntry by remember { mutableStateOf<Int?>(null) }
+        LaunchedEffect(jumpToEntry, listItems, historyOffset) {
+            val targetEntryIndex = jumpToEntry ?: return@LaunchedEffect
+            val targetEntry = entries.getOrNull(targetEntryIndex)
+            val targetKey = (targetEntry as? ConversationEntry.Message)?.row?.id()
+            val targetListIdx = if (targetKey != null) {
+                listItems.indexOfFirst { it is ConversationListItem.Original && (it.entry as? ConversationEntry.Message)?.row?.id() == targetKey }
+            } else -1
+            if (targetListIdx >= 0) {
+                following = false
+                list.animateScrollToItem(targetListIdx + historyOffset)
+            }
+            jumpToEntry = null
+        }
         if (!following && !nearEnd && entries.isNotEmpty()) {
-            Surface(onClick = { jumpRequested = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
-                color = colors.surfaceBase, contentColor = colors.accentPrimary, shape = CodexShapes.pill,
-                shadowElevation = 3.dp, border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
-                Row(Modifier.heightIn(min = 44.dp).padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(16.dp))
-                    Text(if (seenReply != replyMark) "有新回复" else "回到最新", style = CodexTypography.captionMeta)
+            Row(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (turnOutline.size >= 3) {
+                    Surface(
+                        onClick = { showOutline = true },
+                        color = colors.surfaceBase,
+                        contentColor = colors.textPrimary,
+                        shape = CodexShapes.pill,
+                        shadowElevation = 3.dp,
+                        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+                    ) {
+                        Row(
+                            Modifier.heightIn(min = 40.dp).padding(horizontal = CodexSpacing.compact),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(16.dp))
+                            Text("目录 ${turnOutline.size}", style = CodexTypography.captionMeta)
+                        }
+                    }
+                }
+                Surface(
+                    onClick = { jumpRequested = true },
+                    color = colors.surfaceBase,
+                    contentColor = colors.accentPrimary,
+                    shape = CodexShapes.pill,
+                    shadowElevation = 3.dp,
+                    border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+                ) {
+                    Row(
+                        Modifier.heightIn(min = 40.dp).padding(horizontal = CodexSpacing.compact),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                    ) {
+                        Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(16.dp))
+                        Text(if (seenReply != replyMark) "有新回复" else "回到最新", style = CodexTypography.captionMeta)
+                    }
+                }
+            }
+        }
+        if (showOutline && turnOutline.isNotEmpty()) {
+            ModalBottomSheet(
+                onDismissRequest = { showOutline = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = colors.surfaceBase,
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
+                    verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                ) {
+                    Text("对话轮次目录（${turnOutline.size} 轮）", style = CodexTypography.screenTitle, color = colors.textPrimary)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                        contentPadding = PaddingValues(bottom = CodexSpacing.large),
+                    ) {
+                        items(turnOutline.asReversed(), key = { it.index }) { item ->
+                            Surface(
+                                onClick = {
+                                    showOutline = false
+                                    jumpToEntry = item.listItemIndex
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = CodexShapes.card,
+                                color = colors.surfaceElevated,
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
+                                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("#${item.index}", style = CodexTypography.captionMeta, color = colors.accentPrimary)
+                                    Text(item.preview, Modifier.weight(1f), style = CodexTypography.bodyDefault, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

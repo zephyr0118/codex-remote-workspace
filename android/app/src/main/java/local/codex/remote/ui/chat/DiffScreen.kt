@@ -19,7 +19,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import kotlinx.coroutines.delay
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.WrapText
+import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -170,7 +170,7 @@ internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onAskAboutFile: ((S
                         Text("旧行 / 新行", Modifier.weight(1f), style = CodexTypography.captionMeta, color = colors.textSecondary)
                         IconButton(onClick = { wrap = !wrap }, modifier = Modifier.semantics {
                             stateDescription = if (wrap) "换行已开启" else "换行已关闭"
-                        }) { Icon(Icons.Rounded.WrapText, "补丁自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
+                        }) { Icon(Icons.AutoMirrored.Rounded.WrapText, "补丁自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
                     }
                     PatchBlock(file, wrap)
                 }

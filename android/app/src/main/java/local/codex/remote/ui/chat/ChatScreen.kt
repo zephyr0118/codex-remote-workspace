@@ -335,7 +335,19 @@ internal fun ChatScreen(
                     SessionTab.ACTIVITY -> ChatActivityList(
                         state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
                     )
-                    SessionTab.DIFF -> DiffScreen(state, Modifier.fillMaxSize(), revealFile) { revealFile = null }
+                    SessionTab.DIFF -> DiffScreen(
+                        state = state,
+                        modifier = Modifier.fillMaxSize(),
+                        focusFile = revealFile,
+                        onFocusConsumed = { revealFile = null },
+                        onAskAboutFile = { path ->
+                            val prefix = "@$path "
+                            val current = viewModel.uiState.value.composer.text
+                            viewModel.editDraft(if (current.isBlank()) prefix else "$prefix\n$current")
+                            viewModel.selectTab(SessionTab.CONVERSATION)
+                            focusComposer = true
+                        },
+                    )
                 }
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
