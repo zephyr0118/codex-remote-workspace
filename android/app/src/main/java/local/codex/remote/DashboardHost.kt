@@ -295,6 +295,26 @@ internal class DashboardHost(
         showThread(thread, pending = request.isNotEmpty(), requestId = request.takeIf(String::isNotEmpty))
     }
 
+    fun handleSharedIntent(intent: android.content.Intent?) {
+        if (intent?.action != android.content.Intent.ACTION_SEND || intent.type?.startsWith("text/") != true) return
+        val sharedText = intent.getStringExtra(android.content.Intent.EXTRA_TEXT)?.trim().orEmpty()
+        if (sharedText.isEmpty()) return
+        val active = navigation.chat.value
+        if (active != null) {
+            active.viewModel.appendDraft(sharedText.take(24_000))
+            notify("已将分享内容填入当前会话草稿。")
+        } else {
+            val recent = home.uiState.value.threads.firstOrNull()
+            if (recent != null) {
+                workspace.rememberDraft(recent.id, sharedText.take(24_000))
+                showThread(recent.id)
+                notify("已将分享内容填入最近会话草稿。")
+            } else {
+                notify("请先连接电脑并打开或新建一个会话。")
+            }
+        }
+    }
+
     private fun leavePairing() {
         pairing.value = PairingValues()
         pairingError.value = ""
@@ -711,7 +731,8 @@ internal class DashboardHost(
                                 Row(Modifier.fillMaxSize()) {
                                     homeState.SaveableStateProvider(homeScope) {
                                         HomeScreen(state, homeActions, Modifier.width(sidebarWidth).fillMaxHeight(),
-                                            activeChat?.viewModel?.threadId, repository.peerName())
+                                            activeChat?.viewModel?.threadId, repository.peerName(),
+                                            profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop)
                                     }
                                     VerticalDivider()
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -729,7 +750,10 @@ internal class DashboardHost(
                                 if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
                                     ChatPane(opened, true, appearance)
                                 }
-                                else homeState.SaveableStateProvider(homeScope) { HomeScreen(state, homeActions, computer = repository.peerName()) }
+                                else homeState.SaveableStateProvider(homeScope) {
+                                    HomeScreen(state, homeActions, computer = repository.peerName(),
+                                        profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop)
+                                }
                             }
                         }
                     }

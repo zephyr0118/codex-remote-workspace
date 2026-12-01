@@ -41,7 +41,45 @@ const (
 	maxQueueEntries    = 512
 	maxPhones          = 4
 	maxAdditionalPairs = 15
+	wakeCooldown       = 10 * time.Second
 )
+
+type relayMetrics struct {
+	startedAt   time.Time
+	mu          sync.Mutex
+	opens       uint64
+	closes      uint64
+	closeCodes  map[int]uint64
+	wakesSent   uint64
+	wakesFailed uint64
+}
+
+func newRelayMetrics() *relayMetrics {
+	return &relayMetrics{startedAt: time.Now().UTC(), closeCodes: make(map[int]uint64)}
+}
+
+func (m *relayMetrics) recordOpen() {
+	m.mu.Lock()
+	m.opens++
+	m.mu.Unlock()
+}
+
+func (m *relayMetrics) recordClose(code int) {
+	m.mu.Lock()
+	m.closes++
+	m.closeCodes[code]++
+	m.mu.Unlock()
+}
+
+func (m *relayMetrics) recordWake(ok bool) {
+	m.mu.Lock()
+	if ok {
+		m.wakesSent++
+	} else {
+		m.wakesFailed++
+	}
+	m.mu.Unlock()
+}
 
 var (
 	readyMessage   = []byte(`{"type":"ready","heartbeat":true}`)
@@ -80,6 +118,9 @@ type relay struct {
 	upgrader         websocket.Upgrader
 	queueEntries     int
 	requireChallenge bool
+	wakeWebhookURL   string
+	lastWakeAt       time.Time
+	metrics          *relayMetrics
 	logger           *slog.Logger
 }
 
@@ -91,6 +132,7 @@ func newRelay(desktopToken, phoneToken [sha256.Size]byte) *relay {
 		allowMultiPhone: true,
 		handshakes:      make(chan struct{}, 8),
 		queueEntries:    maxQueueEntries,
+		metrics:         newRelayMetrics(),
 		logger:          slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		upgrader: websocket.Upgrader{
 			HandshakeTimeout: authTimeout,
@@ -444,6 +486,9 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	}
 	defer h.leave(s)
 	s.authenticated.Store(true)
+	if h.metrics != nil {
+		h.metrics.recordOpen()
+	}
 	h.logger.Info("connection opened", "role", which.String())
 	if s.write(h.presenceFrame(s.role, initialPresence)) != nil {
 		return
@@ -454,24 +499,32 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 		if err != nil {
 			var closed *websocket.CloseError
 			var timeout net.Error
+			closeCode := websocket.CloseGoingAway
+			closeReason := "read failed"
 			switch {
 			case errors.Is(err, websocket.ErrReadLimit):
-				s.close(websocket.CloseMessageTooBig, "wire envelope too large")
+				closeCode, closeReason = websocket.CloseMessageTooBig, "wire envelope too large"
 			case errors.As(err, &closed):
-				s.close(closed.Code, "peer closed")
+				closeCode, closeReason = closed.Code, "peer closed"
 			case errors.As(err, &timeout) && timeout.Timeout():
-				s.close(websocket.CloseGoingAway, "read timeout")
-			default:
-				s.close(websocket.CloseGoingAway, "read failed")
+				closeCode, closeReason = websocket.CloseGoingAway, "read timeout"
 			}
+			if h.metrics != nil {
+				h.metrics.recordClose(closeCode)
+			}
+			s.close(closeCode, closeReason)
 			return
 		}
-		if frame == websocket.TextMessage && len(data) <= 32 {
+		if frame == websocket.TextMessage && len(data) <= 256 {
 			if kind, ok := decodeField(data, "type"); ok && kind == "ping" {
 				select {
 				case s.appPong <- struct{}{}:
 				default:
 				}
+				continue
+			}
+			if which == desktop && bytes.Contains(data, []byte(`"type":"wake"`)) {
+				h.handleWake(data)
 				continue
 			}
 		}
@@ -614,12 +667,127 @@ var downloadFiles = map[string]string{
 	"sha256.txt":               "text/plain; charset=utf-8",
 }
 
+func (h *relay) handleWake(raw []byte) {
+	if h.wakeWebhookURL == "" {
+		return
+	}
+	var payload struct {
+		Type  string `json:"type"`
+		Event string `json:"event"`
+		Count int    `json:"count"`
+	}
+	if json.Unmarshal(raw, &payload) != nil || payload.Type != "wake" {
+		return
+	}
+	var title, message string
+	switch payload.Event {
+	case "approval_needed":
+		title = "Codex 等待审批"
+		message = "电脑有一项待处理审批，请打开远程工作台确认。"
+	case "turn_completed":
+		title = "Codex 任务已完成"
+		message = "电脑上的任务已执行完毕，可打开远程工作台查看结果。"
+	case "turn_failed":
+		title = "Codex 任务需要关注"
+		message = "电脑上的任务执行失败或中断，请查看详情。"
+	default:
+		return
+	}
+	h.mu.Lock()
+	if len(h.phones) > 0 || time.Since(h.lastWakeAt) < wakeCooldown {
+		h.mu.Unlock()
+		return
+	}
+	h.lastWakeAt = time.Now()
+	target := h.wakeWebhookURL
+	h.mu.Unlock()
+
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, target, strings.NewReader(message))
+		if err != nil {
+			if h.metrics != nil {
+				h.metrics.recordWake(false)
+			}
+			return
+		}
+		req.Header.Set("Title", title)
+		req.Header.Set("Tags", "robot")
+		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Do(req)
+		ok := err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if h.metrics != nil {
+			h.metrics.recordWake(ok)
+		}
+	}()
+}
+
+func (h *relay) metricsSnapshot() map[string]any {
+	pairs := []*relay{h}
+	pairs = append(pairs, h.additionalPairs...)
+	if h.setup != nil {
+		pairs = append(pairs, h.setup.pairs()...)
+	}
+	desktopsOnline := 0
+	phonesOnline := 0
+	var opens, closes, wakesSent, wakesFailed uint64
+	codes := make(map[string]uint64)
+	for _, p := range pairs {
+		p.mu.Lock()
+		if p.desktopConn != nil {
+			desktopsOnline++
+		}
+		phonesOnline += len(p.phones)
+		p.mu.Unlock()
+		if p.metrics != nil {
+			p.metrics.mu.Lock()
+			opens += p.metrics.opens
+			closes += p.metrics.closes
+			wakesSent += p.metrics.wakesSent
+			wakesFailed += p.metrics.wakesFailed
+			for code, n := range p.metrics.closeCodes {
+				codes[strconv.Itoa(code)] += n
+			}
+			p.metrics.mu.Unlock()
+		}
+	}
+	uptime := 0.0
+	if h.metrics != nil {
+		uptime = time.Since(h.metrics.startedAt).Seconds()
+	}
+	return map[string]any{
+		"uptimeSeconds":  int64(uptime),
+		"pairs":          len(pairs),
+		"desktopsOnline": desktopsOnline,
+		"phonesOnline":   phonesOnline,
+		"opens":          opens,
+		"closes":         closes,
+		"closeCodes":     codes,
+		"wakesSent":      wakesSent,
+		"wakesFailed":    wakesFailed,
+	}
+}
+
 func router(h *relay, artifactDir string, downloadToken *[sha256.Size]byte) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = io.WriteString(w, "ok\n")
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, req *http.Request) {
+		host, _, err := net.SplitHostPort(req.RemoteAddr)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil || !ip.IsLoopback() {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(h.metricsSnapshot())
 	})
 	mux.HandleFunc("GET /v1/desktop", func(w http.ResponseWriter, req *http.Request) {
 		h.websocket(desktop, w, req)
@@ -812,6 +980,7 @@ func (h *relay) configureAdditionalPairs(raw string, downloadToken *[sha256.Size
 		pair.queueEntries = h.queueEntries
 		pair.allowMultiPhone = h.allowMultiPhone
 		pair.requireChallenge = h.requireChallenge
+		pair.wakeWebhookURL = h.wakeWebhookURL
 		pair.logger = h.logger.With("pair_index", len(pairs)+2)
 		pairs = append(pairs, pair)
 	}
@@ -846,6 +1015,12 @@ func (h *relay) configure() error {
 			return errors.New("RELAY_ALLOW_MULTI_PHONE must be a boolean")
 		}
 		h.allowMultiPhone = allow
+	}
+	if value := strings.TrimSpace(os.Getenv("RELAY_WAKE_WEBHOOK_URL")); value != "" {
+		if !strings.HasPrefix(value, "https://") && !strings.HasPrefix(value, "http://127.0.0.1:") {
+			return errors.New("RELAY_WAKE_WEBHOOK_URL must use https:// or http://127.0.0.1")
+		}
+		h.wakeWebhookURL = value
 	}
 	return nil
 }

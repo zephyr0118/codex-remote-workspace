@@ -124,6 +124,7 @@ if ($PreviousApk) {
 }
 
 [void](New-Item -ItemType Directory -Path $keyDir -Force)
+Add-Type -AssemblyName System.Security
 $keystore = Join-Path $keyDir 'release.p12'
 $credential = Join-Path $keyDir 'release-password.dpapi'
 $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
@@ -133,8 +134,10 @@ if ((Test-Path -LiteralPath $keystore) -and !(Test-Path -LiteralPath $credential
 if (Test-Path -LiteralPath $credential) {
     $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($credential), $null, $scope)
 } else {
-    $bytes = [Text.Encoding]::UTF8.GetBytes(
-        [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))
+    $rngBytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($rngBytes) } finally { $rng.Dispose() }
+    $bytes = [Text.Encoding]::UTF8.GetBytes([Convert]::ToBase64String($rngBytes))
     [IO.File]::WriteAllBytes($credential, [Security.Cryptography.ProtectedData]::Protect($bytes, $null, $scope))
 }
 $env:CODEX_REMOTE_APK_STORE_PASS = [Text.Encoding]::UTF8.GetString($bytes)

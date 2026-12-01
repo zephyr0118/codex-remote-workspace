@@ -128,6 +128,7 @@ fun ApprovalSheet(
     error: String = "",
     computer: String = "",
     project: String = "",
+    onDenyAndSteer: (String, String) -> Unit = { id, _ -> onDecision(id, "decline") },
 ) {
     ChatSheet(request.kind.title, onDismiss) {
         ChatSheetError(error)
@@ -135,11 +136,25 @@ fun ApprovalSheet(
             QuestionForm(request, enabled, submitting, onAnswer)
         } else {
             val colors = CodexTheme.colors
+            var showSteer by rememberSaveable(request.id) { mutableStateOf(false) }
+            var steerText by rememberSaveable(request.id) { mutableStateOf("") }
             val requestTime = rememberSaveable(request.requestedAtMs) {
                 request.requestedAtMs.takeIf { it > 0 }?.let {
                     java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))
                 }.orEmpty()
             }
+            val riskLabel = when (request.kind) {
+                PendingRequestKind.COMMAND -> "高风险 · 执行终端命令"
+                PendingRequestKind.PERMISSIONS -> "高风险 · 授予额外权限"
+                PendingRequestKind.FILE_CHANGES -> "中风险 · 修改工作区文件"
+                PendingRequestKind.QUESTION -> "低风险 · 对话确认"
+            }
+            val riskBg = if (request.kind == PendingRequestKind.COMMAND || request.kind == PendingRequestKind.PERMISSIONS) {
+                colors.statusDangerBg
+            } else colors.statusPendingBg
+            val riskTint = if (request.kind == PendingRequestKind.COMMAND || request.kind == PendingRequestKind.PERMISSIONS) {
+                colors.statusDanger
+            } else colors.statusPending
             val parts = listOf(
                 "终端命令" to request.command,
                 "工作目录" to request.workingDirectory,
@@ -153,6 +168,10 @@ fun ApprovalSheet(
             ) {
                 item("request-context") {
                     Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+                        Surface(shape = CodexShapes.pill, color = riskBg) {
+                            Text(riskLabel, Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = CodexTypography.captionMeta, color = riskTint)
+                        }
                         if (computer.isNotBlank()) Text("目标电脑 · $computer", style = CodexTypography.captionMeta, color = colors.textSecondary)
                         if (project.isNotBlank()) Text("项目 · $project", style = CodexTypography.captionMeta, color = colors.textSecondary)
                         if (requestTime.isNotBlank()) Text("请求时间 · $requestTime", style = CodexTypography.captionMeta, color = colors.textSecondary)
@@ -175,17 +194,41 @@ fun ApprovalSheet(
                     }
                 }
             }
-            ApprovalButtons(request, enabled && !submitting, onDecision)
-            if ("cancel" in request.availableDecisions) {
-                val haptics = LocalHapticFeedback.current
-                TextButton(
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-                        onDecision(request.id, "cancel")
-                    },
+            if (showSteer) {
+                OutlinedTextField(
+                    value = steerText,
+                    onValueChange = { steerText = it.take(2_000) },
+                    modifier = Modifier.fillMaxWidth(),
                     enabled = enabled && !submitting,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                ) { Text("取消此请求") }
+                    label = { Text("告诉 Codex 应该怎么做") },
+                    minLines = 2,
+                    maxLines = 4,
+                    shape = CodexShapes.field,
+                )
+                Button(
+                    onClick = { onDenyAndSteer(request.id, steerText.trim()) },
+                    enabled = enabled && !submitting && steerText.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                ) { Text("拒绝并填入新指示") }
+            }
+            ApprovalButtons(request, enabled && !submitting, onDecision)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                if ("decline" in request.availableDecisions) {
+                    TextButton(
+                        onClick = { showSteer = !showSteer },
+                        enabled = enabled && !submitting,
+                    ) { Text(if (showSteer) "收起指示" else "告诉 Codex 怎么做") }
+                }
+                if ("cancel" in request.availableDecisions) {
+                    val haptics = LocalHapticFeedback.current
+                    TextButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            onDecision(request.id, "cancel")
+                        },
+                        enabled = enabled && !submitting,
+                    ) { Text("取消此请求") }
+                }
             }
             if (submitting) Text("正在提交…", style = CodexTypography.captionMeta, color = colors.textSecondary)
         }
@@ -207,27 +250,36 @@ private fun ApprovalCodeBox(text: String, maxLines: Int = Int.MAX_VALUE) {
 @Composable
 private fun ApprovalButtons(request: PendingRequestUiState, enabled: Boolean, onDecision: (String, String) -> Unit) {
     val approve = "accept" in request.availableDecisions
+    val approveSession = "acceptForSession" in request.availableDecisions
     val decline = "decline" in request.availableDecisions
-    if (!approve && !decline) return
+    if (!approve && !decline && !approveSession) return
     val colors = CodexTheme.colors
     val haptics = LocalHapticFeedback.current
     fun decide(decision: String) {
         haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
         onDecision(request.id, decision)
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-        if (decline) {
-            OutlinedButton(
-                onClick = { decide("decline") }, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                border = BorderStroke(CodexSpacing.hairline, if (enabled) colors.statusDanger else colors.borderSubtle),
-            ) {
-                Text("拒绝", color = if (enabled) colors.diffDelText else colors.textTertiary)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+            if (decline) {
+                OutlinedButton(
+                    onClick = { decide("decline") }, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                    border = BorderStroke(CodexSpacing.hairline, if (enabled) colors.statusDanger else colors.borderSubtle),
+                ) {
+                    Text("拒绝", color = if (enabled) colors.diffDelText else colors.textTertiary)
+                }
+            }
+            if (approve) {
+                Button(onClick = { decide("accept") }, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 46.dp)) {
+                    Text(if (request.kind == PendingRequestKind.COMMAND) "批准执行" else "批准")
+                }
             }
         }
-        if (approve) {
-            Button(onClick = { decide("accept") }, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 46.dp)) {
-                Text(if (request.kind == PendingRequestKind.COMMAND) "批准执行" else "批准")
-            }
+        if (approveSession) {
+            OutlinedButton(
+                onClick = { decide("acceptForSession") }, enabled = enabled,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            ) { Text("本会话始终批准") }
         }
     }
 }

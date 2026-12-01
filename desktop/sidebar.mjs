@@ -339,10 +339,18 @@ export function projectSidebar(catalog, metadata) {
   }
   const complete = preferences.complete && placement.complete && catalog.complete && (!sort.mode || sort.mode === "project") && !renderer;
   const source = complete ? "desktop" : "native-fallback";
+  const degradedReason = complete ? undefined
+    : !catalog.complete ? "native-catalog-partial"
+    : !placement.complete ? "sqlite-placement-unavailable"
+    : !preferences.complete ? "sqlite-preferences-unavailable"
+    : renderer ? "renderer-snapshot-overlay" : "sort-mode-fallback";
   const warning = renderer ? "原会话实时同步。桌面自定义项目分组使用最近一次从桌面读取的布局。"
     : preferences.cloud ? "当前目录同步桌面端的本机 Codex 项目和会话。ChatGPT 云端项目与聊天未纳入。"
     : complete ? undefined : "部分桌面布局信息暂不可读，目前显示原会话的可用目录。";
-  const provenance = renderer ? { layoutMode: "renderer-snapshot", ...(renderer.capturedAt ? { capturedAt: renderer.capturedAt } : {}) } : {};
+  const provenance = {
+    ...(renderer ? { layoutMode: "renderer-snapshot", ...(renderer.capturedAt ? { capturedAt: renderer.capturedAt } : {}) } : {}),
+    ...(degradedReason ? { degradedReason } : {}),
+  };
   const payload = { roots, source, ...(warning ? { warning } : {}), ...provenance };
   return { version: 1, revision: hash(payload), ...payload };
 }

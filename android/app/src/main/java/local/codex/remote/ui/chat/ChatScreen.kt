@@ -258,6 +258,7 @@ internal fun ChatScreen(
             onOpenAttachedImage = viewModel::previewAttachedImage,
             onRetryHistory = viewModel::refresh,
             onOpenFailedActivity = { row -> revealRow = row; viewModel.selectTab(SessionTab.ACTIVITY) },
+            onOpenDiffFile = { path -> revealFile = path; viewModel.selectTab(SessionTab.DIFF) },
         )
     }
     val composer = remember(viewModel, focus, voice) {
@@ -434,7 +435,15 @@ internal fun ChatScreen(
             ApprovalSheet(request, state.ready, onDismiss = { viewModel.clearActionError(); closeSheet() },
                 viewModel::resolveApproval, viewModel::resolveQuestions,
                 submitting = state.resolvingRequestId == request.id, error = state.actionError,
-                computer = viewModel.currentComputerName(), project = state.projectName)
+                computer = viewModel.currentComputerName(), project = state.projectName,
+                onDenyAndSteer = { requestId, guidance ->
+                    viewModel.resolveApproval(requestId, "decline")
+                    if (guidance.isNotBlank()) {
+                        viewModel.editDraft(guidance)
+                        focusComposer = true
+                    }
+                    closeSheet()
+                })
         }
         ChatOverlay.Search -> LoadedChatSearchSheet(state.rows, ::closeSheet) { row ->
             closeSheet()

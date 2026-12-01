@@ -211,6 +211,13 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   start();
   return {
     status() { return { phase, code, lastHeartbeat, phoneCount: active?.phoneCount ?? 0 }; },
+    sendControl(frame) {
+      const attempt = active;
+      if (attempt?.ready && attempt.socket.readyState === WebSocket.OPEN) {
+        try { attempt.socket.send(JSON.stringify(frame)); return true; } catch {}
+      }
+      return false;
+    },
     deliver(message, { gzip = false } = {}) {
       const attempt = active;
       // A request can arrive before the relay's presence update reaches this socket.

@@ -49,7 +49,17 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace CodexRemoteTray -Name NativeIcons -MemberDefinition @'
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern bool DestroyIcon(System.IntPtr icon);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    public static extern uint SetThreadExecutionState(uint esFlags);
 '@
+$script:keepAwake = $false
+function Set-KeepAwake([bool]$Enabled) {
+    $script:keepAwake = $Enabled
+    $ES_CONTINUOUS = [uint32]2147483648
+    $ES_SYSTEM_REQUIRED = [uint32]1
+    if ($Enabled) { [void][CodexRemoteTray.NativeIcons]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED) }
+    else { [void][CodexRemoteTray.NativeIcons]::SetThreadExecutionState($ES_CONTINUOUS) }
+}
 
 function New-TrayIcon([string]$Color) {
     $bitmap = [Drawing.Bitmap]::new(24, 24)
@@ -137,7 +147,16 @@ $menu.Items.Add('运行连接自检').add_Click({
         [void][Windows.Forms.MessageBox]::Show($diagnostic.Trim(), 'Codex 连接自检')
     } catch { [void][Windows.Forms.MessageBox]::Show('无法读取连接状态。', 'Codex 连接自检') }
 })
-$menu.Items.Add('退出托盘').add_Click({ [Windows.Forms.Application]::ExitThread() })
+$awakeItem = $menu.Items.Add('远程期间防止电脑休眠')
+$awakeItem.CheckOnClick = $true
+$awakeItem.add_Click({ Set-KeepAwake $awakeItem.Checked })
+$menu.Items.Add('运行 Codex 升级兼容性自检').add_Click({
+    try {
+        $compat = & (Join-Path $PSScriptRoot 'Test-CodexUpgradeCompat.ps1') | Out-String
+        [void][Windows.Forms.MessageBox]::Show($compat.Trim(), 'Codex 升级兼容性自检')
+    } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Codex 升级兼容性自检') }
+})
+$menu.Items.Add('退出托盘').add_Click({ Set-KeepAwake $false; [Windows.Forms.Application]::ExitThread() })
 $tray.add_DoubleClick({ Update-Tray; $tray.ShowBalloonTip(2500, '连接状态', $tray.Text, [Windows.Forms.ToolTipIcon]::Info) })
 $timer.Interval = 2000
 $timer.add_Tick({ Update-Tray })

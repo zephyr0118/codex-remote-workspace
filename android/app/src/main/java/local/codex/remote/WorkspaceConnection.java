@@ -138,6 +138,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     String draft(String id) { return drafts.get(id); }
     void rememberDraft(String id, String text) { drafts.remember(id, text); }
     void resume() { link.onForegroundResume(); }
+    void setForeground(boolean active) { link.setForeground(active); }
 
     void flush() {
         drafts.flush();

@@ -26,12 +26,25 @@ export function officialCodex(configPath, { environment = process.env, run = exe
   const args = { encoding: "utf8", timeout: 8000, windowsHide: true };
   const command = String.raw`
     [Console]::OutputEncoding=[Text.Encoding]::UTF8
-    Get-AppxPackage -Name OpenAI.Codex* | Sort-Object Version -Descending | ForEach-Object {
-      if ($_.InstallLocation) { Join-Path $_.InstallLocation 'app\resources\codex.exe' }
+    $subpaths = @('app\resources\codex.exe','resources\codex.exe','resources\bin\codex.exe','bin\codex.exe','codex.exe')
+    $pkgs = @()
+    foreach ($pattern in @('OpenAI.Codex','OpenAI.ChatGPT*','OpenAI.Codex*')) {
+      $pkgs += @(Get-AppxPackage -Name $pattern -ErrorAction SilentlyContinue | Sort-Object Version -Descending)
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($pkg in $pkgs) {
+      if (!$pkg.InstallLocation -or !$seen.Add($pkg.InstallLocation)) { continue }
+      foreach ($rel in $subpaths) { Join-Path $pkg.InstallLocation $rel }
     }
   `;
+  const localRoots = [
+    environment.LOCALAPPDATA ? join(environment.LOCALAPPDATA, "OpenAI", "Codex", "codex.exe") : "",
+    environment.LOCALAPPDATA ? join(environment.LOCALAPPDATA, "Programs", "OpenAI", "codex.exe") : "",
+    join(homedir(), ".codex", "bin", "codex.exe"),
+  ].filter(Boolean);
   const searches = [
     () => run(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], args),
+    () => localRoots.join("\n"),
     () => run(join(environment.SystemRoot ?? "C:\\Windows", "System32", "where.exe"), ["codex.exe"], args),
   ];
   for (const search of searches) {
@@ -41,6 +54,19 @@ export function officialCodex(configPath, { environment = process.env, run = exe
     } catch {}
   }
   throw new Error("找不到 Codex 桌面程序");
+}
+
+function cacheResolvedCodex(executable, folder = here) {
+  try {
+    writeFileSync(join(folder, "resolved-codex.json"), JSON.stringify({ path: executable, updatedAt: new Date().toISOString() }));
+  } catch {}
+}
+
+function detectCodexVersion(executable) {
+  try {
+    const output = execFileSync(executable, ["--version"], { encoding: "utf8", timeout: 3000, windowsHide: true }).trim();
+    return output.split(/\r?\n/u)[0]?.slice(0, 120) || undefined;
+  } catch { return undefined; }
 }
 
 export function chooseProjectFolder(name, signal) {
@@ -238,7 +264,7 @@ function acquire(folder) {
   }
 }
 
-export function wireDesktop(child, { config, lockFolder, streams = process, logger, writeStatus }) {
+export function wireDesktop(child, { config, lockFolder, streams = process, logger, writeStatus, codexVersion, bridgeMode = "stdio" }) {
   const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
   const relays = [];
@@ -312,7 +338,10 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
           let delivered = false;
           for (const { link } of relays) delivered = link.deliver(message, options) || delivered;
           return delivered;
-        }, experimental: desktopExperimental, sidebarHome: codexHome,
+        }, notifyWake: (eventKind, count = 1) => {
+          const frame = { type: "wake", event: eventKind, count, ts: Date.now() };
+          for (const { link } of relays) link.sendControl?.(frame);
+        }, codexVersion, bridgeMode, experimental: desktopExperimental, sidebarHome: codexHome,
         workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc, onNativeTurn: logger?.recordNativeTurn,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
@@ -409,19 +438,24 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
 }
 
 function main() {
-  const args = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  const sidecar = rawArgs.includes("--sidecar");
+  const args = sidecar ? ["app-server"] : rawArgs;
   let config;
   try { config = JSON.parse(readFileSync(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json"), "utf8")); }
   catch (error) {
     if (error.code !== "ENOENT") process.stderr.write("Codex Remote bridge pairing settings are invalid.\n");
   }
   const real = officialCodex(config?.codexPath);
+  cacheResolvedCodex(real);
   const previous = config?.chainPrevious;
-  const chained = typeof previous === "string" && isAbsolute(previous) && /\.exe$/iu.test(previous)
+  const chained = !sidecar && typeof previous === "string" && isAbsolute(previous) && /\.exe$/iu.test(previous)
     && basename(previous).toLowerCase() !== "codex-remote-launcher.exe" && existsSync(previous);
   const env = { ...process.env, CODEX_APP_RUNTIME_CLI_PATH: real };
   delete env.CODEX_CLI_PATH;
-  const capture = config && args.includes("app-server") && !args.some((arg) => /^(?:ws|wss|unix):\/\//u.test(arg));
+  const capture = Boolean(config) && (sidecar || (args.includes("app-server") && !args.some((arg) => /^(?:ws|wss|unix):\/\//u.test(arg))));
+  const codexVersion = capture ? detectCodexVersion(real) : undefined;
+  const bridgeMode = sidecar ? "sidecar" : "stdio";
   const child = spawn(chained ? previous : real, args, { env, windowsHide: true, stdio: capture ? ["pipe", "pipe", "inherit"] : "inherit" });
   const logDir = process.env.CODEX_REMOTE_LOG_DIR;
   const statusFolder = logDir && isAbsolute(logDir) ? logDir
@@ -431,8 +465,16 @@ function main() {
     ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), { executable: real, pid: process.pid, childPid: child.pid })
     : undefined;
   const cleanup = capture ? wireDesktop(child, {
-    config, logger, writeStatus, lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")),
+    config, logger, writeStatus, codexVersion, bridgeMode,
+    lockFolder: dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json")),
   }) : () => {};
+  if (sidecar && capture) {
+    child.stdin.write(JSON.stringify({
+      id: "codex-remote-sidecar-init",
+      method: "initialize",
+      params: { clientInfo: { name: "codex_remote_sidecar", title: "Codex Remote Sidecar", version: "1.4.0" }, capabilities: { experimentalApi: true } },
+    }) + "\n");
+  }
   if (capture) process.stdout.on("error", () => { cleanup(); child.kill(); });
   child.once("error", (error) => {
     process.stderr.write(`Codex Remote bridge could not start Codex (${error.code ?? "unknown"}).\n`);

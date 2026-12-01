@@ -74,8 +74,10 @@ function removeUnpublishedDetails(value) {
 }
 
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
-  selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {} }) {
+  selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {},
+  codexVersion, bridgeMode = "stdio", notifyWake = () => {} }) {
   let epoch = randomUUID();
+  let peerOnline = false;
   const unavailable = new Set();
   const waiting = new Map();
   const pending = new Map();
@@ -293,12 +295,17 @@ export function createController({ send, deliver, experimental = false, sidebarH
       pending.set(request.requestId, request);
       waiting.set(key, request);
       event(frame.method, { ...params, requestId: request.requestId });
+      if (!peerOnline) try { notifyWake("approval_needed", pending.size); } catch {}
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
       if (frame.method === "turn/completed") {
         const { threadId, turn } = frame.params;
         for (const request of waiting.values()) {
           if (request.params.threadId === threadId && request.params.turnId === turn?.id) resolveRequest(request.nativeId);
+        }
+        if (!peerOnline) {
+          const failed = turn?.status === "failed" || turn?.status === "systemError";
+          try { notifyWake(failed ? "turn_failed" : "turn_completed", 1); } catch {}
         }
       }
       event(frame.method, frame.params);
@@ -324,11 +331,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
       value = { answers };
     } else {
       const { decision } = params;
-      if (!["accept", "decline", "cancel"].includes(decision) || (Array.isArray(request.params.availableDecisions) && !request.params.availableDecisions.includes(decision))) {
+      const supportedDecisions = ["accept", "acceptForSession", "decline", "cancel"];
+      const allowSession = decision === "acceptForSession" && Array.isArray(request.params.availableDecisions) && request.params.availableDecisions.includes("acceptForSession");
+      if (!supportedDecisions.includes(decision) || (decision === "acceptForSession" && !allowSession) ||
+          (Array.isArray(request.params.availableDecisions) && !request.params.availableDecisions.includes(decision))) {
         throw new Error("当前审批不支持该选项");
       }
       value = request.method === "item/permissions/requestApproval"
-        ? { permissions: decision === "accept" ? request.params.permissions : {}, scope: "turn" }
+        ? { permissions: (decision === "accept" || decision === "acceptForSession") ? request.params.permissions : {}, scope: decision === "acceptForSession" ? "session" : "turn" }
         : { decision };
     }
     pending.delete(request.requestId);
@@ -422,12 +432,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
   async function handle(method, params, id, scopedRpc) {
     if (method === "remote/status") return {
       protocol: 1, epoch, connected: true, accountChanged: accountRevision > 0,
+      ...(codexVersion ? { codexVersion } : {}),
+      bridgeMode,
       methods: remoteMethods.filter((name) => name !== "project/create" && !unavailable.has(name) &&
         (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
         (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
       features: { serviceTiers: true, compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
-        sidebar: { incremental: true, threadMetadata: true } },
+        sidebar: { incremental: true, threadMetadata: true }, wakeNotifications: true },
     };
     if (method === "remote/sync") return synchronize(params);
     if (method === "remote/operation/status") {
@@ -556,6 +568,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     receive, desktopInput, desktopOutput,
     peerChanged(online) {
       if (closed) return;
+      peerOnline = Boolean(online);
       if (online) {
         clearTimeout(offlineUploadTimer);
         offlineUploadTimer = undefined;

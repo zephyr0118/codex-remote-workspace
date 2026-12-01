@@ -128,6 +128,7 @@ data class ChatMessageActions(
     val onRetryHistory: () -> Unit = onLoadEarlier,
     val onEdit: (String) -> Unit = {},
     val onOpenFailedActivity: (String) -> Unit = { onOpenActivity() },
+    val onOpenDiffFile: (String) -> Unit = {},
 )
 
 internal sealed interface ConversationEntry {
@@ -166,7 +167,7 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val entries = if (state.rows.size <= 256) remember(state.rows) { conversationEntries(state.rows) }
+    val entries = if (state.rows.size <= 64) remember(state.rows) { conversationEntries(state.rows) }
     else {
         val prepared by produceState(emptyList<ConversationEntry>(), state.rows) {
             value = withContext(Dispatchers.Default) { conversationEntries(state.rows) }
@@ -176,7 +177,7 @@ fun ChatMessageList(
     val markdown = remember(state.threadId, state.connection.profileId) { ReplyMarkdownCache() }
     val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
     val documents = markdown.documents
-    val listItems = if (entries.size <= 256) remember(entries, state.activeTurn, documents) {
+    val listItems = if (entries.size <= 64) remember(entries, state.activeTurn, documents) {
         conversationListItems(entries, state.activeTurn, documents)
     } else {
         val prepared by produceState(emptyList<ConversationListItem>(), entries, state.activeTurn, documents) {
@@ -293,6 +294,7 @@ fun ChatMessageList(
                 withFrameNanos { }
                 list.moveToEnd()
                 seenReply = revision.third
+                delay(66)
             }
         }
     }
@@ -403,6 +405,9 @@ fun ChatMessageList(
                     val reasoning = state.rows.lastOrNull { it.turnId() == state.activeTurn && it.type() == "reasoning" }
                     ThinkingStatus(checkNotNull(state.responseStartedAt), reasoning?.text().orEmpty())
                 }
+                if (state.diffDocument.files.isNotEmpty()) item("chat-inline-diff") {
+                    InlineChangesCard(state.diffDocument.files, actions.onOpenDiffFile)
+                }
                 if (turnOutcome != null) item("chat-turn-outcome") {
                     Text(turnOutcome, style = CodexTypography.captionMeta, color = colors.textSecondary)
                 }
@@ -442,6 +447,56 @@ private suspend fun LazyListState.moveToEnd() {
     val tail = viewport.visibleItemsInfo.lastOrNull()?.takeIf { it.index == index } ?: return
     val remaining = tail.offset + tail.size + viewport.afterContentPadding - viewport.viewportEndOffset
     if (remaining > 0) scrollBy(remaining.toFloat())
+}
+
+@Composable
+private fun InlineChangesCard(
+    files: List<local.codex.remote.data.model.DiffFile>,
+    onOpenDiffFile: (String) -> Unit,
+) {
+    val colors = CodexTheme.colors
+    val added = remember(files) { files.sumOf { it.added } }
+    val deleted = remember(files) { files.sumOf { it.removed } }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = CodexShapes.card,
+        color = colors.surfaceBase,
+        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+    ) {
+        Column(
+            Modifier.padding(CodexSpacing.compact),
+            verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().clickable { onOpenDiffFile(files.first().path) },
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("文件变更 · ${files.size} 个文件", Modifier.weight(1f), style = CodexTypography.sectionLabel, color = colors.textPrimary)
+                if (added > 0) Text("+$added", style = CodexTypography.captionMeta, color = colors.diffAddText)
+                if (deleted > 0) Text("-$deleted", style = CodexTypography.captionMeta, color = colors.diffDelText)
+            }
+            files.take(3).forEach { file ->
+                Row(
+                    Modifier.fillMaxWidth().clip(CodexShapes.badge).background(colors.surfaceElevated)
+                        .clickable { onOpenDiffFile(file.path) }
+                        .padding(horizontal = CodexSpacing.small, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(file.path, Modifier.weight(1f), style = CodexTypography.codeBlock, color = colors.textPrimary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (file.added > 0) Text("+${file.added}", style = CodexTypography.captionMeta, color = colors.diffAddText)
+                    if (file.removed > 0) Text("-${file.removed}", style = CodexTypography.captionMeta, color = colors.diffDelText)
+                }
+            }
+            if (files.size > 3) {
+                TextButton(onClick = { onOpenDiffFile(files.first().path) }) {
+                    Text("查看全部 ${files.size} 个变更文件")
+                }
+            }
+        }
+    }
 }
 
 @Composable

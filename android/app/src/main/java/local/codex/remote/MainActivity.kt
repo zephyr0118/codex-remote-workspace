@@ -28,7 +28,10 @@ class MainActivity : ComponentActivity() {
         dashboard = DashboardHost(this, workspace, savedInstanceState)
         setContent { dashboard.Content() }
         lifecycleScope.launch(Dispatchers.IO) { TemporaryFiles.cleanAtStartup(cacheDir) }
-        if (savedInstanceState == null) dashboard.openAlert(intent)
+        if (savedInstanceState == null) {
+            dashboard.openAlert(intent)
+            dashboard.handleSharedIntent(intent)
+        }
         val preferences = PreferencesStore.get(this)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -54,11 +57,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         dashboard.openAlert(intent)
+        dashboard.handleSharedIntent(intent)
     }
 
     override fun onStart() {
         super.onStart()
         AlertForeground.visible.value = true
+        workspace.setForeground(true)
     }
 
     override fun onResume() {
@@ -68,6 +73,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         AlertForeground.visible.value = false
+        workspace.setForeground(false)
         dashboard.flush()
         super.onStop()
     }

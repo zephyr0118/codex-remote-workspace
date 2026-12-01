@@ -83,6 +83,7 @@ import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.ui.pairing.DesktopProfileSummary
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -112,8 +113,16 @@ data class HomeActions(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Modifier, activeThread: String? = null,
-    computer: String = "") {
+fun HomeScreen(
+    state: HomeUiState,
+    actions: HomeActions,
+    modifier: Modifier = Modifier,
+    activeThread: String? = null,
+    computer: String = "",
+    profiles: List<DesktopProfileSummary> = emptyList(),
+    activeProfileId: String = "",
+    onSelectProfile: (String) -> Unit = {},
+) {
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
     val visible = state.visibleThreads
@@ -144,6 +153,9 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
 
     Column(modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
         HomeTopBar(state, actions, computer)
+        if (profiles.size > 1) {
+            HostSwitcherStrip(profiles, activeProfileId, onSelectProfile, actions.onPairing)
+        }
         AnimatedVisibility(state.pending.isNotEmpty()) {
             if (state.pending.isNotEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
@@ -225,6 +237,47 @@ fun HomeScreen(state: HomeUiState, actions: HomeActions, modifier: Modifier = Mo
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HostSwitcherStrip(
+    profiles: List<DesktopProfileSummary>,
+    activeProfileId: String,
+    onSelectProfile: (String) -> Unit,
+    onAddComputer: () -> Unit,
+) {
+    val colors = CodexTheme.colors
+    LazyRow(
+        Modifier.fillMaxWidth().padding(bottom = CodexSpacing.grid),
+        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
+        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+    ) {
+        items(profiles, key = { it.id }) { profile ->
+            val selected = profile.id == activeProfileId
+            FilterChip(
+                selected = selected,
+                onClick = { onSelectProfile(profile.id) },
+                leadingIcon = { Icon(Icons.Rounded.Computer, null, Modifier.size(16.dp)) },
+                label = { Text(profile.name.ifBlank { "电脑" }, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                shape = CodexShapes.pill,
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = colors.surfaceElevated,
+                    labelColor = colors.textSecondary,
+                    selectedContainerColor = colors.accentSoftBg,
+                    selectedLabelColor = colors.accentPrimary,
+                ),
+            )
+        }
+        item("add-host") {
+            FilterChip(
+                selected = false,
+                onClick = onAddComputer,
+                leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(16.dp)) },
+                label = { Text("添加电脑", style = CodexTypography.captionMeta, maxLines = 1) },
+                shape = CodexShapes.pill,
+            )
         }
     }
 }

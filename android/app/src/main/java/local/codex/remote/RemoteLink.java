@@ -64,8 +64,8 @@ public final class RemoteLink {
     static final long FAST_LAN_TIMEOUT_MS = 1_800;
     private static final long FOREGROUND_STALE_MS = 30_000;
     private static final long LAN_PROBE_MS = 1_500;
-    private static final long PUBLIC_PROBE_MS = 5_000;
-    private static final long PROBE_INTERVAL_MS = 15_000;
+    private static final long PUBLIC_PROBE_MS = 8_000;
+    private static final long PROBE_INTERVAL_MS = 20_000;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String ALGORITHM = "AES/GCM/NoPadding";
     private static final ThreadLocal<Cipher> CIPHERS = ThreadLocal.withInitial(() -> {
@@ -75,7 +75,7 @@ public final class RemoteLink {
     private final OkHttpClient http = new OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
         .followSslRedirects(false)
-        .pingInterval(20, TimeUnit.SECONDS).retryOnConnectionFailure(true).build();
+        .pingInterval(25, TimeUnit.SECONDS).retryOnConnectionFailure(true).build();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService encryption = Executors.newSingleThreadExecutor(task -> {
         Thread worker = new Thread(task, "codex-wire-encryption");
@@ -98,6 +98,7 @@ public final class RemoteLink {
     private final Runnable heartbeat = this::heartbeat;
     private State state = State.UNPAIRED;
     private boolean ready;
+    private boolean foreground = true;
     private boolean lanProofSent;
     private boolean relayHeartbeat;
     private boolean gzip;
@@ -174,11 +175,25 @@ public final class RemoteLink {
         }
     }
 
+    public void setForeground(boolean active) {
+        if (foreground == active) return;
+        foreground = active;
+        if (!active) {
+            main.removeCallbacks(heartbeat);
+            main.removeCallbacks(probeTimeout);
+            probeStarted = -1;
+            consecutiveMissedProbes = 0;
+        } else if (ready && relayHeartbeat) {
+            main.removeCallbacks(heartbeat);
+            main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
+        }
+    }
+
     private void heartbeat() {
-        if (!ready || !relayHeartbeat) return;
+        if (!ready || !relayHeartbeat || !foreground) return;
         if (fallbackActive && wifi) probePrimary();
         probe();
-        if (ready && relayHeartbeat) main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
+        if (ready && relayHeartbeat && foreground) main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
     }
 
     private void probe() {
@@ -600,7 +615,10 @@ public final class RemoteLink {
         if (roundTrip >= 0) listener.onRoundTrip(-1);
         roundTrip = -1;
         lastFrameAt = 0;
-        if (previous != null) previous.cancel();
+        if (previous != null) {
+            try { previous.close(1000, "client_reconnect"); } catch (Exception ignored) {}
+            previous.cancel();
+        }
         failPending(error);
     }
 
