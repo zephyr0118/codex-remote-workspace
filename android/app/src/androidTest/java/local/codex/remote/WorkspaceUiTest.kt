@@ -681,21 +681,29 @@ class WorkspaceUiTest {
             it.isVisibleToUser && matches(it, "READ-POSITION-END", false)
         }
         await("引用回复")
-        fun section(): AccessibilityNodeInfo = awaitNode("长回复第 22 节", timeoutMs = 8_000L, freshTree = true) {
-            it.isVisibleToUser && matches(it, "READ-BOOKMARK-22", true)
-        }
-        scrollUntil("READ-BOOKMARK-22", towardStart = true)
+        val anchorLabel = Regex("READ-BOOKMARK-2[2-5]")
+        fun inReadingRange(node: AccessibilityNodeInfo) = anchorLabel.matches(node.text?.toString().orEmpty())
+        scrollUntilVisible("长回复的中后段标题", towardStart = true, match = ::inReadingRange)
         await("回到最新")
-        val original = Rect().also(section()::getBoundsInScreen)
+        // A title can pass through the accessibility tree before the swipe's fling settles.
+        automation.waitForIdle(650, 8_000)
+        val anchor = awaitNode("停稳后的长回复标题", timeoutMs = 8_000L, freshTree = true) {
+            it.isVisibleToUser && inReadingRange(it)
+        }
+        val label = checkNotNull(anchor.text).toString()
+        val original = Rect().also(anchor::getBoundsInScreen)
         capture("markdown-reading-before")
         tap("文件变更")
         await("当前轮暂无文件变更")
         tap("对话")
-        val restored = Rect().also(section()::getBoundsInScreen)
+        val restoredSection = awaitNode(label, timeoutMs = 8_000L, freshTree = true) {
+            it.isVisibleToUser && matches(it, label, true)
+        }
+        val restored = Rect().also(restoredSection::getBoundsInScreen)
         capture("markdown-reading-after")
         val tolerance = (48 * runner.targetContext.resources.displayMetrics.density).toInt()
         assertTrue("长回复段落的阅读位置超出 48dp", kotlin.math.abs(original.top - restored.top) <= tolerance)
-        android.util.Log.i("CodexHistoryQa", "markdown-section-22-top-before=${original.top} after-tabs=${restored.top}")
+        android.util.Log.i("CodexHistoryQa", "markdown-anchor=$label top-before=${original.top} after-tabs=${restored.top}")
         tap("回到最新")
         await("READ-POSITION-END", exact = false)
     }
@@ -815,11 +823,19 @@ class WorkspaceUiTest {
     }
 
     @Test fun completedLongStreamingReplyCopiesEveryCharacter() {
-        val expected = InstrumentationRegistry.getArguments().getString("streamingBudgetSha").orEmpty()
+        val args = InstrumentationRegistry.getArguments()
+        val expected = args.getString("streamingBudgetSha").orEmpty()
         assumeTrue(Build.HARDWARE == "ranchu" && Regex("[a-f0-9]{64}").matches(expected))
+        val seeded = args.getString("streamingBudgetSeed").takeIf {
+            it == "preview-checkpoint-baseline" || it == "preview-checkpoint-candidate"
+        }
+        val draft = args.getString("streamingDraftLength")?.toIntOrNull()?.takeIf { it in 1..650 }?.let { "x".repeat(it) }
         ActivityScenario.launch(MainActivity::class.java).use {
-            tap("preview-format-stream-budget")
+            tap(seeded ?: "preview-format-stream-budget")
             await("STREAM-BUDGET-END", exact = false)
+            if (draft != null) awaitNode("重开后保留持续输入的完整草稿", freshTree = true) {
+                it.isVisibleToUser && it.isEditable && matches(it, draft, true)
+            }
             tap("复制全文")
             val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
             var copied = ""
@@ -1095,8 +1111,17 @@ class WorkspaceUiTest {
     }
 
     private fun scrollUntil(label: String, towardStart: Boolean, alternative: String? = null) {
-        fun target(node: AccessibilityNodeInfo) = node.isVisibleToUser &&
-            (matches(node, label, true) || alternative != null && matches(node, alternative, true))
+        scrollUntilVisible(label, towardStart) {
+            matches(it, label, true) || alternative != null && matches(it, alternative, true)
+        }
+    }
+
+    private fun scrollUntilVisible(
+        label: String,
+        towardStart: Boolean,
+        match: (AccessibilityNodeInfo) -> Boolean,
+    ) {
+        fun target(node: AccessibilityNodeInfo) = node.isVisibleToUser && match(node)
         repeat(10) {
             val root = automation.rootInActiveWindow ?: return@repeat
             if (find(root, ::target) != null) return

@@ -126,11 +126,9 @@ class ChatViewModel(
     private var threadStatus = ""
     private var draftEdited = false
     private var cacheReady = cache == null
-    private var cacheDirty = false
-    private var cacheRevision = 0L
-    private var cacheWriteInFlight = false
-    private var cacheFailures = 0
+    private val cacheWrites = HistoryCheckpointSchedule()
     private var cacheJob: Job? = null
+    private var cacheJobDeadline: Long? = null
     private var closed = false
     private val composerRecord = "composer-$threadId"
     private val attachmentCacheDirectory = attachmentContext?.cacheDir
@@ -138,8 +136,8 @@ class ChatViewModel(
     private var composerEditedBeforeLoad = false
     private var composerDraftRevision = 0L
     private var composerSavedRevision = 0L
-    private var composerWriteInFlight = false
-    private val saveComposer = Runnable { flushComposerDraft() }
+    private var composerWritingRevision: Long? = null
+    private val saveComposer = Runnable { writeComposerDraft(force = false) }
     private var observedReady = false
     private var verifiedHistoryScope: PeerScope? = null
     private val duringCache = ArrayDeque<RemoteEvent>()
@@ -299,19 +297,23 @@ class ChatViewModel(
         if (composerEditedBeforeLoad && readable) flushComposerDraft()
     }
 
-    fun flushComposerDraft() {
+    fun flushComposerDraft() = writeComposerDraft(force = true)
+
+    private fun writeComposerDraft(force: Boolean) {
         main.removeCallbacks(saveComposer)
         val storage = cache ?: return
-        if (!composerDraftLoaded || composerWriteInFlight || composerSavedRevision == composerDraftRevision) return
         val revision = composerDraftRevision
+        val writing = composerWritingRevision
+        if (!composerDraftLoaded || composerSavedRevision == revision || writing == revision || (!force && writing != null)) return
         val state = uiState.value.composer
         val attachments = prepared.toList()
-        composerWriteInFlight = true
+        composerWritingRevision = revision
         storage.writeConfirmed(composerRecord, { composerSnapshot(state, attachments) }) { written ->
-            composerWriteInFlight = false
+            if (composerWritingRevision != revision) return@writeConfirmed
+            composerWritingRevision = null
             if (written) {
                 composerSavedRevision = revision
-                if (composerSavedRevision != composerDraftRevision) flushComposerDraft()
+                if (!closed && composerSavedRevision != composerDraftRevision) writeComposerDraft(force = false)
             } else if (!closed) mutableState.update { it.copy(draftNotice = "草稿未能保存到手机。请保持应用打开后重试。") }
         }
     }
@@ -390,41 +392,49 @@ class ChatViewModel(
         return CachedThreadHistory(header, snapshot)
     }
 
-    fun flushCache() {
+    fun flushCache() = writeHistoryCache(force = true)
+
+    private fun writeHistoryCache(force: Boolean) {
         cacheJob?.cancel()
         cacheJob = null
+        cacheJobDeadline = null
         val storage = cache ?: return
-        if (!cacheReady || !cacheDirty || cacheWriteInFlight || !timeline.hasNativeItems()) return
-        cacheWriteInFlight = true
+        if (!cacheReady || !timeline.hasNativeItems()) return
+        val capturedRevision = cacheWrites.beginWrite(SystemClock.elapsedRealtime(), force)
+        if (capturedRevision == null) {
+            if (!force) scheduleCache()
+            return
+        }
         val writer = generation
-        val capturedRevision = cacheRevision
         val record = captureHistoryCache()
         storage.writeConfirmed(cacheRecord, record::diskRecord) { saved ->
-            if (writer != generation) return@writeConfirmed
-            cacheWriteInFlight = false
-            if (saved) {
-                cacheFailures = 0
-                cacheDirty = capturedRevision != cacheRevision
-            } else cacheFailures++
+            if (writer != generation || !cacheWrites.complete(capturedRevision, saved, SystemClock.elapsedRealtime())) {
+                return@writeConfirmed
+            }
             if (closed) return@writeConfirmed
-            mutableState.update { state -> state.copy(history = state.history.copy(cacheNotice =
-                if (saved) "" else "手机暂时无法保存离线历史。")) }
-            if (cacheDirty && cacheFailures <= 2) scheduleCache(if (saved) 950L else 1_500L * cacheFailures)
+            val notice = if (saved) "" else "手机暂时无法保存离线历史。"
+            mutableState.update { state ->
+                if (state.history.cacheNotice == notice) state else state.copy(history = state.history.copy(cacheNotice = notice))
+            }
+            scheduleCache()
         }
     }
 
-    private fun cacheChanged() {
+    private fun cacheChanged(change: HistoryChange = HistoryChange.CONTENT) {
         if (cache == null || !cacheReady || closed) return
-        cacheRevision++
-        cacheDirty = true
-        if (cacheFailures <= 2) scheduleCache(950L)
+        cacheWrites.changed(change, SystemClock.elapsedRealtime())
+        scheduleCache()
     }
 
-    private fun scheduleCache(waitMs: Long) {
-        if (!cacheWriteInFlight && cacheJob?.isActive != true) cacheJob = viewModelScope.launch {
-            delay(waitMs)
+    private fun scheduleCache() {
+        val deadline = cacheWrites.nextDeadline ?: return
+        if (cacheJobDeadline == deadline && cacheJob?.isActive == true) return
+        cacheJob?.cancel()
+        cacheJobDeadline = deadline
+        cacheJob = viewModelScope.launch {
+            delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             cacheJob = null
-            flushCache()
+            writeHistoryCache(force = false)
         }
     }
 
@@ -614,7 +624,7 @@ class ChatViewModel(
                     }
                     flushTimeline()
                 } else scheduleTimeline()
-                cacheChanged()
+                cacheChanged(HistoryChange.STREAM)
             }
             return
         }
@@ -667,8 +677,9 @@ class ChatViewModel(
         }
         val updated = timeline.accept(event.method, params)
         if (updated || event.method.startsWith("turn/") || event.method == "thread/tokenUsage/updated") {
-            if (event.method == "turn/completed" || event.method == "turn/started") flushTimeline() else scheduleTimeline()
-            cacheChanged()
+            val completed = event.method == "turn/completed"
+            if (completed || event.method == "turn/started") flushTimeline() else scheduleTimeline()
+            cacheChanged(if (completed) HistoryChange.TURN_END else HistoryChange.CONTENT)
         }
         if (event.method == "turn/completed") refresh()
     }
@@ -749,9 +760,9 @@ class ChatViewModel(
         history.reset()
         threadStatus = ""
         cacheJob?.cancel()
-        cacheWriteInFlight = false
-        cacheFailures = 0
-        cacheDirty = false
+        cacheJob = null
+        cacheJobDeadline = null
+        cacheWrites.reset()
         cache?.remove(cacheRecord)
         mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null,
             responseStartedAt = null, completedResponse = null, completedThinking = null, sentMessageToReveal = null,

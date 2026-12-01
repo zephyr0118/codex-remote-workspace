@@ -351,7 +351,8 @@ fun ChatMessageList(
         else -> null
     }
     val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
-    var seenReply by rememberSaveable(state.threadId) { mutableStateOf(replyMark) }
+    val latestReplyMark by rememberUpdatedState(replyMark)
+    var seenReply by rememberSaveable(state.threadId, profile) { mutableStateOf(replyMark) }
     var jumpRequested by remember { mutableStateOf(false) }
     var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
@@ -360,9 +361,6 @@ fun ChatMessageList(
             if (following) null else reading.pending ?: list.captureReadingPosition(listItems, historyOffset)
         }
     }
-    val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
-        thinking, replyMark))
-    val renderedTailLength by rememberUpdatedState(documents[latestReply?.id()]?.source?.length)
     val userScroll = remember(list, onImmersiveChange) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -457,16 +455,14 @@ fun ChatMessageList(
     }
     LaunchedEffect(list, following, focusRowId, dragging, sentMessage) {
         if (following && !dragging && focusRowId == null && sentMessage == null) {
-            snapshotFlow {
-                val viewport = list.layoutInfo
-                // A projection can change before LazyColumn measures its new item count.
-                Triple(tailRevision, renderedTailLength,
-                    viewport.totalItemsCount to (viewport.viewportEndOffset - viewport.viewportStartOffset))
-            }.conflate().collect { (revision, _, _) ->
-                withFrameNanos { }
-                list.moveToEnd()
-                seenReply = revision.third
-                delay(66)
+            snapshotFlow { list.followOffset() to latestReplyMark }.conflate().collect { (offset, reply) ->
+                // Wait for an actual measured change. Some token updates fit on the same line.
+                if (offset != 0) {
+                    withFrameNanos { }
+                    if (list.followOffset() != 0) list.moveToEnd()
+                }
+                seenReply = reply
+                if (offset != 0) delay(66)
             }
         }
     }
@@ -648,8 +644,8 @@ fun ChatMessageList(
             entries.asSequence().filterIsInstance<ConversationEntry.Message>()
                 .filter { it.row.type() == "userMessage" }.take(3).count() == 3
         }
-        val hasUnreadReply = seenReply != replyMark
         if (!following && !nearEnd && entries.isNotEmpty()) {
+            val hasUnreadReply = seenReply != replyMark
             Row(
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .padding(end = CodexSpacing.pageHorizontal, bottom = CodexSpacing.small),
@@ -752,6 +748,16 @@ fun ChatMessageList(
 private fun LazyListState.nearEnd(threshold: Int): Boolean {
     val visible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return true
     return visible.index == layoutInfo.totalItemsCount - 1 && visible.offset + visible.size <= layoutInfo.viewportEndOffset + threshold
+}
+
+/** Zero means the measured content already fits. A negative value identifies an offscreen tail. */
+private fun LazyListState.followOffset(): Int {
+    if (!canScrollForward) return 0
+    val viewport = layoutInfo
+    val tail = viewport.visibleItemsInfo.lastOrNull() ?: return 0
+    val finalIndex = viewport.totalItemsCount - 1
+    if (tail.index < finalIndex) return -viewport.totalItemsCount
+    return (tail.offset + tail.size + viewport.afterContentPadding - viewport.viewportEndOffset).coerceAtLeast(0)
 }
 
 private suspend fun LazyListState.moveToEnd() {

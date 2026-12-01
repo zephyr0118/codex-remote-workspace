@@ -202,8 +202,8 @@ internal class DashboardHost(
 
     fun flush() {
         navigation.chat.value?.viewModel?.let { model ->
-            model.flushCache()
             model.flushComposerDraft()
+            model.flushCache()
         }
         workspace.flush()
     }
@@ -906,8 +906,8 @@ internal class WorkspaceNavigation : ViewModel() {
     fun closeChat() {
         advance()
         chat.value?.viewModel?.let { model ->
-            model.flushCache()
             model.flushComposerDraft()
+            model.flushCache()
             model.closeMediaPreview()
         }
         chat.value = null

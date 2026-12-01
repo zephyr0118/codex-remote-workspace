@@ -50,7 +50,7 @@ const readingPosition = [
 ].join("\n\n");
 
 // A long-running local model fixture used by the emulator frame and memory check.
-function streamingBudgetChunks() {
+function streamingBudgetChunks(count = 5_000) {
   const sections = ["STREAM-BUDGET-START"];
   for (let index = 1; index <= 360; index++) {
     sections.push(
@@ -64,7 +64,6 @@ function streamingBudgetChunks() {
   }
   sections.push("STREAM-BUDGET-END");
   const characters = [...sections.join("\n\n")];
-  const count = 5_000;
   return Array.from({ length: count }, (_, index) =>
     characters.slice(Math.floor(index * characters.length / count), Math.floor((index + 1) * characters.length / count)).join(""));
 }
@@ -87,6 +86,7 @@ const examples = new Map([
 
 export function mobileChatFixture(prompt) {
   if (prompt === "preview-format-stream-budget") return { chunks: streamingBudgetChunks(), intervalMs: 120 };
+  if (prompt === "preview-format-stream-budget-fast") return { chunks: streamingBudgetChunks(15_000), intervalMs: 40 };
   const example = examples.get(prompt);
   if (!example) return undefined;
   if (example.chunks) return example;
