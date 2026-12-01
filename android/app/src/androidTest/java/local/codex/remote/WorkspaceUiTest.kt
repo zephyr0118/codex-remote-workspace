@@ -5,13 +5,16 @@ import android.graphics.Bitmap
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ResultInbox
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
@@ -31,6 +34,25 @@ class WorkspaceUiTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             await("打开导航")
             await("搜索会话")
+        }
+    }
+
+    @Test fun queuedForegroundStartCanStopWhenBackgroundConnectionIsDisabled() {
+        val preferences = PreferencesStore.get(runner.targetContext)
+        val previous = preferences.backgroundConnection.value
+        try {
+            runner.runOnMainSync { preferences.setBackgroundConnection(false) }
+            ActivityScenario.launch(MainActivity::class.java).use { app ->
+                app.onActivity { activity ->
+                    ContextCompat.startForegroundService(activity, Intent(activity, BackgroundConnectionService::class.java))
+                }
+                // Keep the instrumentation process alive past Android's foreground start deadline.
+                SystemClock.sleep(12_000L)
+                await("打开导航")
+                app.onActivity { assertTrue(!preferences.backgroundConnection.value) }
+            }
+        } finally {
+            runner.runOnMainSync { preferences.setBackgroundConnection(previous) }
         }
     }
 

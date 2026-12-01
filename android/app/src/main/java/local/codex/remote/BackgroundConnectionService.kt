@@ -24,18 +24,10 @@ class BackgroundConnectionService : Service() {
     private var watch: Job? = null
     private var alerts: WorkspaceAlerts? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val preferences = PreferencesStore.get(this)
-        if (intent?.action == ACTION_STOP) {
-            preferences.setBackgroundConnection(false)
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
+    override fun onCreate() {
+        super.onCreate()
+        // A queued foreground start must be acknowledged even if preferences changed before delivery.
         val notifications = getSystemService(NotificationManager::class.java)
-        if (!preferences.backgroundConnection.value) {
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
         notifications?.createNotificationChannel(NotificationChannel(CHANNEL, "桌面连接", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -54,6 +46,15 @@ class BackgroundConnectionService : Service() {
             .build()
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0
         ServiceCompat.startForeground(this, NOTIFICATION, notice, type)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val preferences = PreferencesStore.get(this)
+        if (intent?.action == ACTION_STOP) preferences.setBackgroundConnection(false)
+        if (!preferences.backgroundConnection.value) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val workspace = WorkspaceConnection.get(this)
         if (alerts == null) alerts = WorkspaceAlerts(this, workspace, preferences).also { it.start(scope) }
         watch?.cancel()
