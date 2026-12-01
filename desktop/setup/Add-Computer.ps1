@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -52,14 +52,29 @@ function Install-QrShortcut([string]$Cpu, [string]$Profile) {
     [void][IO.Directory]::CreateDirectory($installed)
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$Cpu\codex-remote-qr.exe") -Destination $installed -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Show-PhoneQr.ps1') -Destination $installed -Force
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Check-BridgeUpdate.ps1') -PathType Leaf) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Check-BridgeUpdate.ps1') -Destination $installed -Force
+    }
     $display = Join-Path $installed 'Show-PhoneQr.ps1'
+    $updater = Join-Path $installed 'Check-BridgeUpdate.ps1'
     $programs = [Environment]::GetFolderPath('Programs')
+    $desktop = [Environment]::GetFolderPath('Desktop')
     $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $programs 'Codex 远程工作台 - 手机扫码配对.lnk'))
-    $shortcut.TargetPath = Join-Path $PSHOME 'powershell.exe'
-    $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -PairingFile "{1}"' -f $display, $Profile
-    $shortcut.WorkingDirectory = $installed
-    $shortcut.Save()
+    foreach ($folder in @($programs, $desktop)) {
+        if (!$folder -or !(Test-Path -LiteralPath $folder -PathType Container)) { continue }
+        $shortcut = $shell.CreateShortcut((Join-Path $folder 'Codex 远程工作台 - 手机扫码配对.lnk'))
+        $shortcut.TargetPath = Join-Path $PSHOME 'powershell.exe'
+        $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -PairingFile "{1}"' -f $display, $Profile
+        $shortcut.WorkingDirectory = $installed
+        $shortcut.Save()
+        if (Test-Path -LiteralPath $updater -PathType Leaf) {
+            $updShortcut = $shell.CreateShortcut((Join-Path $folder 'Codex 远程工作台 - 检查桥接更新.lnk'))
+            $updShortcut.TargetPath = Join-Path $PSHOME 'powershell.exe'
+            $updShortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $updater
+            $updShortcut.WorkingDirectory = $installed
+            $updShortcut.Save()
+        }
+    }
     & $display -PairingFile $Profile
 }
 
