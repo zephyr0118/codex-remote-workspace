@@ -138,10 +138,13 @@ class ChatPresentationTest {
         timeline.accept("item/completed", item("first", "agentMessage", "text", "普通进度"))
         timeline.accept("item/completed", item("run", "commandExecution", "exitCode", 3, "command", "npm test"))
         timeline.accept("item/completed", item("last", "agentMessage", "text", "最终说明"))
-        val entries = conversationEntries(timeline.view().rows())
-        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/first", "message/last"), entries.map { it.key })
-        val group = entries[1] as ConversationEntry.Group
-        assertEquals(listOf("reason", "run"), group.rows.map { it.id() })
+        val activeEntries = conversationEntries(timeline.view().rows(), activeTurn = "turn-one")
+        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/first", "message/last"), activeEntries.map { it.key })
+
+        val settledEntries = conversationEntries(timeline.view().rows())
+        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), settledEntries.map { it.key })
+        val group = settledEntries[1] as ConversationEntry.Group
+        assertEquals(listOf("reason", "first", "run"), group.rows.map { it.id() })
         assertEquals(3, group.rows.last().exitCode())
         assertEquals("思考摘要 · 执行 1 条命令", activitySummary(group.rows))
     }

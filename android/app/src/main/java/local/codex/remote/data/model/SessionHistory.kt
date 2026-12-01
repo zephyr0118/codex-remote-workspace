@@ -152,17 +152,28 @@ internal class SessionHistory(
 
     private suspend fun loadDescending(start: Cursor?, catchUp: Boolean) {
         var cursor = start
-        repeat(if (catchUp) 6 else 1) { pass ->
+        var chatMessagesLoaded = 0
+        val maxPasses = if (catchUp) 6 else 5
+        repeat(maxPasses) { pass ->
             val token = cursor?.token.orEmpty()
             val revision = timeline.revision()
             val response = itemPage(token, "desc")
             val nextToken = response.nextAfter(token)
-            val batch = timeline.mergeEntries(rows(response), cursor?.anchor.orEmpty(), revision)
+            val pageRows = rows(response)
+            chatMessagesLoaded += pageRows.count { entry ->
+                val type = Json.string(entry.optJSONObject("item"), "type")
+                type == "userMessage" || type == "agentMessage"
+            }
+            val batch = timeline.mergeEntries(pageRows, cursor?.anchor.orEmpty(), revision)
             val anchor = batch.oldest().ifEmpty { cursor?.anchor.orEmpty() }
             val next = nextToken.takeIf { it.isNotEmpty() }?.let { Cursor(it, anchor) }
             if (start == null && pass == 0) forward = Json.string(response, "backwardsCursor")
             if (!catchUp || (older == null && batch.overlap()) || (!batch.overlap() && next == null)) older = next
-            if (!catchUp) return
+            if (!catchUp) {
+                if (next == null || chatMessagesLoaded >= 1) return
+                cursor = next
+                return@repeat
+            }
             gap = if (batch.overlap()) null else next
             if (gap == null) return
             cursor = next

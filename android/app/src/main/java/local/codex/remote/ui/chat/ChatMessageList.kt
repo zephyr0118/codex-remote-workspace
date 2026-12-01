@@ -156,14 +156,45 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
     return result
 }
 
-internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<ConversationEntry> {
+internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: String = ""): List<ConversationEntry> {
     fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
-    val activities = rows.asSequence().filterNot { it.isChatMessage() }.groupBy(::groupKey)
-    val emitted = mutableSetOf<String>()
-    return rows.mapNotNull { row ->
-        if (row.isChatMessage()) ConversationEntry.Message(row)
-        else groupKey(row).takeIf(emitted::add)?.let { key -> ConversationEntry.Group(key, activities.getValue(key)) }
+    val finalReplyByTurn = hashMapOf<String, String>()
+    for (row in rows) {
+        val turn = row.turnId()
+        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage") {
+            finalReplyByTurn[turn] = row.id()
+        }
     }
+    fun isFoldedProcess(row: Timeline.RenderRow): Boolean {
+        if (!row.isChatMessage()) return true
+        if (row.type() != "agentMessage") return false
+        val turn = row.turnId()
+        if (turn.isEmpty() || turn == activeTurn) return false
+        if (row.questionFallback() || row.questions().isNotEmpty()) return false
+        val finalId = finalReplyByTurn[turn] ?: return false
+        return row.id() != finalId
+    }
+    val activities = rows.asSequence().filter(::isFoldedProcess).groupBy(::groupKey)
+    val emitted = mutableSetOf<String>()
+    val result = mutableListOf<ConversationEntry>()
+    for (row in rows) {
+        val key = groupKey(row)
+        if (isFoldedProcess(row)) {
+            val turn = row.turnId()
+            // For settled turns that have a final reply, defer emitting the group until right before the final reply
+            // so late reasoning/tool items never appear after the final answer (aligned with official Codex).
+            if (turn.isEmpty() || turn == activeTurn || finalReplyByTurn[turn] == null) {
+                if (emitted.add(key)) result += ConversationEntry.Group(key, activities.getValue(key))
+            }
+        } else {
+            val turn = row.turnId()
+            if (turn.isNotEmpty() && finalReplyByTurn[turn] == row.id() && activities.containsKey(key) && emitted.add(key)) {
+                result += ConversationEntry.Group(key, activities.getValue(key))
+            }
+            result += ConversationEntry.Message(row)
+        }
+    }
+    return result
 }
 
 private data class ReadingAnchor(val key: String, val scrollOffset: Int)
@@ -186,10 +217,10 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val entries = if (state.rows.size <= 64) remember(state.rows) { conversationEntries(state.rows) }
+    val entries = if (state.rows.size <= 64) remember(state.rows, state.activeTurn) { conversationEntries(state.rows, state.activeTurn) }
     else {
-        val prepared by produceState(emptyList<ConversationEntry>(), state.rows) {
-            value = withContext(Dispatchers.Default) { conversationEntries(state.rows) }
+        val prepared by produceState(emptyList<ConversationEntry>(), state.rows, state.activeTurn) {
+            value = withContext(Dispatchers.Default) { conversationEntries(state.rows, state.activeTurn) }
         }
         prepared
     }
@@ -420,7 +451,10 @@ fun ChatMessageList(
                         }
                     }
                 }
-                if (thinking) item("chat-thinking") {
+                val hasOngoingGroup = state.activeTurn.isNotEmpty() && entries.any {
+                    it is ConversationEntry.Group && it.rows.any { r -> r.turnId() == state.activeTurn && !r.settled() }
+                }
+                if (thinking && !hasOngoingGroup) item("chat-thinking") {
                     val reasoning = state.rows.lastOrNull { it.turnId() == state.activeTurn && it.type() == "reasoning" }
                     ThinkingStatus(checkNotNull(state.responseStartedAt), reasoning?.text().orEmpty())
                 }

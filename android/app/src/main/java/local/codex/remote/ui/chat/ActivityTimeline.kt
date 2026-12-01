@@ -66,7 +66,7 @@ internal fun stripAnsiCodes(text: String): String =
     if ('\u001B' in text) ansiEscapePattern.replace(text, "") else text
 
 private val chatItemTypes = setOf("agentMessage", "userMessage")
-private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan")
+private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan", "agentMessage")
 internal fun Timeline.RenderRow.isChatMessage(): Boolean = type() in chatItemTypes
 
 @Composable
@@ -132,9 +132,21 @@ internal fun TimelineActivityGroup(
 ) {
     val colors = CodexTheme.colors
     val haptic = LocalHapticFeedback.current
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
     val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
+    var expanded by rememberSaveable { mutableStateOf(ongoing) }
+    var userOverrodeOngoing by remember { mutableStateOf(false) }
+    var wasOngoing by remember { mutableStateOf(ongoing) }
+    LaunchedEffect(ongoing) {
+        if (ongoing && !userOverrodeOngoing) {
+            expanded = true
+        } else if (wasOngoing && !ongoing) {
+            // Turn just settled: automatically collapse process details so only the final reply stands out.
+            expanded = false
+            userOverrodeOngoing = false
+        }
+        wasOngoing = ongoing
+    }
+    LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
     val failure = rows.lastOrNull { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
     val liveCommand = if (ongoing) rows.lastOrNull { it.type() == "commandExecution" && !it.settled() } else null
     val current = liveCommand?.detail().orEmpty()
@@ -149,26 +161,57 @@ internal fun TimelineActivityGroup(
         }
     }
     val summary = remember(rows) { activitySummary(rows) }
-    Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = colors.surfaceBase,
-        border = BorderStroke(CodexSpacing.hairline, if (ongoing) colors.statusRunning.copy(alpha = .36f) else colors.borderSubtle)) {
+    val quietCollapsed = !ongoing && !expanded && failure == null
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = CodexShapes.card,
+        color = if (quietCollapsed) colors.bgCanvas else colors.surfaceBase,
+        border = if (quietCollapsed) null else BorderStroke(
+            CodexSpacing.hairline,
+            if (ongoing) colors.statusRunning.copy(alpha = .42f) else colors.borderSubtle,
+        ),
+    ) {
         Column(Modifier.animateContentSize()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
-                expanded = !expanded
-                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-            }.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
-                if (ongoing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.statusRunning)
-                else Icon(if (failure != null) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle, null,
-                    Modifier.size(18.dp), tint = if (failure != null) colors.diffDelText else colors.statusOnline)
+            Row(
+                Modifier.fillMaxWidth()
+                    .heightIn(min = if (quietCollapsed) 34.dp else 46.dp)
+                    .clickable(role = Role.Button) {
+                        expanded = !expanded
+                        if (ongoing) userOverrodeOngoing = true
+                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    }
+                    .padding(
+                        horizontal = if (quietCollapsed) 4.dp else CodexSpacing.compact,
+                        vertical = if (quietCollapsed) 4.dp else CodexSpacing.small,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (ongoing) {
+                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.statusRunning)
+                } else if (failure != null) {
+                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(17.dp), tint = colors.diffDelText)
+                } else if (!quietCollapsed) {
+                    Icon(Icons.Rounded.CheckCircle, null, Modifier.size(16.dp), tint = colors.statusOnline)
+                }
                 Column(Modifier.weight(1f)) {
                     val timing = elapsed?.let { "${it}s" } ?: reasoningTime?.let { "已思考 ${it.elapsedSeconds}s" }
-                    Text(listOfNotNull(summary, "有失败步骤".takeIf { failure != null }, timing).joinToString(" · "), style = CodexTypography.captionMeta,
-                        color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        listOfNotNull(summary, "有失败步骤".takeIf { failure != null }, timing).joinToString(" · "),
+                        style = CodexTypography.captionMeta,
+                        color = if (quietCollapsed) colors.textSecondary else colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (current.isNotEmpty()) Text(current, style = CodexTypography.codeBlock, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                    if (expanded) "收起执行过程" else "展开执行过程", Modifier.size(20.dp), tint = colors.textSecondary)
+                Icon(
+                    if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    if (expanded) "收起执行过程" else "展开执行过程",
+                    Modifier.size(18.dp),
+                    tint = colors.textTertiary,
+                )
             }
             if (failure != null) {
                 TextButton(onClick = { actions.onOpenFailedActivity(failure.id()) },
@@ -211,7 +254,7 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
         }
         if (row.detail().isNotBlank()) Text(row.detail(), style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.bodyDefault,
             color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
-        if ((type == "reasoning" || type == "plan") && row.text().isNotBlank()) MarkdownRenderer(row.text())
+        if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) MarkdownRenderer(row.text())
         else if (expanded && row.text().isNotBlank()) {
             val cleaned = remember(row.text()) { stripAnsiCodes(row.text()) }
             if (type == "commandExecution" && active) LiveCommandOutput(cleaned)
