@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,7 +26,6 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -41,6 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.Timeline
@@ -62,6 +65,7 @@ fun ChatQueueSheet(
     onMove: (String, Int) -> Unit,
     onDelete: (String) -> Unit,
     onStart: (String) -> Unit,
+    onSteer: () -> Unit,
 ) {
     val queue = state.queue
     val colors = CodexTheme.colors
@@ -81,7 +85,16 @@ fun ChatQueueSheet(
             TextButton(onClick = onRefresh, enabled = canAct) { Text("刷新") }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
+        val feedback = if (queue.actionInProgress != null) "正在等待电脑确认队列操作" else queue.confirmation
+        if (feedback.isNotBlank() && queue.error.isBlank()) {
+            Text(feedback,
+                modifier = Modifier.padding(vertical = CodexSpacing.grid).semantics { liveRegion = LiveRegionMode.Polite },
+                style = CodexTypography.captionMeta, color = colors.textSecondary)
+        }
         ChatSheetError(queue.error)
+        if (state.activeTurn.isNotEmpty() && "turn/steer" in state.methods) {
+            TextButton(onClick = onSteer) { Text("去输入框插队") }
+        }
         if (!queue.complete && queue.items.isNotEmpty()) {
             Text(
                 "完整读取队列后可调整顺序。", style = CodexTypography.captionMeta, color = colors.textSecondary,
@@ -150,8 +163,10 @@ private fun QueuedMessageCard(
         border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
     ) {
         Column(Modifier.padding(start = CodexSpacing.compact, end = CodexSpacing.small, bottom = CodexSpacing.small)) {
+            val expandLabel = if (expanded) "收起队列操作" else "展开队列操作"
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = expandLabel, onClick = onExpand),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
             ) {
                 Column(Modifier.weight(1f).padding(top = CodexSpacing.small)) {
@@ -163,13 +178,11 @@ private fun QueuedMessageCard(
                         Text(item.attachmentCount.toString() + " 个附件", color = colors.textSecondary, style = CodexTypography.captionMeta)
                     }
                 }
-                IconButton(onClick = onExpand) {
-                    Icon(
-                        if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        if (expanded) "收起队列操作" else "展开队列操作",
-                        Modifier.size(21.dp), tint = colors.textSecondary,
-                    )
-                }
+                Icon(
+                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    expandLabel, Modifier.padding(horizontal = CodexSpacing.compact).size(21.dp),
+                    tint = colors.textSecondary,
+                )
             }
             AnimatedVisibility(expanded) {
                 Column(Modifier.fillMaxWidth().padding(top = CodexSpacing.grid, end = CodexSpacing.grid)) {

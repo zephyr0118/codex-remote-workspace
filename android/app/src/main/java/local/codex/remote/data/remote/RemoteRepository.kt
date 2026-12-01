@@ -41,8 +41,8 @@ data class RemoteCapabilities(val methods: Set<String> = emptySet(), val feature
 
 data class OperationReceipt(val operationId: String, val result: JSONObject)
 
-private val recordedMethods = setOf("turn/start", "turn/steer", "turn/interrupt", "remote/queue",
-    "thread/queue/add", "thread/queue/update", "thread/queue/remove", "thread/queue/removeAll", "thread/queue/moveToFront",
+internal val recordedMethods = setOf("turn/start", "turn/steer", "turn/interrupt", "remote/queue",
+    "thread/queue/add", "thread/queue/update", "thread/queue/delete", "thread/queue/reorder", "thread/queue/start",
     "thread/start", "thread/archive", "thread/unarchive", "thread/fork", "thread/revert", "thread/name/set",
     "thread/metadata/update", "thread/section/move", "thread/goal/set", "thread/goal/clear", "thread/compact/start",
     "remote/project/create", "remote/workspace/project/create", "remote/pending/respond", "remote/thread/pin", "review/start")

@@ -11,6 +11,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteRepositoryTest {
+    @Test fun confirmedQueueMutationsUseTheSameReceiptPathAsSending() {
+        val queueWrites = listOf("thread/queue/add", "thread/queue/update", "thread/queue/delete",
+            "thread/queue/reorder", "thread/queue/start")
+        assertTrue(queueWrites.all(recordedMethods::contains))
+        assertFalse("thread/queue/list" in recordedMethods)
+    }
+
     @Test fun writeReplyCanSettleDuringRefreshOnlyInTheOriginalPeerScope() {
         val scope = PeerScope("desktop-a", "epoch-a", 3)
         assertTrue(acceptsRemoteReply(scope, scope, ready = false, recordedWrite = true))

@@ -135,6 +135,7 @@ data class QueueUiState(
     val loading: Boolean = false,
     val actionInProgress: String? = null,
     val error: String = "",
+    val confirmation: String = "",
 )
 
 data class OutputUiState(

@@ -365,6 +365,80 @@ class WorkspaceUiTest {
         capture("steer-accepted-visible")
     }
 
+    @Test fun queueMutationsRecoverTheirLostReceipts() = withRenderingFixture {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("queueReceiptFixture") == "true")
+        val baseline = args.getString("queueReceiptBaseline") == "true"
+        enterFixturePrompt("preview-format-viewport")
+        await("停止当前执行")
+        writeFixturePrompt("queue-first-qa")
+        tap("排队")
+        await("待发 1")
+        writeFixturePrompt("queue-urgent-qa")
+        tap("排队")
+        await("待发 2")
+        writeFixturePrompt("preview-format-steer")
+        tap("待发 2")
+        await("待发送队列")
+        await("2 条待发送消息")
+
+        val second = awaitNode("第二条排队消息") { it.isVisibleToUser && matches(it, "queue-urgent-qa", true) }
+        val expand = generateSequence(second) { it.parent }
+            .firstNotNullOfOrNull { node -> find(node) { it.isVisibleToUser && matches(it, "展开队列操作", true) } }
+            ?: throw AssertionError("无法展开第二条排队消息")
+        val action = generateSequence(expand) { it.parent }.firstOrNull { it.isClickable }
+        if (action?.performAction(AccessibilityNodeInfo.ACTION_CLICK) != true) tapNode(expand)
+        awaitNode("调序按钮可用") { it.isVisibleToUser && it.isEnabled && matches(it, "移到队首", true) }
+        tap("移到队首")
+        if (baseline) {
+            await("电脑回复超时", exact = false)
+            capture("queue-reorder-before")
+            return@withRenderingFixture
+        }
+        await("正在等待电脑确认队列操作")
+        capture("queue-reorder-waiting")
+        await("已更新发送顺序")
+        capture("queue-reorder-confirmed")
+        tap("移除")
+        await("从待发送队列移除此消息？")
+        tap("移除")
+        await("已从队列移除")
+        await("1 条待发送消息")
+        await("queue-first-qa")
+        capture("queue-remove-confirmed")
+        tap("去输入框插队")
+        awaitNode("返回原草稿") { it.isEditable && it.isVisibleToUser && matches(it, "preview-format-steer", false) }
+        tap("插队")
+        awaitNode("插队消息已发给当前轮") {
+            it.isVisibleToUser && !it.isEditable && matches(it, "preview-format-steer", true)
+        }
+        capture("queue-return-to-steer")
+    }
+
+    @Test fun stoppedQueueCanSendWithALostReceipt() = withRenderingFixture {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("queueReceiptFixture") == "true")
+        enterFixturePrompt("preview-format-stop")
+        await("停止当前执行")
+        writeFixturePrompt("queue-start-qa")
+        tap("排队")
+        await("待发 1")
+        tap("停止当前执行")
+        await("停止这一轮")
+        tap("停止")
+        await("已停止", exact = false)
+        tap("待发 1")
+        await("待发送队列")
+        tap("展开队列操作")
+        awaitNode("待发消息可现在发送") { it.isVisibleToUser && it.isEnabled && matches(it, "现在发送", true) }
+        tap("现在发送")
+        await("电脑已接收发送请求")
+        await("尚无待发送消息")
+        capture("queue-start-confirmed")
+        runInput("input keyevent KEYCODE_BACK")
+        await("queue-start-qa")
+        await("USB 预览已连通", exact = false)
+    }
+
     @Test fun completedResultStaysUnreadUntilConversationIsRead() = withRenderingFixture {
         enterFixturePrompt("preview-format-whitespace")
         await("停止当前执行")

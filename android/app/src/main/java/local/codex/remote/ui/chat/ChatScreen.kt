@@ -453,7 +453,11 @@ internal fun ChatScreen(
             closeSheet()
         }
         ChatOverlay.Queue -> ChatQueueSheet(state, ::closeSheet, viewModel::refreshQueue,
-            viewModel::updateQueue, viewModel::moveQueue, viewModel::deleteQueue, viewModel::startQueue)
+            viewModel::updateQueue, viewModel::moveQueue, viewModel::deleteQueue, viewModel::startQueue) {
+            closeSheet()
+            viewModel.selectTab(SessionTab.CONVERSATION)
+            focusComposer = true
+        }
         ChatOverlay.Pending -> PendingRequestsSheet(state.pending, ::closeSheet) { id -> openSheet(ChatOverlay.Approval(id)) }
         is ChatOverlay.Approval -> state.pending.firstOrNull { it.id == current.id }?.let { request ->
             ApprovalSheet(request, state.ready, onDismiss = { viewModel.clearActionError(); closeSheet() },

@@ -858,12 +858,29 @@ class ChatViewModel(
         args.put("threadId", threadId)
         if (method != "thread/queue/reorder") args.put("queuedSubmissionId", id)
         val requestGeneration = generation
-        mutableState.update { it.copy(queue = it.queue.copy(actionInProgress = id, error = "")) }
+        mutableState.update { it.copy(queue = it.queue.copy(actionInProgress = id, error = "", confirmation = "")) }
         queueActionJob = viewModelScope.launch {
             try {
-                repository.call(method, args)
-                if (requestGeneration == generation) refreshQueue()
+                val receipt = repository.recordedCall(method, args)
+                if (requestGeneration != generation) return@launch
+                val confirmation = when (method) {
+                    "thread/queue/delete" -> if (receipt.result.optBoolean("deleted", true)) "已从队列移除" else "这条消息已不在队列中"
+                    "thread/queue/reorder" -> "已更新发送顺序"
+                    "thread/queue/start" -> "电脑已接收发送请求"
+                    else -> "已保存队列编辑"
+                }
+                mutableState.update { state ->
+                    state.copy(queue = state.queue.copy(confirmation = confirmation),
+                        uncertainOperationId = state.uncertainOperationId?.takeUnless { it == receipt.operationId })
+                }
+                refreshQueue()
             } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: OutcomeUnknown) {
+                if (requestGeneration == generation) {
+                    showUncertainOperation(failure)
+                    mutableState.update { it.copy(queue = it.queue.copy(error = failure.message.orEmpty())) }
+                }
+            }
             catch (failure: Exception) {
                 if (requestGeneration == generation) mutableState.update { it.copy(queue = it.queue.copy(error = failure.message.orEmpty())) }
             } finally {

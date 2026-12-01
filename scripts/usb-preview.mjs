@@ -240,8 +240,10 @@ stream_max_retries = 0
   delete env.OPENAI_API_KEY;
   if (process.argv.includes("--trace")) env.CODEX_REMOTE_PREVIEW_TRACE = "1";
   const dropUploadReceipt = process.argv.includes("--drop-upload-ack");
+  const dropQueueReceipt = process.argv.includes("--drop-queue-ack");
   if (dropUploadReceipt) env.CODEX_REMOTE_PREVIEW_DROP_UPLOAD_ACK = "1";
-  const faultArguments = process.argv.includes("--v3-drop-first-ack") || dropUploadReceipt
+  if (dropQueueReceipt) env.CODEX_REMOTE_PREVIEW_DROP_QUEUE_ACK = "1";
+  const faultArguments = process.argv.includes("--v3-drop-first-ack") || dropUploadReceipt || dropQueueReceipt
     ? ["--import", new URL("../tests/drop-preview-receipt.mjs", import.meta.url).href] : [];
   bridge = spawn(process.execPath, [...faultArguments, join(root, "desktop", "bridge.mjs"), "app-server"], {
     env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
