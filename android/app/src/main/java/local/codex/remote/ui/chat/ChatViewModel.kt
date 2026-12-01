@@ -321,6 +321,7 @@ class ChatViewModel(
 
     fun refresh() { loadHistory(earlier = false) }
     fun loadEarlier() { loadHistory(earlier = true) }
+    fun loadEarlierForSearch() { loadHistory(earlier = true, batches = 4) }
 
     fun refreshAfterRevert() {
         resetTimeline()
@@ -529,7 +530,7 @@ class ChatViewModel(
         }
     }
 
-    private fun loadHistory(earlier: Boolean) {
+    private fun loadHistory(earlier: Boolean, batches: Int = 1) {
         if (!cacheReady || !repository.synchronization.value.ready || earlier && !history.canLoadEarlier) return
         if (historyJob?.isActive == true) {
             if (!earlier) refreshAgain = true
@@ -540,13 +541,16 @@ class ChatViewModel(
         historyJob = viewModelScope.launch {
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
-                if (earlier) history.loadEarlier() else history.refresh()
-                if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
-                if (!earlier) {
-                    verifiedHistoryScope = requestScope
-                    mutableState.update { it.copy(ready = true) }
+                repeat(batches) {
+                    if (earlier && !history.canLoadEarlier) return@repeat
+                    if (earlier) history.loadEarlier() else history.refresh()
+                    if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
+                    if (!earlier) {
+                        verifiedHistoryScope = requestScope
+                        mutableState.update { it.copy(ready = true) }
+                    }
+                    publishTimeline(loaded = true)
                 }
-                publishTimeline(loaded = true)
                 snapshotToMemoryCache()
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }

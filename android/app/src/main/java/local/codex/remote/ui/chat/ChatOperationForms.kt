@@ -42,29 +42,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import local.codex.remote.SessionThreadActions
 import local.codex.remote.ThreadDestination
-import local.codex.remote.Timeline
 import local.codex.remote.data.model.MediaPreviewUiState
 import local.codex.remote.data.model.OutputUiState
 import local.codex.remote.data.model.PendingRequestKind
@@ -202,39 +195,6 @@ internal fun ChatReviewDialog(onDismiss: () -> Unit, onSubmit: (String, String) 
         confirmButton = { TextButton(enabled = valid, onClick = { onSubmit(kind, reference.trim()) }) { Text("开始审查") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
-}
-
-@Composable
-internal fun LoadedChatSearchSheet(rows: List<Timeline.RenderRow>, onDismiss: () -> Unit, onOpen: (Timeline.RenderRow) -> Unit) {
-    var query by remember { mutableStateOf("") }
-    val focus = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val matches by produceState(emptyList<Timeline.RenderRow>(), query, rows) {
-        val term = query.trim()
-        value = if (term.isEmpty()) emptyList() else withContext(Dispatchers.Default) {
-            rows.asSequence().filter { it.text().contains(term, ignoreCase = true) || it.title().contains(term, ignoreCase = true) }
-                .take(80).toList()
-        }
-    }
-    ChatSheet("查找已载入的会话内容", onDismiss) {
-        OutlinedTextField(query, { query = it.take(500) }, modifier = Modifier.fillMaxWidth().focusRequester(focus),
-            label = { Text("输入关键词") }, singleLine = true, shape = CodexShapes.field)
-        LaunchedEffect(focus) {
-            androidx.compose.runtime.withFrameNanos { }
-            focus.requestFocus()
-            keyboard?.show()
-        }
-        if (query.isNotBlank() && matches.isEmpty()) Text("未找到匹配内容", color = CodexTheme.colors.textSecondary)
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-            items(matches, key = { it.id() }) { match ->
-                val text = match.text()
-                val hit = text.indexOf(query.trim(), ignoreCase = true).coerceAtLeast(0)
-                val start = (hit - 32).coerceAtLeast(0)
-                val snippet = (if (start > 0) "…" else "") + text.drop(start).take(130)
-                SheetButton(snippet.ifBlank { match.title() }) { keyboard?.hide(); onOpen(match) }
-            }
-        }
-    }
 }
 
 @Composable

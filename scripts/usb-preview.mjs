@@ -18,7 +18,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const adb = process.env.CODEX_PREVIEW_ADB || "adb.exe";
 const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
 const emulatorLan = process.argv.includes("--emulator-lan");
-const chatShowcase = process.argv.includes("--chat-showcase");
+const historyShowcase = process.argv.includes("--history-showcase");
+const chatShowcase = historyShowcase || process.argv.includes("--chat-showcase");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
 }
@@ -106,7 +107,8 @@ async function respond(req, res) {
   const renderFixture = chatShowcase ? mobileChatFixture(prompt) : undefined;
   const speedProbe = chatShowcase && prompt === "preview-speed";
   const patchSaved = patchApplied && (await readFile(join(sandboxProject, "src", "Demo.kt"), "utf8")).includes('"modern"');
-  const chunks = renderFixture?.chunks ?? (longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
+  const historyIndex = historyShowcase ? /^history-qa-(\d{3})$/u.exec(prompt)?.[1] : undefined;
+  const chunks = renderFixture?.chunks ?? (historyIndex ? [`合成历史回复 QA-HISTORY-${historyIndex}。用于验证跨页查找和定位。`] : longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
     "检查 `src/Demo.kt:1` 的文件变更。\n\n",
     "补丁验收完成。",
   ] : ["示例补丁未写入，请检查测试环境的工作区权限。"]) : speedProbe ? [
@@ -120,7 +122,7 @@ async function respond(req, res) {
   send("response.created", { response });
   send("response.output_item.added", { output_index: 0, item });
   send("response.content_part.added", { output_index: 0, content_index: 0, item_id: item.id, part: content });
-  const interval = renderFixture?.intervalMs ?? (longReply ? 24 : 250);
+  const interval = renderFixture?.intervalMs ?? (historyIndex ? 1 : longReply ? 24 : 250);
   const timers = chunks.map((delta, index) => setTimeout(() =>
     send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: item.id, delta }),
     interval * (index + 1)));
@@ -136,7 +138,7 @@ async function respond(req, res) {
         usage: { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0,
           output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 0 } },
     }));
-  }, interval * (chunks.length + 1) + 100));
+  }, interval * (chunks.length + 1) + (historyIndex ? 0 : 100)));
   res.on("close", () => timers.forEach(clearTimeout));
 }
 
@@ -241,10 +243,12 @@ stream_max_retries = 0
   nativeLines = createInterface({ input: bridge.stdout });
   let ordinal = 0;
   const pending = new Map();
+  let onTurnCompleted = () => {};
   nativeLines.on("line", (line) => {
     try {
       const frame = JSON.parse(line);
       pending.get(frame.id)?.(frame);
+      if (frame.method === "turn/completed") onTurnCompleted(frame.params);
     } catch {}
   });
   const native = (method, params) => new Promise((resolve, reject) => {
@@ -264,7 +268,21 @@ stream_max_retries = 0
   });
   const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject,
     ...(chatShowcase ? { sandbox: "workspace-write", approvalPolicy: "never" } : {}) });
-  await native("turn/start", { threadId: thread.id, input: [{ type: "text", text: "检查 USB 预览连接" }] });
+  if (historyShowcase) {
+    for (let index = 1; index <= 220; index++) {
+      const completed = new Promise((resolve) => {
+        onTurnCompleted = ({ threadId, turn }) => { if (threadId === thread.id) resolve(turn); };
+      });
+      const text = `history-qa-${String(index).padStart(3, "0")}`;
+      await native("turn/start", { threadId: thread.id, input: [{ type: "text", text }] });
+      const turn = await Promise.race([completed, delay(12_000, undefined, { ref: false })]);
+      if (turn?.status !== "completed") throw new Error(`合成会话第 ${index} 轮未完成`);
+      if (index % 50 === 0) console.log(`已生成 ${index} 轮本地测试消息`);
+    }
+    await native("thread/name/set", { threadId: thread.id, name: "历史查找 · 220 轮" });
+  } else {
+    await native("turn/start", { threadId: thread.id, input: [{ type: "text", text: "检查 USB 预览连接" }] });
+  }
   if (!emulatorLan) {
     execFileSync(adb, ["reverse", "--no-rebind", `tcp:${port}`, `tcp:${port}`], { stdio: "inherit" });
     reversed = true;

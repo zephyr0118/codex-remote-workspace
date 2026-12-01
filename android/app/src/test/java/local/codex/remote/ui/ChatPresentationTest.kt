@@ -12,6 +12,7 @@ import local.codex.remote.ui.chat.ReplyMarkdownCache
 import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
+import local.codex.remote.ui.chat.findChatHistory
 import local.codex.remote.ui.chat.shouldDisplayDateMarker
 import local.codex.remote.data.model.parseDiff
 import local.codex.remote.data.model.changedWords
@@ -35,6 +36,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatPresentationTest {
+    @Test fun `conversation search keeps all matches in reverse order and skips hidden directives`() = runBlocking {
+        val timeline = Timeline()
+        repeat(100) { index ->
+            timeline.accept("item/completed", Json.of("turnId", "turn-$index", "item", Json.of(
+                "type", "agentMessage", "id", "row-$index", "text", "第 ${index + 1} 轮：测试 WORKSPACE。\n::secret{only-hidden}",
+            )))
+        }
+        val rows = timeline.view().rows()
+        val matches = findChatHistory(rows, "workspace")
+        assertEquals(100, matches.size)
+        assertEquals("row-99", matches.first().row.id())
+        assertEquals("row-0", matches.last().row.id())
+        assertEquals("WORKSPACE", matches.first().snippet.substring(matches.first().match))
+        assertTrue(findChatHistory(rows, "only-hidden").isEmpty())
+    }
+
+    @Test fun `search snippets keep complete emoji at the snippet boundaries`() = runBlocking {
+        val timeline = Timeline()
+        val text = "x".repeat(30) + "🙂" + "甲".repeat(23) + "目标" + "乙".repeat(112) + "🙂结尾"
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+            Json.of("type", "agentMessage", "id", "reply", "text", text)))
+        val hit = findChatHistory(timeline.view().rows(), "目标").single()
+        assertTrue(hit.snippet.startsWith("…🙂"))
+        assertTrue(hit.snippet.endsWith("…"))
+        assertEquals("目标", hit.snippet.substring(hit.match))
+        assertFalse('\uFFFD' in hit.snippet)
+    }
+
     @Test fun `streaming freezes complete blocks and shows an open code fence as a card`() {
         val parser = StreamingMarkdownDocument()
         val prefix = "构建日志\n\n```kotlin\nval n = 2"

@@ -469,7 +469,8 @@ internal fun ChatScreen(
                     closeSheet()
                 })
         }
-        ChatOverlay.Search -> LoadedChatSearchSheet(state.rows, ::closeSheet) { row ->
+        ChatOverlay.Search -> ChatHistorySearchSheet(state.rows, state.history, state.ready,
+            viewModel::loadEarlierForSearch, ::closeSheet) { row ->
             closeSheet()
             revealRow = row.id()
             val fromConversation = row.type() in setOf("userMessage", "agentMessage")

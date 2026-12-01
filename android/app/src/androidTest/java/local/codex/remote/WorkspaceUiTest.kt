@@ -331,6 +331,59 @@ class WorkspaceUiTest {
         await("TABLE-QA-END", exact = false)
     }
 
+    @Test fun searchLoadsOlderPagesAndOpensMatchingReply() {
+        val args = InstrumentationRegistry.getArguments()
+        val index = args.getString("historySearchTarget").orEmpty()
+        assumeTrue(args.getString("fixtureProfile") == "10.0.2.2" && index in setOf("193", "160"))
+        val baseline = args.getString("historySearchBaseline") == "true"
+        ActivityScenario.launch(MainActivity::class.java).use {
+            try {
+                tap("历史查找 · 220 轮")
+                await("QA-HISTORY-220", exact = false)
+                tap("会话操作")
+                tap("查找会话内容")
+                if (baseline) await("查找已载入的会话内容")
+                val editor = awaitNode("关键词输入框") { it.isEditable && it.isVisibleToUser }
+                replaceEditorText(editor, "qa-history-$index")
+                if (baseline) {
+                    await("未找到匹配内容")
+                    assertTrue(findNow("查找更早") == null)
+                    capture("history-search-before")
+                    return@use
+                }
+                await("已载入的消息中无匹配")
+                var result: AccessibilityNodeInfo? = null
+                for (batch in 1..3) {
+                    val started = SystemClock.elapsedRealtime()
+                    tap("查找更早")
+                    try {
+                        result = awaitNode("较早回复", timeoutMs = 5_000L) {
+                            it.isVisibleToUser && !it.isEditable && matches(it, "合成历史回复 QA-HISTORY-$index", false)
+                        }
+                        android.util.Log.i("CodexHistoryQa",
+                            "history-$index-batches=$batch final-batch-to-result-ms=${SystemClock.elapsedRealtime() - started}")
+                        break
+                    } catch (failure: AssertionError) {
+                        if (batch == 3 || findNow("查找更早")?.isEnabled != true) throw failure
+                    }
+                }
+                await("找到 1 条消息")
+                capture("history-search-result")
+                tapNode(checkNotNull(result))
+                await("会话操作")
+                awaitNode("原对话中的较早回复") {
+                    it.isVisibleToUser && matches(it, "合成历史回复 QA-HISTORY-$index", false)
+                }
+                capture("history-search-jump")
+                tap("回到最新")
+                await("QA-HISTORY-220", exact = false)
+            } catch (failure: AssertionError) {
+                capture("history-search-failure")
+                throw failure
+            }
+        }
+    }
+
     @Test fun selectExplicitLocalPairingFixture() {
         val file = InstrumentationRegistry.getArguments().getString("pairFixtureFile").orEmpty()
         assumeTrue(file == "codex-local-format-qa.json")
