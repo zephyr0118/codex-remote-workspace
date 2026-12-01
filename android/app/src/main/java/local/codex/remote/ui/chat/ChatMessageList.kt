@@ -5,10 +5,8 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
-import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -144,17 +142,17 @@ internal sealed interface ConversationEntry {
 
 // Prompt/directive sanitization unified in MessageProjector.kt
 
-internal data class TurnOutlineEntry(val index: Int, val listItemIndex: Int, val preview: String)
+internal data class TurnOutlineEntry(val index: Int, val messageKey: String, val preview: String)
 
 internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutlineEntry> {
     val result = mutableListOf<TurnOutlineEntry>()
     var turnNumber = 0
-    entries.forEachIndexed { idx, entry ->
+    entries.forEach { entry ->
         if (entry is ConversationEntry.Message && entry.row.type() == "userMessage") {
             val preview = cleanUserPromptText(entry.row.text()).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
                 ?.take(72) ?: "图片 / 附件消息"
             turnNumber += 1
-            result += TurnOutlineEntry(turnNumber, idx, preview)
+            result += TurnOutlineEntry(turnNumber, entry.key, preview)
         }
     }
     return result
@@ -204,8 +202,6 @@ internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: Str
     return result
 }
 
-private data class ReadingAnchor(val key: String, val scrollOffset: Int)
-
 private data class QuestionKey(val item: String, val index: Int, val title: String)
 private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
     val key: QuestionKey get() = QuestionKey(item, question.index(), question.title())
@@ -225,33 +221,28 @@ fun ChatMessageList(
 ) {
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
-    val entries = if (state.rows.size <= 64) remember(state.rows, state.activeTurn) { conversationEntries(state.rows, state.activeTurn) }
-    else {
-        val prepared by produceState(emptyList<ConversationEntry>(), state.rows, state.activeTurn) {
-            value = withContext(Dispatchers.Default) { conversationEntries(state.rows, state.activeTurn) }
-        }
-        prepared
+    val entries by produceState(emptyList<ConversationEntry>(), state.rows, state.activeTurn) {
+        // Keep the current projection when history grows past the background-work threshold.
+        value = if (state.rows.size <= 64) conversationEntries(state.rows, state.activeTurn)
+        else withContext(Dispatchers.Default) { conversationEntries(state.rows, state.activeTurn) }
     }
     val markdown = remember(state.threadId, state.connection.profileId) { ReplyMarkdownCache() }
     val thumbnails = remember(state.threadId, state.connection.profileId) { MessageThumbnails() }
     val documents = markdown.documents
-    val listItems = if (entries.size <= 64) remember(entries, state.activeTurn, documents) {
-        conversationListItems(entries, state.activeTurn, documents)
-    } else {
-        val prepared by produceState(emptyList<ConversationListItem>(), entries, state.activeTurn, documents) {
-            value = withContext(Dispatchers.Default) { conversationListItems(entries, state.activeTurn, documents) }
-        }
-        prepared
+    val listItems by produceState(emptyList<ConversationListItem>(), entries, state.activeTurn, documents) {
+        val projectedEntries = entries
+        val project = { conversationListItems(projectedEntries, state.activeTurn, documents) }
+        value = if (projectedEntries.size <= 64) project() else withContext(Dispatchers.Default) { project() }
     }
     val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
         state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
     })
     val markdownRequests by rememberUpdatedState(remember(state.rows, runningReplies, documents) {
         state.rows.mapNotNull { row ->
-            val cleanedText = stripInternalDirectives(row.text())
             val loaded = documents[row.id()]
-            if ((loaded != null || row.id() in runningReplies) && loaded?.source != cleanedText)
-                MarkdownRequest(row.id(), cleanedText) else null
+            if (loaded == null && row.id() !in runningReplies) return@mapNotNull null
+            val cleanedText = stripInternalDirectives(row.text())
+            if (loaded?.source != cleanedText) MarkdownRequest(row.id(), cleanedText) else null
         }
     })
     suspend fun prepareReply(request: MarkdownRequest) {
@@ -286,8 +277,6 @@ fun ChatMessageList(
     val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
     var seenReply by rememberSaveable(state.threadId) { mutableStateOf(replyMark) }
     var jumpRequested by remember { mutableStateOf(false) }
-    var readingAnchor by remember { mutableStateOf<ReadingAnchor?>(null) }
-    var observedHistoryLoad by remember { mutableStateOf(false) }
     var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
     val tailRevision by rememberUpdatedState(Triple(listItems.size + historyOffset + if (turnOutcome == null) 0 else 1,
@@ -313,9 +302,7 @@ fun ChatMessageList(
 
     fun loadEarlier() {
         following = false
-        observedHistoryLoad = false
-        readingAnchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "chat-history" }
-            ?.let { ReadingAnchor(it.key as String, -it.offset) }
+        // Stable list keys preserve the current item even if the user scrolls during the fetch.
         actions.onLoadEarlier()
     }
 
@@ -369,19 +356,9 @@ fun ChatMessageList(
     }
     LaunchedEffect(jumpRequested) {
         if (jumpRequested) {
-            val tail = list.layoutInfo.totalItemsCount - 1
-            if (tail >= 0) list.animateScrollToItem(tail)
-            following = true
+            list.moveToEnd()
+            if (jumpRequested) following = true
             jumpRequested = false
-        }
-    }
-    LaunchedEffect(state.history.loading, listItems.size, historyOffset) {
-        val anchor = readingAnchor ?: return@LaunchedEffect
-        if (state.history.loading) observedHistoryLoad = true
-        if (!state.history.loading && observedHistoryLoad) {
-            readingAnchor = null
-            val index = listItems.indexOfFirst { it.key == anchor.key }
-            if (index >= 0) list.requestScrollToItem(index + historyOffset, anchor.scrollOffset)
         }
     }
     LaunchedEffect(state.history.loading, pulledToRefresh) {
@@ -512,44 +489,22 @@ fun ChatMessageList(
                 }
             }
         }
-        val turnOutline = remember(entries) { extractTurnOutline(entries) }
         var showOutline by remember { mutableStateOf(false) }
-        var jumpToEntry by remember { mutableStateOf<Int?>(null) }
-        LaunchedEffect(jumpToEntry, listItems, historyOffset) {
-            val targetEntryIndex = jumpToEntry ?: return@LaunchedEffect
-            val targetEntry = entries.getOrNull(targetEntryIndex)
-            val targetKey = (targetEntry as? ConversationEntry.Message)?.row?.id()
-            val targetListIdx = if (targetKey != null) {
-                listItems.indexOfFirst { it is ConversationListItem.Original && (it.entry as? ConversationEntry.Message)?.row?.id() == targetKey }
-            } else -1
-            if (targetListIdx >= 0) {
-                following = false
-                list.animateScrollToItem(targetListIdx + historyOffset)
-            }
-            jumpToEntry = null
+        val hasOutline = remember(entries) {
+            entries.asSequence().filterIsInstance<ConversationEntry.Message>()
+                .filter { it.row.type() == "userMessage" }.take(3).count() == 3
         }
         val hasUnreadReply = seenReply != replyMark
-        var pillsDimmed by remember { mutableStateOf(false) }
-        LaunchedEffect(list.isScrollInProgress, hasUnreadReply, following, nearEnd) {
-            if (list.isScrollInProgress || hasUnreadReply || following || nearEnd) {
-                pillsDimmed = false
-            } else {
-                delay(2_600L)
-                pillsDimmed = true
-            }
-        }
-        val pillsAlpha by animateFloatAsState(if (pillsDimmed) 0.42f else 0.96f, label = "floating-pills-alpha")
         if (!following && !nearEnd && entries.isNotEmpty()) {
             Row(
                 modifier = Modifier.align(Alignment.BottomEnd)
-                    .padding(end = CodexSpacing.pageHorizontal, bottom = CodexSpacing.small)
-                    .alpha(pillsAlpha),
+                    .padding(end = CodexSpacing.pageHorizontal, bottom = CodexSpacing.small),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (turnOutline.size >= 3) {
+                if (hasOutline) {
                     Surface(
-                        onClick = { pillsDimmed = false; showOutline = true },
+                        onClick = { showOutline = true },
                         color = colors.surfaceBase,
                         contentColor = colors.textPrimary,
                         shape = CodexShapes.pill,
@@ -557,25 +512,25 @@ fun ChatMessageList(
                         border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                     ) {
                         Row(
-                            Modifier.heightIn(min = 34.dp).padding(horizontal = CodexSpacing.small),
+                            Modifier.heightIn(min = 48.dp).padding(horizontal = CodexSpacing.compact),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(15.dp))
-                            Text("目录 ${turnOutline.size}", style = CodexTypography.captionMeta)
+                            Text("对话目录", style = CodexTypography.captionMeta)
                         }
                     }
                 }
                 Surface(
                     onClick = { jumpRequested = true },
-                    color = colors.surfaceBase,
+                    color = if (hasUnreadReply) colors.accentSoftBg else colors.surfaceBase,
                     contentColor = colors.accentPrimary,
                     shape = CodexShapes.pill,
                     shadowElevation = 2.dp,
                     border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                 ) {
                     Row(
-                        Modifier.heightIn(min = 34.dp).padding(horizontal = CodexSpacing.small),
+                        Modifier.heightIn(min = 48.dp).padding(horizontal = CodexSpacing.compact),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                     ) {
@@ -585,7 +540,8 @@ fun ChatMessageList(
                 }
             }
         }
-        if (showOutline && turnOutline.isNotEmpty()) {
+        if (showOutline) {
+            val turnOutline = remember(entries) { extractTurnOutline(entries) }
             ModalBottomSheet(
                 onDismissRequest = { showOutline = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -595,17 +551,21 @@ fun ChatMessageList(
                     Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
                     verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
                 ) {
-                    Text("对话轮次目录（${turnOutline.size} 轮）", style = CodexTypography.screenTitle, color = colors.textPrimary)
+                    Text("对话目录", style = CodexTypography.screenTitle, color = colors.textPrimary)
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
                         verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                         contentPadding = PaddingValues(bottom = CodexSpacing.large),
                     ) {
-                        items(turnOutline.asReversed(), key = { it.index }) { item ->
+                        items(turnOutline.asReversed(), key = { it.messageKey }) { item ->
                             Surface(
                                 onClick = {
                                     showOutline = false
-                                    jumpToEntry = item.listItemIndex
+                                    val position = listItems.indexOfFirst { it.key == item.messageKey }
+                                    if (position >= 0) {
+                                        following = false
+                                        list.requestScrollToItem(position + historyOffset)
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = CodexShapes.card,

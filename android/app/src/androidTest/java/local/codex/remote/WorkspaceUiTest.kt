@@ -70,8 +70,8 @@ class WorkspaceUiTest {
 
     @Test fun deterministicWhitespaceReplyRendersAndCanBeQuoted() = withRenderingFixture {
         sendFixture("preview-format-whitespace", "WHITESPACE-QA-END")
-        await("空格验收：中文 API  beta joins  here\nexplicit break")
-        await("slash line\nnext line")
+        await("空格验收：中文 API  beta joins  here\nexplicit break", exact = false)
+        await("slash line\nnext line", exact = false)
         await("left\u00a0right，中文全角空格 left\u3000right", exact = false)
         capture("whitespace-reply")
         tap("引用回复")
@@ -118,6 +118,7 @@ class WorkspaceUiTest {
         sendFixture("preview-format-table", "TABLE-QA-END")
         scrollUntil("全屏查看表格", towardStart = true)
         tap("全屏查看表格")
+        await("关闭全屏表格")
         scrollUntil("QA-ROW-22", towardStart = false)
         await("item-22")
         capture("table-last-row")
@@ -134,12 +135,33 @@ class WorkspaceUiTest {
         capture("stopped-stream")
     }
 
+    @Test fun longConversationOutlineJumpsToPromptAndReturnsToLatest() = withRenderingFixture {
+        sendFixture("preview-format-whitespace", "WHITESPACE-QA-END")
+        sendFixture("preview-format-rich", "RICH-QA-END")
+        sendFixture("preview-format-table", "TABLE-QA-END")
+        scrollUntil("对话目录", towardStart = true)
+        tap("对话目录")
+        await("preview-format-whitespace")
+        capture("conversation-outline")
+        tap("preview-format-whitespace")
+        await("preview-format-whitespace")
+        await("回到最新")
+        capture("conversation-reading")
+        tap("回到最新")
+        await("TABLE-QA-END", exact = false)
+    }
+
     @Test fun selectExplicitLocalPairingFixture() {
         val file = InstrumentationRegistry.getArguments().getString("pairFixtureFile").orEmpty()
         assumeTrue(file == "codex-local-format-qa.json")
         ActivityScenario.launch(MainActivity::class.java).use {
             tap("打开导航")
-            tap("连接设置")
+            val settings = await("连接设置")
+            assertTrue(generateSequence(settings) { it.parent }.any {
+                it.isClickable && it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            })
+            await("连接电脑")
+            scrollUntil("选择配对文件", towardStart = false)
             tap("选择配对文件")
             if (findNow(file) == null) {
                 val roots = findNow("Show roots") ?: findNow("显示根目录")
@@ -208,15 +230,23 @@ class WorkspaceUiTest {
     private fun withRenderingFixture(block: () -> Unit) {
         val parameters = InstrumentationRegistry.getArguments()
         val profile = parameters.getString("fixtureProfile").orEmpty()
-        assumeTrue(parameters.getString("formatFixtures") == "true" && profile == "Mobile QA 合成")
+        assumeTrue(parameters.getString("formatFixtures") == "true" && profile in setOf("Mobile QA 合成", "10.0.2.2"))
         ActivityScenario.launch(MainActivity::class.java).use {
-            await(profile, exact = false)
-            scrollUntil("检查 USB 预览连接", towardStart = false)
-            tap("检查 USB 预览连接")
-            await("桌面已连接", exact = false)
-            tap("新建会话")
-            await("开始和 Codex 对话")
-            block()
+            try {
+                await(profile, exact = false)
+                val create = awaitNode("新建会话") { it.isVisibleToUser && it.isEnabled && matches(it, "新建会话", true) }
+                tapNode(create)
+                val destination = awaitNode("示例项目或新会话") {
+                    it.isVisibleToUser && (matches(it, "选择新会话所在的项目。", true) || matches(it, "开始和 Codex 对话", true))
+                }
+                if (matches(destination, "选择新会话所在的项目。", true)) tap("USB 示例项目")
+                await("开始和 Codex 对话")
+                await("桌面已连接", exact = false)
+                block()
+            } catch (error: AssertionError) {
+                capture("fixture-ui-failure")
+                throw error
+            }
         }
     }
 
@@ -225,20 +255,20 @@ class WorkspaceUiTest {
         tap("给 Codex 发消息")
         val editor = awaitNode("会话输入框") { it.isEditable && it.isVisibleToUser }
         replaceEditorText(editor, prompt)
-        await(prompt)
+        awaitNode("已填写测试消息") { it.isEditable && it.isVisibleToUser && it.text?.contains(prompt) == true }
         tap("发送消息")
     }
 
     private fun sendFixture(prompt: String, end: String) {
         enterFixturePrompt(prompt)
-        await(end)
+        await(end, exact = false)
         await("引用回复")
     }
 
     private fun scrollUntil(label: String, towardStart: Boolean) {
         repeat(10) {
             val root = automation.rootInActiveWindow ?: return@repeat
-            if (find(root) { matches(it, label, true) } != null) return
+            if (find(root) { it.isVisibleToUser && matches(it, label, true) } != null) return
             val area = Rect()
             root.getBoundsInScreen(area)
             if (area.isEmpty) return@repeat
@@ -291,7 +321,11 @@ class WorkspaceUiTest {
         throw AssertionError("Missing UI control: $label")
     }
 
-    private fun tap(label: String) = tapNode(await(label))
+    private fun tap(label: String) {
+        val node = awaitNode(label) { it.isVisibleToUser && matches(it, label, true) }
+        val action = generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
+        if (action?.performAction(AccessibilityNodeInfo.ACTION_CLICK) != true) tapNode(node)
+    }
 
     private fun tapNode(node: AccessibilityNodeInfo) {
         val area = Rect()

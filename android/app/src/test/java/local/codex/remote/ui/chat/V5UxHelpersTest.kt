@@ -94,6 +94,18 @@ class V5UxHelpersTest {
     }
 
     @Test
+    fun removesOnlyStandaloneDirectivesOutsideFencedAndIndentedCode() {
+        val directive = "::browser-complete{title=\"示例\"}"
+        val ordinary = "  Rust std::io  \r\n\r\n\r\n段落保留  "
+        assertEquals(ordinary, stripInternalDirectives(ordinary))
+        val code = "~~~~md\r\n~~~\r\n$directive\r\n~~~~\r\n    $directive\r\n"
+        val document = "$ordinary\r\n$directive\r\n$code"
+        assertEquals("$ordinary\r\n$code", stripInternalDirectives(document))
+        assertFalse(isInternalDirectiveOnly(code))
+        assertEquals("结尾\n", stripInternalDirectives("结尾\n$directive"))
+    }
+
+    @Test
     fun loadEarlierWithEmptyAnchorStillPrependsOlderMessagesBeforeNewest() = runTest {
         val timeline = Timeline()
         fun entry(id: String, text: String) = Json.of(

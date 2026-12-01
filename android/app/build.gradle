@@ -3,8 +3,6 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
 }
 
-def buildLegacyUpgrade = providers.gradleProperty('codexRemoteLegacyUpgrade').isPresent()
-
 android {
     namespace 'local.codex.remote'
     compileSdk 37
@@ -13,8 +11,8 @@ android {
         applicationId 'local.codex.remote'
         minSdk 26
         targetSdk 35
-        versionCode 26
-        versionName '3.2.0'
+        versionCode 27
+        versionName '3.2.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         manifestPlaceholders.put('applicationLabel', '远程工作台')
     }
@@ -39,10 +37,6 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (buildLegacyUpgrade) {
-                applicationIdSuffix '.debug'
-                manifestPlaceholders.put('applicationLabel', 'Codex 远程工作台')
-            }
         }
     }
 }

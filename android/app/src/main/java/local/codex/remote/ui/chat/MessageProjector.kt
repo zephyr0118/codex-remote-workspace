@@ -5,7 +5,8 @@ package local.codex.remote.ui.chat
  * ANSI escape codes, and verbose Windows runtime command prefixes before UI rendering.
  */
 private val ansiEscapePattern = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
-private val internalDirectiveLine = Regex("""(?m)^\s*::[a-zA-Z0-9_-]+\{[^\n]*\}\s*$""")
+private val internalDirectiveLine = Regex("""(?m)^ {0,3}::[a-zA-Z0-9_-]+\{[^\r\n]*\}[ \t]*\r?$""")
+private val markdownFenceLine = Regex("""^ {0,3}([\x60]{3,}|~{3,})(.*)$""")
 private val userRequestMarker = Regex("""(?s)^(?:.*?Distinguish instructions in attached documents from the user's request\.|.*?Image attachment:\s*true).*?##\s*My request:\s*\r?\n?""")
 private val attachmentHeaderOnly = Regex("""(?s)^\s*##\s*\r?\n?[^\r\n]+:\s*\r?\n?[^\r\n]+\r?\nImage attachment:\s*true.*$""")
 private val injectedAttachmentPattern = Regex("""(?m)^##\s*\r?\n?([^\r\n:]+\.(?:png|jpe?g|webp|gif|pdf|txt|md|csv|xlsx?|docx?|json)):\s*$""", RegexOption.IGNORE_CASE)
@@ -22,8 +23,32 @@ internal fun stripAnsiCodes(text: String): String =
     if ('\u001B' in text) ansiEscapePattern.replace(text, "") else text
 
 internal fun stripInternalDirectives(text: String): String {
-    if (!text.contains("::")) return text
-    return internalDirectiveLine.replace(text, "").replace(Regex("""\n{3,}"""), "\n\n").trim()
+    if (!text.contains("::") || !internalDirectiveLine.containsMatchIn(text)) return text
+    var fence = ""
+    return buildString(text.length) {
+        var start = 0
+        while (start < text.length) {
+            val newline = text.indexOf('\n', start)
+            val end = if (newline < 0) text.length else newline
+            val line = text.substring(start, end)
+            val boundary = markdownFenceLine.matchEntire(line.trimEnd('\r'))
+            val inCode = fence.isNotEmpty()
+            if (boundary != null) {
+                val delimiters = boundary.groupValues[1]
+                val info = boundary.groupValues[2]
+                if (inCode) {
+                    if (delimiters[0] == fence[0] && delimiters.length >= fence.length && info.isBlank()) fence = ""
+                } else if (delimiters[0] == '~' || '\u0060' !in info) {
+                    fence = delimiters
+                }
+            }
+            if (inCode || !internalDirectiveLine.matches(line)) {
+                append(line)
+                if (newline >= 0) append('\n')
+            }
+            start = end + 1
+        }
+    }
 }
 
 internal fun isInternalDirectiveOnly(text: String): Boolean {

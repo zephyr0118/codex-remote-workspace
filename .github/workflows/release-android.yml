@@ -61,7 +61,12 @@ jobs:
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/37.0.0"
+          EXPECTED_CERT="d621bdaf4f76692e51ea6eb1588ae7da66bf72a4eb6a6629dcdd1cbf66ad8745"
+          if [ "${ANDROID_CERT_SHA256,,}" != "${EXPECTED_CERT}" ]; then
+            echo "GitHub Secrets 中的证书指纹未按 AGENTS.md 配置。" >&2
+            exit 1
+          fi
           UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           VERSION_NAME="$(grep -E "versionName\s+'[^']+'" android/app/build.gradle | head -n 1 | sed -E "s/.*'([^']+)'.*/\1/")"
           VERSION_CODE="$(grep -E "versionCode\s+[0-9]+" android/app/build.gradle | head -n 1 | sed -E "s/.*versionCode\s+([0-9]+).*/\1/")"
@@ -70,6 +75,8 @@ jobs:
           ALIGNED="${RUNNER_TEMP}/aligned.apk"
           OUT_APK="${RUNNER_TEMP}/${APK_NAME}"
 
+          umask 077
+          trap 'rm -f -- "${KEYSTORE}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE}"
           "${BUILD_TOOLS}/zipalign" -f -P 16 4 "${UNSIGNED}" "${ALIGNED}"
           "${BUILD_TOOLS}/apksigner" sign \
@@ -78,16 +85,21 @@ jobs:
             --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
             --out "${OUT_APK}" \
             "${ALIGNED}"
-          rm -f "${KEYSTORE}"
-
           VERIFY_OUT="$("${BUILD_TOOLS}/apksigner" verify --print-certs "${OUT_APK}")"
           echo "${VERIFY_OUT}"
-          CERT_DIGEST="$(echo "${VERIFY_OUT}" | grep -i 'certificate SHA-256 digest:' | head -n 1 | awk '{print tolower($NF)}')"
-          if [ -n "${ANDROID_CERT_SHA256}" ] && [ "${CERT_DIGEST}" != "${ANDROID_CERT_SHA256}" ]; then
-            echo "签名证书指纹不匹配！预期 ${ANDROID_CERT_SHA256}，实际 ${CERT_DIGEST}" >&2
+          CERT_DIGEST="$(awk 'tolower($0) ~ /certificate sha-256 digest:/ {print tolower($NF)}' <<< "${VERIFY_OUT}")"
+          if [ "${CERT_DIGEST}" != "${EXPECTED_CERT}" ]; then
+            echo "APK 签名证书与永久正式证书不一致。" >&2
             exit 1
           fi
           "${BUILD_TOOLS}/zipalign" -c -P 16 4 "${OUT_APK}"
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "${OUT_APK}")"
+          grep -Fq "package: name='local.codex.remote' versionCode='${VERSION_CODE}' versionName='${VERSION_NAME}'" <<< "${BADGING}"
+          grep -Fxq "application-label:'远程工作台'" <<< "${BADGING}"
+          if grep -q '^application-debuggable' <<< "${BADGING}"; then
+            echo "正式 APK 不能启用调试模式。" >&2
+            exit 1
+          fi
           APK_SHA256="$(sha256sum "${OUT_APK}" | awk '{print $1}')"
           APK_SIZE="$(stat -c%s "${OUT_APK}")"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -101,10 +113,11 @@ jobs:
       - name: 发布或更新 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ github.event.inputs.release_notes || '云端统一正式签名自动构建发布' }}
         run: |
           set -euo pipefail
           TAG="v${{ steps.sign.outputs.version_name }}"
-          NOTES="${{ github.event.inputs.release_notes || '云端统一正式签名自动构建发布' }}"
+          NOTES="${RELEASE_NOTES}"
           BODY=$(cat <<BODYEOF
           ### 发布说明
           - ${NOTES}
@@ -121,6 +134,7 @@ jobs:
             gh release upload "${TAG}" "${{ steps.sign.outputs.apk_path }}" --clobber
           else
             gh release create "${TAG}" "${{ steps.sign.outputs.apk_path }}" \
+              --target "${GITHUB_SHA}" \
               --title "Android ${TAG}：云端统一签名正式版" \
               --notes "${BODY}"
           fi

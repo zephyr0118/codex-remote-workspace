@@ -49,15 +49,7 @@ python -m pip install opencv-python-headless Pillow
 .\android\build-release.ps1 -Online
 ```
 
-也可用 `-GradleLauncher` 指定 `gradle.bat` 的完整路径。脚本会在当前 Windows 用户目录创建或加载签名密钥，验证 APK 对齐、签名及包名后，将安装包写入 `android/artifacts/codex-remote-android.apk`。后续覆盖升级要沿用同一发行签名。
-
-如果手机已安装包名为 `local.codex.remote.debug` 的「Codex 远程工作台」，请在保有原签名密钥 `%USERPROFILE%\.android\debug.keystore` 的 Windows 环境中提供旧 APK，生成覆盖升级包。
-
-```powershell
-.\android\build-release.ps1 -PreviousApk 'C:\安装包\旧版.apk'
-```
-
-输出文件为 `android/artifacts/codex-remote-android-in-place-upgrade.apk`。脚本使用 Release 构建，核对原应用包名和签名，并要求版本代码高于旧 APK。
+正式发布使用 GitHub Actions 的「构建并发布 Android 正式版 APK」，签名和版本流程见 [发版规范](AGENTS.md)。已配置同一永久签名的 Windows 环境也可运行本地脚本。脚本接受 `-GradleLauncher` 指定的 `gradle.bat`，验签通过后输出 `android/artifacts/codex-remote-android.apk`。
 
 ### 4. 启动中转并连接手机
 
