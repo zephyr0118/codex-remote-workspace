@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as reservePort } from "node:net";
@@ -20,6 +21,7 @@ const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
 const emulatorLan = process.argv.includes("--emulator-lan");
 const historyShowcase = process.argv.includes("--history-showcase");
 const projectShowcase = process.argv.includes("--project-showcase");
+const relayRecoveryShowcase = process.argv.includes("--relay-recovery-showcase");
 const chatShowcase = historyShowcase || projectShowcase || process.argv.includes("--chat-showcase");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
@@ -221,9 +223,10 @@ stream_max_retries = 0
   const relayExe = join(directory, "relay.exe");
   console.log("正在构建本机中转并启动独立预览…");
   execFileSync("go.exe", ["build", "-o", relayExe, "./cmd/relay"], { cwd: join(root, "relay"), stdio: "inherit" });
-  relay = spawn(relayExe, [], { windowsHide: true, stdio: ["ignore", "ignore", "inherit"],
+  const createRelay = () => spawn(relayExe, [], { windowsHide: true, stdio: ["ignore", "ignore", "inherit"],
     env: { ...process.env, RELAY_LISTEN: address, RELAY_DESKTOP_TOKEN: desktopToken, RELAY_PHONE_TOKEN: phoneToken,
       RELAY_REQUIRE_CHALLENGE: emulatorLan ? "true" : "false" } });
+  relay = createRelay();
   let healthy = false;
   for (let i = 0; i < 50 && !healthy; i++) {
     try { healthy = (await fetch(`http://${address}/healthz`, { signal: AbortSignal.timeout(500) })).ok; } catch {}
@@ -319,8 +322,27 @@ stream_max_retries = 0
   console.log(process.argv.includes("--no-qr")
     ? "在 Android 远程工作台粘贴或导入测试配对信息。结束时输入 q 或按 Ctrl+C。"
     : "打开 Android 远程工作台，扫描配对码或导入测试配对文件。结束时输入 q 或按 Ctrl+C。");
+  if (relayRecoveryShowcase) console.log("输入 relay-off / relay-on 模拟中转中断和恢复，保持独立桥接及 Codex 继续运行。");
   input = createInterface({ input: process.stdin });
-  input.on("line", (line) => { if (line.trim().toLowerCase() === "q") stop(); });
+  let changingRelay = false;
+  input.on("line", async (line) => {
+    const action = line.trim().toLowerCase();
+    if (action === "q") stop();
+    if (!relayRecoveryShowcase || changingRelay) return;
+    if (action === "relay-off" && relay?.exitCode === null && relay.signalCode === null) {
+      changingRelay = true;
+      try {
+        const ended = once(relay, "exit");
+        relay.kill();
+        await ended;
+        relay = undefined;
+        console.log("独立测试中转已停止。");
+      } finally { changingRelay = false; }
+    } else if (action === "relay-on" && (!relay || relay.exitCode !== null || relay.signalCode !== null)) {
+      relay = createRelay();
+      console.log("独立测试中转正在恢复。");
+    }
+  });
   bridge.once("exit", stop);
   await stopped;
 } finally {

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
 import { createBridgeStatusWriter } from "./bridge-status.mjs";
-import { scheduleBridgeAutoUpdate } from "./bridge-updater.mjs";
+import { BRIDGE_VERSION, scheduleBridgeAutoUpdate } from "./bridge-updater.mjs";
 import { createController } from "./controller.mjs";
 import { connectRelay, serviceUrl } from "./protocol.mjs";
 
@@ -488,7 +488,9 @@ function main() {
     : process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "CodexRemotePairing");
   const logger = capture ? createBridgeLogger({ file: statusFolder ? join(statusFolder, "bridge.log") : undefined }) : undefined;
   const writeStatus = capture && statusFolder && isAbsolute(statusFolder)
-    ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), { executable: real, pid: process.pid, childPid: child.pid })
+    ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), {
+      executable: real, pid: process.pid, childPid: child.pid, bridgeVersion: BRIDGE_VERSION,
+    })
     : undefined;
   const bridgeDir = dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json"));
   const stopAutoUpdate = capture && config?.relayUrl

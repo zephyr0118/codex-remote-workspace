@@ -80,8 +80,7 @@ function Update-Tray {
     $current = Read-TrayStatus
     $message = @(Get-BridgeStatusMessage $current)
     $tray.Icon = $icons[$message[2]]
-    $label = if ($current.state -eq 'connected') { "$($current.phoneCount) 台手机在线" } else { $message[0] }
-    $tray.Text = "Codex 远程工作台 · $label"
+    $tray.Text = "Codex 远程工作台 · $($message[0])"
     $statusItem.Text = $tray.Text
 }
 

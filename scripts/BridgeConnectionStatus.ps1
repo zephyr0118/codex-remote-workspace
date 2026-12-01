@@ -50,11 +50,14 @@ function Read-BridgeConnectionStatus([string[]]$Path, [DateTimeOffset]$Now = [Da
                     if ($route.phase -cnotin 'connecting','ready','offline' -or
                         !(Test-BridgeInteger $route.phoneCount 0 4)) { continue }
                     $heartbeat = ConvertTo-BridgeTime $route.lastHeartbeat
+                    $retry = ConvertTo-BridgeTime $route.retryAt
                     [pscustomobject]@{
                         kind = $kind
                         phase = $route.phase
                         phoneCount = $route.phoneCount
                         heartbeat = $(if ($heartbeat -and $heartbeat -le $updated) { $heartbeat })
+                        retryAt = $(if ($alive -and $record.running -and $route.phase -ceq 'offline' -and
+                            $retry -and $retry -le $updated.AddSeconds(9)) { $retry })
                         code = $(if (Test-BridgeInteger $route.code 1000 4999) { $route.code })
                     }
                 }
@@ -64,6 +67,9 @@ function Read-BridgeConnectionStatus([string[]]$Path, [DateTimeOffset]$Now = [Da
                 running = $record.running
                 relay = $record.relay
                 phoneCount = $record.phoneCount
+                bridgeVersion = $(if ($record.bridgeVersion -is [string] -and $record.bridgeVersion -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') {
+                    $record.bridgeVersion
+                })
                 updated = $updated
                 routes = $routes
                 logDirectory = [IO.Path]::GetDirectoryName($file)
@@ -76,12 +82,12 @@ function Read-BridgeConnectionStatus([string[]]$Path, [DateTimeOffset]$Now = [Da
     if (!$latest) {
         return [pscustomobject]@{
             state = $(if ($exists) { 'invalid' } else { 'missing' })
-            alive = $false; running = $false; relay = 'offline'; phoneCount = 0; updated = $null; routes = @()
+            alive = $false; running = $false; relay = 'offline'; phoneCount = 0; updated = $null; routes = @(); bridgeVersion = $null
             logDirectory = [IO.Path]::GetDirectoryName($Path[0])
         }
     }
-    $state = if (!$latest.alive) { 'stale' }
-        elseif (!$latest.running) { 'stopped' }
+    $state = if (!$latest.running) { 'stopped' }
+        elseif (!$latest.alive) { 'stale' }
         elseif ($latest.relay -eq 'connecting') { 'reconnecting' }
         elseif ($latest.relay -eq 'offline') { 'offline' }
         elseif ($latest.phoneCount -eq 0) { 'waiting' }
@@ -91,6 +97,15 @@ function Read-BridgeConnectionStatus([string[]]$Path, [DateTimeOffset]$Now = [Da
 }
 
 function Get-BridgeStatusMessage($Status) {
+    $primary = $Status.routes | Where-Object kind -CEQ 'primary' | Select-Object -First 1
+    $fallback = $Status.routes | Where-Object kind -CEQ 'fallback' | Select-Object -First 1
+    if ($Status.state -eq 'connected' -and $fallback.phase -eq 'ready' -and $fallback.phoneCount -gt 0 -and
+        ($primary.phase -ne 'ready' -or !$primary.phoneCount)) {
+        return @('手机通过备用链路连接', '可以继续会话，主链路的状态见下方。', 'online')
+    }
+    if ($Status.state -eq 'waiting' -and $fallback.phase -eq 'ready' -and $primary.phase -ne 'ready') {
+        return @('备用链路可用，等待手机', '在手机上打开远程工作台，选中这台电脑。', 'waiting')
+    }
     switch ($Status.state) {
         'connected'    { @('手机已连接', '可以在手机上继续电脑中的会话。', 'online') }
         'waiting'      { @('中转已连通，等待手机', '在手机上打开远程工作台，选中这台电脑。', 'waiting') }
@@ -103,12 +118,15 @@ function Get-BridgeStatusMessage($Status) {
     }
 }
 
-function Format-BridgeStatusReport($Status) {
+function Format-BridgeStatusReport($Status, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow) {
     $title = (Get-BridgeStatusMessage $Status)[0]
     $updated = if ($Status.updated) { $Status.updated.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz') } else { '暂无' }
-    $count = if ($Status.alive -and $Status.running) { $Status.phoneCount } else { '未知' }
+    $count = if ($Status.alive -and $Status.running) { "$($Status.phoneCount) 条" } else { '未知' }
+    $version = if ($Status.bridgeVersion -and $Status.alive -and $Status.running) { "v$($Status.bridgeVersion)" }
+        elseif ($Status.running -and $Status.alive) { '未报告' } else { '暂无' }
     "状态  $title"
     "手机连接  $count"
+    "运行的桥接版本  $version"
     "最近状态更新  $updated"
     if ($Status.routes.Count -eq 0) { '链路详情  暂无' }
     else {
@@ -119,7 +137,11 @@ function Format-BridgeStatusReport($Status) {
             }
             $heartbeat = if ($route.heartbeat) { $route.heartbeat.ToLocalTime().ToString('HH:mm:ss') } else { '暂无' }
             $code = if ($route.code -and $route.code -ne 1000) { "   断开代码 $($route.code)" } else { '' }
-            "$label  $phase   最近心跳 $heartbeat$code"
+            $routeCount = if ($phase -eq '已连通') { "   手机 $($route.phoneCount) 条连接" } else { '' }
+            "$label  $phase$routeCount"
+            $retry = if ($route.retryAt -gt $Now) { "   计划重连 $($route.retryAt.ToLocalTime().ToString('HH:mm:ss'))" }
+                elseif ($route.retryAt) { '   正在等待下一次状态刷新' } else { '' }
+            "    最近心跳 $heartbeat$retry$code"
         }
     }
 }

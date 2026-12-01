@@ -99,6 +99,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   let phase = "connecting";
   let code;
   let lastHeartbeat = 0;
+  let retryAt = null;
   const maxReplayBuffer = 128;
   const replayTtlMs = 30_000;
   const outboundBuffer = [];
@@ -161,12 +162,14 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     clearInterval(attempt.watchdog);
     cancelDrain(attempt);
     if (code !== undefined) attempt.socket?.close(code, reason);
+    if (!stopped) {
+      const wait = delay + Math.floor(Math.random() * 180);
+      retryAt = Date.now() + wait;
+      reconnect = setTimeout(start, wait).unref();
+      delay = Math.min(delay * 2, 8000);
+    }
     report("closed", observedCode);
-    if (stopped) return;
-    onPeer(false);
-    reconnect = setTimeout(start, delay + Math.floor(Math.random() * 180));
-    reconnect.unref();
-    delay = Math.min(delay * 2, 8000);
+    if (!stopped) onPeer(false);
   }
 
   function send(attempt, frame) {
@@ -243,6 +246,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
 
   function start() {
     if (stopped) return;
+    retryAt = null;
     attempts += 1;
     report("connecting");
     const attempt = { authenticated: !lan, ready: false, peer: false, resumeDeadline: 0 };
@@ -263,7 +267,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
 
   start();
   return {
-    status() { return { phase, code, lastHeartbeat, phoneCount: active?.phoneCount ?? 0 }; },
+    status() { return { phase, code, lastHeartbeat, retryAt, phoneCount: active?.phoneCount ?? 0 }; },
     sendControl(frame) {
       const attempt = active;
       if (attempt?.ready && attempt.socket.readyState === WebSocket.OPEN) {
@@ -293,6 +297,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     close() {
       stopped = true;
       clearTimeout(reconnect);
+      retryAt = null;
       if (active) retire(active, 1000, "Bridge closed");
     },
   };

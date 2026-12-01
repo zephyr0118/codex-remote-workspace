@@ -476,9 +476,13 @@ test("heartbeat watchdog abandons a silent relay and leaves legacy WSS idle conn
     tick(1);
     assert.equal(socket.closeCode, 4000);
     assert.deepEqual(peerStates, [true, false]);
+    assert.equal(link.status().phase, "offline");
+    assert.ok(link.status().retryAt - Date.now() >= 250 && link.status().retryAt - Date.now() < 430);
     t.mock.timers.tick(450);
     const replacement = connections.at(-1);
     assert.notEqual(replacement, socket);
+    assert.equal(link.status().phase, "connecting");
+    assert.equal(link.status().retryAt, null);
     replacement.dispatchEvent(new Event("open"));
     replacement.receive({ type: "ready" });
     tick(30);

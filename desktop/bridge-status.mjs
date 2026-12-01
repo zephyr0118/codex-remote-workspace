@@ -14,13 +14,15 @@ export function hostHealthSnapshot() {
   return { memUsedPct, freeMemMb, overloaded: memUsedPct >= 90 || freeMemMb < 512 };
 }
 
-export function statusSnapshot({ routes = [], executable, pid, childPid, now = Date.now(), running = true, failure }) {
-  const connections = routes.map(({ kind, phase, phoneCount, lastHeartbeat, code }) => ({
+export function statusSnapshot({ routes = [], executable, pid, childPid, bridgeVersion, now = Date.now(), running = true, failure }) {
+  const connections = routes.map(({ kind, phase, phoneCount, lastHeartbeat, retryAt, code }) => ({
     kind: kind === "fallback" ? "fallback" : "primary",
     phase: running && connectionPhases.has(phase) ? phase : "offline",
-    phoneCount: running && Number.isInteger(phoneCount) && phoneCount >= 0 && phoneCount <= 4 ? phoneCount : 0,
+    phoneCount: running && phase === "ready" && Number.isInteger(phoneCount) && phoneCount >= 0 && phoneCount <= 4 ? phoneCount : 0,
     lastHeartbeat: Number.isSafeInteger(lastHeartbeat) && lastHeartbeat > 0 && lastHeartbeat <= now
       ? new Date(lastHeartbeat).toISOString() : null,
+    retryAt: running && phase === "offline" && Number.isSafeInteger(retryAt) && retryAt > 0 && retryAt <= now + 9_000
+      ? new Date(retryAt).toISOString() : null,
     code: safeCode(code) ? code : null,
   }));
   const ready = connections.some(({ phase }) => phase === "ready");
@@ -29,6 +31,7 @@ export function statusSnapshot({ routes = [], executable, pid, childPid, now = D
   const error = connections.find(({ phase, code }) => phase === "offline" && code && code !== 1000);
   return {
     version: 1, updatedAt: new Date(now).toISOString(), running,
+    bridgeVersion: typeof bridgeVersion === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(bridgeVersion) ? bridgeVersion : null,
     relay: ready ? "online" : connections.some(({ phase }) => phase === "connecting") ? "connecting" : "offline",
     phoneOnline: count > 0,
     phoneCount: count,

@@ -18,9 +18,9 @@ $window = [Windows.Forms.Form]::new()
 $window.Text = '远程工作台 · 连接状态'
 $window.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
 $window.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Dpi
-$window.ClientSize = [Drawing.Size]::new(580, 330)
-$window.MinimumSize = [Drawing.Size]::new(465, 320)
-$window.BackColor = [Drawing.Color]::White
+$window.ClientSize = [Drawing.Size]::new(602, 354)
+$window.MinimumSize = [Drawing.Size]::new(475, 352)
+$window.BackColor = [Drawing.Color]::FromArgb(248, 250, 252)
 $window.Font = [Drawing.Font]::new('Microsoft YaHei UI', 10)
 
 $layout = [Windows.Forms.TableLayoutPanel]::new()
@@ -51,33 +51,51 @@ $layout.Controls.Add($guidance, 0, 1)
 $section = [Windows.Forms.Label]::new()
 $section.AutoSize = $true
 $section.Text = '连接详情'
+$section.Font = [Drawing.Font]::new($window.Font.FontFamily, 10, [Drawing.FontStyle]::Bold)
 $section.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 6)
 $layout.Controls.Add($section, 0, 2)
+
+$detailPanel = [Windows.Forms.Panel]::new()
+$detailPanel.Dock = [Windows.Forms.DockStyle]::Fill
+$detailPanel.BackColor = [Drawing.Color]::White
+$detailPanel.Padding = [Windows.Forms.Padding]::new(13, 10, 8, 9)
+$detailPanel.Margin = [Windows.Forms.Padding]::new(0)
+$layout.Controls.Add($detailPanel, 0, 3)
 
 $detail = [Windows.Forms.TextBox]::new()
 $detail.ReadOnly = $true
 $detail.Multiline = $true
 $detail.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
-$detail.BackColor = [Drawing.Color]::FromArgb(243, 246, 250)
+$detail.WordWrap = $true
+$detail.BorderStyle = [Windows.Forms.BorderStyle]::None
+$detail.BackColor = $detailPanel.BackColor
+$detail.ForeColor = [Drawing.Color]::FromArgb(30, 41, 59)
 $detail.Dock = [Windows.Forms.DockStyle]::Fill
 $detail.Margin = [Windows.Forms.Padding]::new(0)
 $detail.AccessibleName = '连接详情'
-$layout.Controls.Add($detail, 0, 3)
+$detail.TabStop = $true
+$detailPanel.Controls.Add($detail)
 
 $actions = [Windows.Forms.FlowLayoutPanel]::new()
 $actions.AutoSize = $true
 $actions.Dock = [Windows.Forms.DockStyle]::Fill
 $actions.Margin = [Windows.Forms.Padding]::new(0, 12, 0, 0)
 $layout.Controls.Add($actions, 0, 4)
-function New-StatusButton([string]$Name) {
+function New-StatusButton([string]$Name, [switch]$Primary) {
     $button = [Windows.Forms.Button]::new()
     $button.Text = $Name
     $button.AutoSize = $true
-    $button.Padding = [Windows.Forms.Padding]::new(8, 3, 8, 3)
+    $button.MinimumSize = [Drawing.Size]::new(82, 34)
+    $button.Padding = [Windows.Forms.Padding]::new(7, 3, 7, 3)
+    $button.FlatStyle = [Windows.Forms.FlatStyle]::Flat
+    $button.UseVisualStyleBackColor = $false
+    $button.BackColor = if ($Primary) { [Drawing.Color]::FromArgb(29, 78, 216) } else { [Drawing.Color]::White }
+    $button.ForeColor = if ($Primary) { [Drawing.Color]::White } else { $detail.ForeColor }
+    $button.FlatAppearance.BorderColor = if ($Primary) { $button.BackColor } else { [Drawing.Color]::FromArgb(203, 213, 225) }
     $actions.Controls.Add($button)
     return $button
 }
-$copy = New-StatusButton '复制诊断'
+$copy = New-StatusButton '复制诊断' -Primary
 $openLog = New-StatusButton '打开日志'
 $close = New-StatusButton '关闭'
 $window.CancelButton = $close
