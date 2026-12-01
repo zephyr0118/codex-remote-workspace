@@ -22,6 +22,7 @@ import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ResultInbox
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -805,6 +806,75 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun switchingDesktopsRestoresTheirOwnDraftsAndHistory() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("profileIsolationFixture") == "true" && Build.HARDWARE == "ranchu")
+        val suffix = args.getString("profileIsolationLabel").orEmpty().ifEmpty { "qa" }
+        fun switchTo(letter: String) {
+            tap("打开导航")
+            tap("切换电脑")
+            val option = awaitNode("切换菜单中的电脑 $letter", includeAllWindows = true, freshTree = true) { node ->
+                node.isVisibleToUser && matches(node, "验收电脑 $letter", true) &&
+                    generateSequence(node) { it.parent }.none { matches(it, "切换电脑", false) }
+            }
+            tapNode(option)
+            awaitNode("电脑 $letter 的会话目录", freshTree = true) {
+                it.isVisibleToUser && matches(it, "隔离测试 $letter · 会话", true)
+            }
+        }
+        fun awaitDraft(value: String) = awaitNode("会话中的草稿 $value", freshTree = true) {
+            it.isEditable && it.isVisibleToUser && it.text?.toString() == value
+        }
+        fun open(letter: String, absent: String): AccessibilityNodeInfo {
+            tap("隔离测试 $letter · 会话")
+            await("桌面已连接", exact = false)
+            await("验收电脑 $letter 的历史回复。")
+            assertNull(findNow("验收电脑 $absent 的历史回复。"))
+            return awaitNode("电脑 $letter 的会话输入框", freshTree = true) {
+                it.isEditable && it.isVisibleToUser
+            }
+        }
+        fun home() {
+            tap("返回")
+            awaitNode("会话列表已显示", freshTree = true) { it.isVisibleToUser && matches(it, "最近会话", true) }
+            SystemClock.sleep(450L)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            try {
+                await("最近会话")
+                val current = awaitNode("验收电脑的会话目录", freshTree = true) {
+                    it.isVisibleToUser && (matches(it, "隔离测试 A · 会话", true) || matches(it, "隔离测试 B · 会话", true))
+                }
+                if (matches(current, "隔离测试 B · 会话", true)) switchTo("A")
+                val draftA = "qa-$suffix-desktop-a-draft"
+                val draftB = "qa-$suffix-desktop-b-draft"
+                replaceEditorText(open("A", "B"), draftA)
+                awaitDraft(draftA)
+                home()
+                switchTo("B")
+                val editorB = open("B", "A")
+                assertTrue(editorB.text?.contains(draftA) != true)
+                replaceEditorText(editorB, draftB)
+                awaitDraft(draftB)
+                home()
+                switchTo("A")
+                open("A", "B")
+                awaitDraft(draftA)
+                assertNull(findNow(draftB))
+                capture("profile-isolation-a")
+                home()
+                switchTo("B")
+                open("B", "A")
+                awaitDraft(draftB)
+                assertNull(findNow(draftA))
+                capture("profile-isolation-b")
+            } catch (failure: AssertionError) {
+                capture("profile-isolation-failure")
+                throw failure
+            }
+        }
+    }
+
     @Test fun projectPickerFindsTheCorrectSavedFolderAmongSameNameProjects() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("projectPickerFixture") == "true" && Build.HARDWARE == "ranchu")
@@ -926,13 +996,17 @@ class WorkspaceUiTest {
     private fun withRenderingFixture(block: (ActivityScenario<MainActivity>) -> Unit) {
         val parameters = InstrumentationRegistry.getArguments()
         val profile = parameters.getString("fixtureProfile").orEmpty()
-        assumeTrue(parameters.getString("formatFixtures") == "true" && profile in setOf("Mobile QA 合成", "10.0.2.2"))
+        val fixtureProfiles = setOf("Mobile QA 合成", "10.0.2.2", "验收电脑 A", "验收电脑 B")
+        assumeTrue(parameters.getString("formatFixtures") == "true" && profile in fixtureProfiles)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             try {
                 await(profile, exact = false)
-                val create = awaitNode("新建会话") { it.isVisibleToUser && it.isEnabled && matches(it, "新建会话", true) }
-                tapNode(create)
-                val destination = awaitNode("示例项目或新会话") {
+                val create = awaitNode("新建会话", freshTree = true) {
+                    it.isVisibleToUser && it.isEnabled && matches(it, "新建会话", true)
+                }
+                val action = generateSequence(create) { it.parent }.firstOrNull { it.isClickable && it.isEnabled }
+                if (action?.performAction(AccessibilityNodeInfo.ACTION_CLICK) != true) tapNode(create)
+                val destination = awaitNode("示例项目或新会话", includeAllWindows = true, freshTree = true) {
                     it.isVisibleToUser && (matches(it, "选择新会话所在的项目。", true) || matches(it, "开始和 Codex 对话", true))
                 }
                 if (matches(destination, "选择新会话所在的项目。", true)) tap("USB 示例项目")

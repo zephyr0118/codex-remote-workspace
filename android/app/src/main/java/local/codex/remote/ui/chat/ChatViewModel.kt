@@ -71,6 +71,7 @@ import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.data.remote.DeltaEvent
 import local.codex.remote.data.remote.RemoteException
 import local.codex.remote.data.remote.OutcomeUnknown
+import local.codex.remote.data.remote.PeerScope
 import local.codex.remote.data.remote.RemoteRepository
 import org.json.JSONArray
 import org.json.JSONObject
@@ -90,6 +91,7 @@ class ChatViewModel(
     attachmentContext: Context? = null,
     private val cache: EncryptedCache? = null,
 ) : ViewModel() {
+    private val ownerPeer = repository.peerScope()
     private val timeline = Timeline()
     private val history = SessionHistory(threadId, timeline, ::supports, repository::call)
     private val attachmentReader = attachmentContext?.applicationContext?.let(::SessionAttachments)
@@ -138,14 +140,14 @@ class ChatViewModel(
     private var composerWriteInFlight = false
     private val saveComposer = Runnable { flushComposerDraft() }
     private var observedReady = false
-    private var verifiedHistoryScope: local.codex.remote.data.remote.PeerScope? = null
+    private var verifiedHistoryScope: PeerScope? = null
     private val duringCache = ArrayDeque<RemoteEvent>()
     private var cacheEventGap = false
 
     init {
         viewModelScope.launch {
             try {
-                repository.unfinishedTurn(threadId)?.let { id ->
+                repository.unfinishedTurn(threadId)?.takeIf { ownsPeer(repository.peerScope()) }?.let { id ->
                     mutableState.update { it.copy(uncertainOperationId = it.uncertainOperationId ?: id) }
                 }
             } catch (failure: RemoteException) {
@@ -155,6 +157,7 @@ class ChatViewModel(
         viewModelScope.launch { repository.events.collect(::accept) }
         viewModelScope.launch {
             repository.eventGaps.drop(1).collect {
+                if (!ownsPeer(repository.peerScope())) return@collect
                 if (!cacheReady) cacheEventGap = true
                 else {
                     verifiedHistoryScope = null
@@ -168,22 +171,20 @@ class ChatViewModel(
             combine(repository.connection, sync, repository.capabilities) { connection, status, capabilities ->
                 Triple(connection, status, capabilities)
             }.collect { (connection, status, capabilities) ->
-                val previous = uiState.value
-                val pairingReset = (previous.connection.profileId.isNotEmpty() && connection.profileId != previous.connection.profileId) ||
-                    (previous.connection.endpoint != null && connection.endpoint != previous.connection.endpoint) ||
-                    (epoch.isNotEmpty() && status.epoch.isEmpty())
-                if (pairingReset) resetSession()
-                val resuming = status.ready && (!observedReady || pairingReset || openedEpoch != status.epoch)
+                val current = repository.peerScope()
+                if (!ownsPeer(current)) return@collect
+                val resuming = status.ready && (!observedReady || openedEpoch != status.epoch)
                 observedReady = status.ready
                 if (resuming || !status.ready) verifiedHistoryScope = null
-                if (epoch != status.epoch) {
+                // The bridge epoch can be empty while cached history is being shown during connection.
+                if (status.epoch.isNotEmpty() && epoch != status.epoch) {
                     epoch = status.epoch
                     seenSequence = 0
                 }
                 val methods = capabilities.methods
                 val features = capabilities.features?.toJson()
                 mutableState.update { state -> state.copy(connection = connection,
-                    ready = status.ready && verifiedHistoryScope == repository.peerScope(), methods = methods,
+                    ready = status.ready && verifiedHistoryScope == current, methods = methods,
                     attachmentLimits = attachmentLimits(features, methods),
                     speedControl = features?.optBoolean("serviceTiers") == true,
                     composer = state.composer.copy(canQueue = canQueue(state.composer.attachments, methods))) }
@@ -196,15 +197,15 @@ class ChatViewModel(
         }
         viewModelScope.launch {
             repository.pending.collect { requests ->
+                if (!ownsPeer(repository.peerScope())) return@collect
                 val pending = requests.mapNotNull { PendingRequestUiState.from(it.toJson()) }.filter { it.threadId == threadId }
                 mutableState.update { it.copy(pending = pending) }
             }
         }
-        val currentScope = repository.peerScope()
-        repository.getCachedModels(currentScope)?.let { cached ->
+        repository.getCachedModels(ownerPeer)?.let { cached ->
             mutableState.update { it.copy(models = ModelListUiState(cached)) }
         }
-        val memSnapshot = repository.getMemoryThreadCache(currentScope, threadId)
+        val memSnapshot = repository.getMemoryThreadCache(ownerPeer, threadId)
         if (memSnapshot != null) {
             restoreCache(memSnapshot)
         } else {
@@ -344,8 +345,11 @@ class ChatViewModel(
 
     private val cacheRecord: String get() = "chat-$threadId"
 
+    private fun ownsPeer(scope: PeerScope): Boolean =
+        ownerPeer.profileId == scope.profileId && ownerPeer.generation == scope.generation
+
     private fun restoreCache(record: JSONObject?) {
-        if (closed || cacheReady) return
+        if (closed || cacheReady || !ownsPeer(repository.peerScope())) return
         cacheReady = true
         if (record?.optInt("version") == 1 && Json.string(record, "threadId") == threadId) {
             record.optJSONObject("history")?.let { snapshot ->
@@ -370,8 +374,8 @@ class ChatViewModel(
         if (repository.synchronization.value.ready) refresh()
     }
 
-    private fun snapshotToMemoryCache() {
-        if (!timeline.hasNativeItems()) return
+    private fun snapshotToMemoryCache(scope: PeerScope) {
+        if (!ownsPeer(scope) || scope != repository.peerScope() || !timeline.hasNativeItems()) return
         val snapshot = timeline.snapshot()
         val record = history.checkpoint(snapshot)
             .put("version", 1)
@@ -380,7 +384,7 @@ class ChatViewModel(
             .put("seenEpoch", epoch)
             .put("seenSequence", seenSequence)
             .put("history", snapshot.json())
-        repository.putMemoryThreadCache(repository.peerScope(), threadId, record)
+        repository.putMemoryThreadCache(scope, threadId, record)
     }
 
     fun flushCache() {
@@ -538,13 +542,14 @@ class ChatViewModel(
     }
 
     private fun loadHistory(earlier: Boolean, batches: Int = 1) {
-        if (!cacheReady || !repository.synchronization.value.ready || earlier && !history.canLoadEarlier) return
+        val requestScope = repository.peerScope()
+        if (closed || !ownsPeer(requestScope) || !cacheReady ||
+            !repository.synchronization.value.ready || earlier && !history.canLoadEarlier) return
         if (historyJob?.isActive == true) {
             if (!earlier) refreshAgain = true
             return
         }
         val requestGeneration = generation
-        val requestScope = repository.peerScope()
         historyJob = viewModelScope.launch {
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
@@ -558,7 +563,7 @@ class ChatViewModel(
                     }
                     publishTimeline(loaded = true)
                 }
-                snapshotToMemoryCache()
+                snapshotToMemoryCache(requestScope)
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -578,7 +583,8 @@ class ChatViewModel(
     }
 
     private fun accept(event: RemoteEvent) {
-        if (event.origin != null && event.origin != repository.peerScope()) return
+        val current = repository.peerScope()
+        if (closed || !ownsPeer(current) || event.origin != null && event.origin != current) return
         if (!cacheReady) {
             if (!cacheEventGap && duringCache.size < 600) duringCache.addLast(event)
             else cacheEventGap = true
@@ -761,15 +767,6 @@ class ChatViewModel(
         outputJob?.cancel()
         closeMediaPreview()
         publishTimeline()
-    }
-
-    private fun resetSession() {
-        resetTimeline()
-        deleteAttachments(prepared.toList())
-        prepared.clear()
-        openedEpoch = ""
-        mutableState.update { it.copy(pending = emptyList(), composer = ComposerUiState(), queue = QueueUiState(),
-            models = ModelListUiState(), actionError = "", uncertainOperationId = null) }
     }
 
     fun refreshQueue() {
@@ -1245,7 +1242,7 @@ class ChatViewModel(
 
     override fun onCleared() {
         flushComposerDraft()
-        snapshotToMemoryCache()
+        snapshotToMemoryCache(repository.peerScope())
         closed = true
         flushCache()
         cancelAttachmentWork()

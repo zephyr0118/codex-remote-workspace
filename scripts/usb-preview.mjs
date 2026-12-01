@@ -21,8 +21,11 @@ const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
 const emulatorLan = process.argv.includes("--emulator-lan");
 const historyShowcase = process.argv.includes("--history-showcase");
 const projectShowcase = process.argv.includes("--project-showcase");
+const profileShowcase = /^--profile-showcase=([AB])$/u.exec(
+  process.argv.find((arg) => arg.startsWith("--profile-showcase=")) ?? "",
+)?.[1];
 const relayRecoveryShowcase = process.argv.includes("--relay-recovery-showcase");
-const chatShowcase = historyShowcase || projectShowcase || process.argv.includes("--chat-showcase");
+const chatShowcase = historyShowcase || projectShowcase || Boolean(profileShowcase) || process.argv.includes("--chat-showcase");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
 }
@@ -111,7 +114,8 @@ async function respond(req, res) {
   const speedProbe = chatShowcase && prompt === "preview-speed";
   const patchSaved = patchApplied && (await readFile(join(sandboxProject, "src", "Demo.kt"), "utf8")).includes('"modern"');
   const historyIndex = historyShowcase ? /^history-qa-(\d{3})$/u.exec(prompt)?.[1] : undefined;
-  const chunks = renderFixture?.chunks ?? (historyIndex ? [`合成历史回复 QA-HISTORY-${historyIndex}。用于验证跨页查找和定位。`] : longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
+  const profileReply = profileShowcase && prompt === "qa-desktop-profile" ? [`验收电脑 ${profileShowcase} 的历史回复。`] : undefined;
+  const chunks = renderFixture?.chunks ?? profileReply ?? (historyIndex ? [`合成历史回复 QA-HISTORY-${historyIndex}。用于验证跨页查找和定位。`] : longReply ? markdownDemoChunks() : patchApplied ? (patchSaved ? [
     "检查 `src/Demo.kt:1` 的文件变更。\n\n",
     "补丁验收完成。",
   ] : ["示例补丁未写入，请检查测试环境的工作区权限。"]) : speedProbe ? [
@@ -205,7 +209,8 @@ try {
   const phoneAddress = emulatorLan ? `10.0.2.2:${port}` : address;
   await writeFile(desktopPairing, JSON.stringify({ relayUrl: `ws://${address}`, token: desktopToken, key,
     workspaceRoots: [workspaces], ...mode }));
-  await writeFile(phonePairing, JSON.stringify({ url: `ws://${phoneAddress}`, token: phoneToken, key, ...mode }));
+  const name = profileShowcase ? `验收电脑 ${profileShowcase}` : undefined;
+  await writeFile(phonePairing, JSON.stringify({ url: `ws://${phoneAddress}`, token: phoneToken, key, name, ...mode }));
 
   model = createServer(respond);
   const modelPort = await listen(model);
@@ -291,18 +296,24 @@ stream_max_retries = 0
   }
   const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject,
     ...(chatShowcase ? { sandbox: "workspace-write", approvalPolicy: "never" } : {}) });
+  async function completePreviewTurn(text) {
+    const completed = new Promise((resolve) => {
+      onTurnCompleted = ({ threadId, turn }) => { if (threadId === thread.id) resolve(turn); };
+    });
+    await native("turn/start", { threadId: thread.id, input: [{ type: "text", text }] });
+    const turn = await Promise.race([completed, delay(12_000, undefined, { ref: false })]);
+    if (turn?.status !== "completed") throw new Error(`合成会话消息未完成：${text}`);
+  }
   if (historyShowcase) {
     for (let index = 1; index <= 220; index++) {
-      const completed = new Promise((resolve) => {
-        onTurnCompleted = ({ threadId, turn }) => { if (threadId === thread.id) resolve(turn); };
-      });
       const text = `history-qa-${String(index).padStart(3, "0")}`;
-      await native("turn/start", { threadId: thread.id, input: [{ type: "text", text }] });
-      const turn = await Promise.race([completed, delay(12_000, undefined, { ref: false })]);
-      if (turn?.status !== "completed") throw new Error(`合成会话第 ${index} 轮未完成`);
+      await completePreviewTurn(text);
       if (index % 50 === 0) console.log(`已生成 ${index} 轮本地测试消息`);
     }
     await native("thread/name/set", { threadId: thread.id, name: "历史查找 · 220 轮" });
+  } else if (profileShowcase) {
+    await completePreviewTurn("qa-desktop-profile");
+    await native("thread/name/set", { threadId: thread.id, name: `隔离测试 ${profileShowcase} · 会话` });
   } else {
     await native("turn/start", { threadId: thread.id, input: [{ type: "text", text: "检查 USB 预览连接" }] });
   }

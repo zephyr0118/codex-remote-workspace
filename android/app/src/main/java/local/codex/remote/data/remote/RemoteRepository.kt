@@ -123,7 +123,7 @@ class JsonSnapshot private constructor(private val encoded: String) {
     }
 }
 
-class RemoteRepository private constructor(private val application: Context) : RemoteLink.Listener {
+class RemoteRepository internal constructor(private val application: Context) : RemoteLink.Listener {
     val link = RemoteLink(this)
 
     private val connectionState = MutableStateFlow(ConnectionState())
@@ -464,8 +464,9 @@ class RemoteRepository private constructor(private val application: Context) : R
     fun hasMemoryThreadCache(scope: PeerScope, threadId: String): Boolean =
         threadId.isNotEmpty() && synchronized(memoryLock) { memoryThreads.containsKey(memoryKey(scope, threadId)) }
 
+    @MainThread
     fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: JSONObject) {
-        if (threadId.isEmpty()) return
+        if (threadId.isEmpty() || scope != peerScope()) return
         val serialized = record.toString()
         if (serialized.length > 1_200_000) return
         synchronized(memoryLock) { memoryThreads[memoryKey(scope, threadId)] = serialized }
