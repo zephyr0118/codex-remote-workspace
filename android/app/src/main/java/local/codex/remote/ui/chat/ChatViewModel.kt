@@ -35,6 +35,7 @@ import local.codex.remote.EncryptedCache
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.AttachmentUiState
+import local.codex.remote.data.model.CachedThreadHistory
 import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.DiffDocument
 import local.codex.remote.data.model.diffDocument
@@ -209,7 +210,7 @@ class ChatViewModel(
         if (memSnapshot != null) {
             restoreCache(memSnapshot)
         } else {
-            cache?.read(cacheRecord, ::restoreCache)
+            cache?.read(cacheRecord, CachedThreadHistory::fromDisk, ::restoreCache)
         }
         cache?.readConfirmed(composerRecord, ::restoreComposerDraft)
     }
@@ -348,25 +349,24 @@ class ChatViewModel(
     private fun ownsPeer(scope: PeerScope): Boolean =
         ownerPeer.profileId == scope.profileId && ownerPeer.generation == scope.generation
 
-    private fun restoreCache(record: JSONObject?) {
+    private fun restoreCache(cached: CachedThreadHistory?) {
         if (closed || cacheReady || !ownsPeer(repository.peerScope())) return
         cacheReady = true
-        if (record?.optInt("version") == 1 && Json.string(record, "threadId") == threadId) {
-            record.optJSONObject("history")?.let { snapshot ->
-                timeline.restore(snapshot)
-                history.restoreCheckpoint(record)
-                val savedEpoch = Json.string(record, "seenEpoch")
-                val bridgeEpoch = repository.synchronization.value.epoch
-                if (savedEpoch.isNotEmpty() && (bridgeEpoch.isEmpty() || bridgeEpoch == savedEpoch)) {
-                    epoch = savedEpoch
-                    seenSequence = record.optLong("seenSequence").coerceAtLeast(0)
-                }
-                val name = Json.string(record, "title")
-                if (name.isNotEmpty()) mutableState.update { state ->
-                    if (state.title.isBlank() || state.title == "未命名会话") state.copy(title = name) else state
-                }
-                publishTimeline(loaded = true)
+        val record = cached?.header()
+        if (cached != null && record != null && record.optInt("version") == 1 && Json.string(record, "threadId") == threadId) {
+            timeline.restore(cached.snapshot)
+            history.restoreCheckpoint(record)
+            val savedEpoch = Json.string(record, "seenEpoch")
+            val bridgeEpoch = repository.synchronization.value.epoch
+            if (savedEpoch.isNotEmpty() && (bridgeEpoch.isEmpty() || bridgeEpoch == savedEpoch)) {
+                epoch = savedEpoch
+                seenSequence = record.optLong("seenSequence").coerceAtLeast(0)
             }
+            val name = Json.string(record, "title")
+            if (name.isNotEmpty()) mutableState.update { state ->
+                if (state.title.isBlank() || state.title == "未命名会话") state.copy(title = name) else state
+            }
+            publishTimeline(loaded = true)
         }
         if (cacheEventGap) duringCache.clear()
         while (duringCache.isNotEmpty()) accept(duringCache.removeFirst())
@@ -376,15 +376,18 @@ class ChatViewModel(
 
     private fun snapshotToMemoryCache(scope: PeerScope) {
         if (!ownsPeer(scope) || scope != repository.peerScope() || !timeline.hasNativeItems()) return
+        repository.putMemoryThreadCache(scope, threadId, captureHistoryCache())
+    }
+
+    private fun captureHistoryCache(): CachedThreadHistory {
         val snapshot = timeline.snapshot()
-        val record = history.checkpoint(snapshot)
+        val header = history.checkpoint(snapshot)
             .put("version", 1)
             .put("threadId", threadId)
             .put("title", uiState.value.title)
             .put("seenEpoch", epoch)
             .put("seenSequence", seenSequence)
-            .put("history", snapshot.json())
-        repository.putMemoryThreadCache(scope, threadId, record)
+        return CachedThreadHistory(header, snapshot)
     }
 
     fun flushCache() {
@@ -395,10 +398,8 @@ class ChatViewModel(
         cacheWriteInFlight = true
         val writer = generation
         val capturedRevision = cacheRevision
-        val snapshot = timeline.snapshot()
-        val record = history.checkpoint(snapshot).put("version", 1).put("threadId", threadId).put("title", uiState.value.title)
-            .put("seenEpoch", epoch).put("seenSequence", seenSequence)
-        storage.writeConfirmed(cacheRecord, { record.put("history", snapshot.json()) }) { saved ->
+        val record = captureHistoryCache()
+        storage.writeConfirmed(cacheRecord, record::diskRecord) { saved ->
             if (writer != generation) return@writeConfirmed
             cacheWriteInFlight = false
             if (saved) {

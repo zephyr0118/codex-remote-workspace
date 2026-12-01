@@ -297,12 +297,12 @@ internal class SessionHistory(
             response: JSONObject,
             timeline: Timeline,
             mergedOldest: String,
-        ): JSONObject {
+        ): CachedThreadHistory {
             val olderCursor = Json.string(response, "nextCursor")
             val olderAnchor = if (olderCursor.isNotEmpty()) {
                 mergedOldest.ifEmpty { timeline.view().rows().firstOrNull()?.id().orEmpty() }
             } else ""
-            return Json.of(
+            val header = Json.of(
                 "version", 1,
                 "schemaVersion", CACHE_SCHEMA_VERSION,
                 "threadId", threadId,
@@ -319,8 +319,8 @@ internal class SessionHistory(
                 "savedMarker", "",
                 "latestStartedAt", 0,
                 "needOlderCursor", false,
-                "history", timeline.snapshot().json(),
             )
+            return CachedThreadHistory(header, timeline.snapshot())
         }
     }
 }

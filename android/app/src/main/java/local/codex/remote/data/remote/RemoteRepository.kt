@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.ConnectionConfig
 import local.codex.remote.EncryptedCache
 import local.codex.remote.RemoteLink
+import local.codex.remote.data.model.CachedThreadHistory
 import local.codex.remote.data.model.ModelOptionUiState
 import org.json.JSONObject
 import java.util.Collections
@@ -447,29 +448,25 @@ class RemoteRepository internal constructor(private val application: Context) : 
 
     private data class CachedModels(val scope: PeerScope, val items: List<ModelOptionUiState>, val savedAtMs: Long)
     private val memoryLock = Any()
-    private val memoryThreads = object : LinkedHashMap<String, String>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 16
+    private data class MemoryThreadKey(val scope: PeerScope, val threadId: String)
+    private val memoryThreads = object : LinkedHashMap<MemoryThreadKey, CachedThreadHistory>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<MemoryThreadKey, CachedThreadHistory>?): Boolean =
+            size > 16
     }
     @Volatile private var cachedModels: CachedModels? = null
 
-    private fun memoryKey(scope: PeerScope, threadId: String): String =
-        "$scope|$threadId"
-
-    fun getMemoryThreadCache(scope: PeerScope, threadId: String): JSONObject? {
+    internal fun getMemoryThreadCache(scope: PeerScope, threadId: String): CachedThreadHistory? {
         if (threadId.isEmpty()) return null
-        val raw = synchronized(memoryLock) { memoryThreads[memoryKey(scope, threadId)] } ?: return null
-        return runCatching { JSONObject(raw) }.getOrNull()
+        return synchronized(memoryLock) { memoryThreads[MemoryThreadKey(scope, threadId)] }
     }
 
     fun hasMemoryThreadCache(scope: PeerScope, threadId: String): Boolean =
-        threadId.isNotEmpty() && synchronized(memoryLock) { memoryThreads.containsKey(memoryKey(scope, threadId)) }
+        threadId.isNotEmpty() && synchronized(memoryLock) { memoryThreads.containsKey(MemoryThreadKey(scope, threadId)) }
 
     @MainThread
-    fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: JSONObject) {
-        if (threadId.isEmpty() || scope != peerScope()) return
-        val serialized = record.toString()
-        if (serialized.length > 1_200_000) return
-        synchronized(memoryLock) { memoryThreads[memoryKey(scope, threadId)] = serialized }
+    internal fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: CachedThreadHistory) {
+        if (threadId.isEmpty() || scope != peerScope() || record.retainedCharacters > 1_200_000) return
+        synchronized(memoryLock) { memoryThreads[MemoryThreadKey(scope, threadId)] = record }
     }
 
     fun getCachedModels(scope: PeerScope, maxAgeMs: Long = 600_000L): List<ModelOptionUiState>? {

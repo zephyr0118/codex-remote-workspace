@@ -20,7 +20,7 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S2 | UI-02 | P1 / E | FIXED | 消息发送状态、禁用原因与离线写草稿 | `ChatComposer.kt`、`ChatScreen.kt` | T03/T16 | 离线和同步可编辑，发送控件说明禁用原因，回执等待及准备阶段有状态。 | T03 回执、T16 飞行模式文字草稿通过 |
 | S2 | UI-03 | P1 / R | FIXED | 键盘、输入法和发送行为需完善 | `ChatScreen.kt`、`ChatComposer.kt` | T06 | 共享全屏编辑、超限拒绝、收到回执后遵循原键盘偏好。AOSP 拉起软键盘并打开全屏编辑，原草稿可见。 | T06 AOSP 子例通过，多输入法 NOT_RUN |
 | S2 | UI-04 | P1 / C | FIXED | 对话、活动、Diff 切换可能销毁滚动位置/阅读状态 | `ChatScreen.kt`、`ChatMessageList.kt`、`DiffScreen.kt` | T05/T14 | 为每个标签和最近八个会话保存滚动与展开状态，Diff 按文件路径保留展开状态。 | 模拟器三标签与对话阅读位置恢复通过，T05/T14 完整矩阵待测 |
-| S2 | UI-05 | P1 / R | FIXED | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 按输入来源暂停自动跟随，尾部信号随布局变化，在帧边界跟底。点击标题明确回到最新。 | T05 1000 delta 与录像 NOT_RUN |
+| S2 | UI-05 | P1 / R | FIXED | 流式跟底、历史加载与手动阅读可能发生跳动 | `ChatMessageList.kt` | T05 | 按输入来源暂停自动跟随，尾部信号随布局变化。3.2.16 保留普通发送前已有的跟随状态，迟到回执到达后继续显示最新输出。 | 窄屏延迟回执 4 秒后仍可见长回复末尾。T05 1000 delta 与录像待测 |
 | S2 | UI-06 | P1 / C | FIXED | Markdown 首次解析期间显示空白，占位缺少内容反馈 | `ChatMessageList.kt`、`ReplyMarkdown.kt` | T05/T14 | 异步排版初始显示纯文本预览或接收提示，并保持消息锚点。 | T05/T14 大文本与异常语法矩阵 NOT_RUN |
 | S2 | UI-07 | P1 / E | FIXED | 富文本阅读能力：代码、数学、表格、可复制内容 | `MarkdownDocument.kt`、`MarkdownRenderer.kt`、`CodeReader.kt` | T14 | 全屏表格可复制已加载内容的 TSV，保留既有代码阅读器与源码回退。 | T14 大表和长代码矩阵 NOT_RUN |
 | S2 | UI-08 | P1 / R | FIXED | 图片、截图、附件预览与压缩质量反馈 | `SessionAttachments.kt`、`ChatMessageList.kt`、`DesktopImageDownload.java` | T07/T08/T14 | 发送前图片详情展示压缩后尺寸和大小，预览加载显示阶段。原附件限制沿用 V2。 | T07/T08/T14 NOT_RUN |
@@ -35,7 +35,7 @@ C 为源码行为，R 为待复现风险，E 为体验或工程目标。状态�
 | S3 | PERF-05 | P1 / R | FIXED | 大代码块、高亮与 Diff 展开可能造成高布局成本 | `CodeReader.kt`、`DiffScreen.kt`、`CodeSyntax.kt` | T14/T21 | 超大代码保留全部文本，限制语法高亮成本并加末行定位与查找防抖。 | 5001 行和超长行单测通过，20k/100 文件 UI NOT_RUN |
 | S3 | PERF-06 | P1 / R | FIXED | 网络帧处理主线程积压与过高的消息大小边界 | `RemoteLink.java`、`protocol.mjs`、`main.go` | T08/T12/T23 | 手机接收按本身加密负载上限约束，后台解码，主线程有界批处理；积压后重连重放。 | 合法上限和拥塞 Android 压测 NOT_RUN |
 | S3 | PERF-07 | P1 / C | FIXED | 磁盘缓存写入失败不可见，内存 dirty 已清除 | `EncryptedCache.java`、`ChatViewModel.kt`、`DraftStore.java` | T18 | 写入失败保留 dirty，显示离线历史缓存失败提示，有限退避。旧写回执按会话 generation 丢弃。 | 磁盘满和 Keystore 故障矩阵 NOT_RUN |
-| S3 | PERF-08 | P1 / R | OPEN | 缓存构建仍可能占用主线程与大量对象 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 单会话只允许一个缓存写入在途，后续变化合并到最新版本。快照仍在主线程构建。 | 10 分钟 trace NOT_RUN |
+| S3 | PERF-08 | P1 / R | OPEN | 长会话缓存的主线程耗时、增量写入和长时流式表现 | `ChatViewModel.kt`、`Timeline.java`、`EncryptedCache.java` | T21 | 3.2.16 使用不可变最近消息快照作为内存缓存，去掉整段 JSON 往返。旧磁盘记录在后台解析，快照复制只保留最近的候选行，原有单会话写入合并继续生效。 | 一加 12 尺寸 5000 行模拟基准 p50，保存 9.88→1.21 ms，恢复 13.03→5.11 ms。3.2.11 缓存断网升级读取通过。增量持久化和 10 分钟 trace 待做 |
 | S3 | PERF-09 | P1 / C | OPEN | 草稿容量与保存策略会无提示淘汰旧草稿 | `DraftStore.java`、`ChatViewModel.kt` | T07/T16/T18 | 持久化每会话加密草稿已在 S1 落地，追加或粘贴超限不静默截断。总配额清理入口仍待实现。 | T16 重启文字通过，21+ 草稿 NOT_RUN |
 | S3 | PERF-10 | P1 / R | FIXED | 缩略图与附件内存、缓存生命周期 | `ChatMessageList.kt`、`SessionAttachments.kt`、`Timeline.java` | T14/T21 | 缩略图限定当前电脑和会话，后台去重串行解码，缓存预算计入源文本与位图。 | 100 张图片和低内存 NOT_RUN |
 | S3 | PERF-11 | P1 / E | FIXED | 分块附件传输效率与进度反馈 | `AttachmentUpload.java`、`ChatViewModel.kt`、`operations.mjs` | T08 | 保留断点续传和已有分块上限，上传显示基于确认字节的平均速度。32 MiB 模拟器至本机桥接文件已逐字节哈希对齐。 | T08 32 MiB 基础传输通过，弱网/公网吞吐 NOT_RUN |

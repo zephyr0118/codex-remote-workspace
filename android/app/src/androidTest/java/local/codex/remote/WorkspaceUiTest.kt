@@ -672,7 +672,15 @@ class WorkspaceUiTest {
     }
 
     @Test fun longMarkdownReadingPositionSurvivesTabChange() = withRenderingFixture {
-        sendFixture("preview-format-reading-position", "READ-POSITION-END")
+        val prompt = "preview-format-reading-position"
+        enterFixturePrompt(prompt)
+        awaitNode("普通发送已收到回执", freshTree = true) {
+            it.isEditable && it.isVisibleToUser && !matches(it, prompt, false)
+        }
+        awaitNode("普通发送后跟随长回复末尾", freshTree = true) {
+            it.isVisibleToUser && matches(it, "READ-POSITION-END", false)
+        }
+        await("引用回复")
         fun section(): AccessibilityNodeInfo = awaitNode("长回复第 22 节", timeoutMs = 8_000L, freshTree = true) {
             it.isVisibleToUser && matches(it, "READ-BOOKMARK-22", true)
         }
@@ -803,6 +811,26 @@ class WorkspaceUiTest {
             }
             tap(file)
             await("电脑在线", exact = false)
+        }
+    }
+
+    @Test fun cachedLongConversationReopensAfterProcessRestartsOffline() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("offlineHistoryFixture") == "true" && Build.HARDWARE == "ranchu")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            try {
+                tap("历史查找 · 220 轮")
+                awaitLiveConnectionStatus("手机已断网", timeoutMs = 15_000L)
+                awaitNode("恢复离线长会话最后一条消息", freshTree = true) {
+                    it.isVisibleToUser && matches(it, "QA-HISTORY-220", exact = false)
+                }
+                val composer = awaitNode("离线输入框可编辑", freshTree = true) { it.isVisibleToUser && it.isEditable }
+                assertTrue(composer.isEnabled)
+                capture("offline-long-history")
+            } catch (failure: AssertionError) {
+                capture("offline-long-history-failure")
+                throw failure
+            }
         }
     }
 

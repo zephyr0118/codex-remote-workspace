@@ -249,6 +249,49 @@ public final class Timeline {
                              String status, boolean deferred, boolean seen, boolean deltaOnly, boolean settled,
                              boolean clipped, long startedAt, List<ConversationQuestions.Question> questions,
                              List<Integer> bridgeAttachmentOffsets) {
+        static SavedItem read(JSONObject row, String id, String type) {
+            JSONArray offsets = row.optJSONArray("bridgeAttachmentOffsets");
+            List<Integer> positions = null;
+            if (offsets != null) {
+                positions = new ArrayList<>();
+                for (int i = 0; i < offsets.length(); i++) positions.add(offsets.optInt(i, -1));
+                positions = Collections.unmodifiableList(positions);
+            }
+            return new SavedItem(id, Json.string(row, "turn"), type, Json.string(row, "title"),
+                Json.string(row, "text"), Json.string(row, "detail"), Json.string(row, "status"),
+                row.optBoolean("deferred"), row.optBoolean("seen"), row.optBoolean("deltaOnly"),
+                row.optBoolean("settled"), row.optBoolean("clipped"), row.optLong("startedAt"),
+                ConversationQuestions.read(row.optJSONArray("questions")), positions);
+        }
+
+        long retainedCharacters() {
+            long size = 180L + id.length() + turn.length() + type.length() + title.length() + text.length()
+                + detail.length() + status.length();
+            for (ConversationQuestions.Question question : questions) {
+                size += 64L + question.title().length();
+                for (String option : question.options()) size += 8L + option.length();
+            }
+            if (bridgeAttachmentOffsets != null) size += 10L * bridgeAttachmentOffsets.size();
+            return size;
+        }
+
+        Item restore() {
+            Item item = new Item(id, turn, type, Json.first(title, label(type)));
+            item.put(text);
+            if (type.equals("userMessage")) restoreAttachmentProjection(item, bridgeAttachmentOffsets);
+            item.questions = questions;
+            item.detail = detail;
+            item.status = status;
+            if (type.equals("commandExecution")) item.exitCode = cachedExitCode(status);
+            item.outputDeferred = deferred;
+            item.nativeSeen = seen;
+            item.deltaOnly = deltaOnly;
+            item.settled = settled;
+            item.clipped = clipped;
+            item.startedAtMs = startedAt;
+            return item;
+        }
+
         JSONObject json() {
             return Json.of("id", id, "turn", turn, "type", type, "title", title, "text", text, "detail", detail,
                 "status", status, "deferred", deferred, "seen", seen, "deltaOnly", deltaOnly,
@@ -260,6 +303,30 @@ public final class Timeline {
 
     public record Snapshot(List<SavedItem> items, String activeTurn, String latestTurn, String latestStatus, String diff,
                            long totalTokens, long latestRequestTokens, long contextWindow, boolean trimmed) {
+        public Snapshot {
+            items = Collections.unmodifiableList(new ArrayList<>(items));
+        }
+
+        public long retainedCharacters() {
+            long size = (long) activeTurn.length() + latestTurn.length() + latestStatus.length() + diff.length();
+            for (SavedItem item : items) size += item.retainedCharacters();
+            return size;
+        }
+
+        public static Snapshot read(JSONObject cache) {
+            LinkedHashMap<String, SavedItem> saved = new LinkedHashMap<>();
+            for (JSONObject row : Json.rows(cache.optJSONArray("rows"))) {
+                String id = Json.string(row, "id");
+                String type = Json.string(row, "type");
+                if (id.isEmpty() || type.isEmpty() || saved.size() >= CACHE_ROWS) continue;
+                saved.put(id, SavedItem.read(row, id, type));
+            }
+            return new Snapshot(new ArrayList<>(saved.values()), Json.string(cache, "activeTurn"),
+                Json.string(cache, "latestTurn"), Json.string(cache, "latestStatus"), Json.string(cache, "diff"),
+                cache.optLong("totalTokens"), cache.optLong("latestRequestTokens"), cache.optLong("contextWindow"),
+                cache.optBoolean("trimmed"));
+        }
+
         public JSONObject json() {
             JSONArray rows = new JSONArray();
             for (SavedItem item : items) rows.put(item.json());
@@ -277,11 +344,14 @@ public final class Timeline {
     }
 
     public Snapshot snapshot() {
-        List<Item> all = new ArrayList<>(items.values());
-        List<SavedItem> saved = new ArrayList<>();
+        List<Item> recent = new ArrayList<>(Math.min(items.size(), CACHE_ROWS));
+        var rows = items.values().iterator();
+        for (int skip = items.size() - CACHE_ROWS; skip > 0; skip--) rows.next();
+        while (rows.hasNext()) recent.add(rows.next());
+        List<SavedItem> saved = new ArrayList<>(recent.size());
         int budget = CACHE_TOTAL_CHARS;
-        for (int i = all.size() - 1; i >= 0 && saved.size() < CACHE_ROWS && budget > 256; i--) {
-            Item item = all.get(i);
+        for (int i = recent.size() - 1; i >= 0 && budget > 256; i--) {
+            Item item = recent.get(i);
             int keep = Math.min(item.text.length(), Math.min(CACHE_ITEM_CHARS, budget));
             int questionChars = 0;
             for (ConversationQuestions.Question question : item.questions) {
@@ -297,42 +367,28 @@ public final class Timeline {
         }
         Collections.reverse(saved);
         return new Snapshot(saved, activeTurn, latestTurn, latestStatus, truncate(diff, 16_000),
-            totalTokens, latestRequestTokens, contextWindow, saved.size() < all.size());
+            totalTokens, latestRequestTokens, contextWindow, saved.size() < items.size());
     }
 
     public void restore(JSONObject cache) {
+        restore(Snapshot.read(cache));
+    }
+
+    public void restore(Snapshot snapshot) {
         LinkedHashMap<String, Item> saved = new LinkedHashMap<>();
-        for (JSONObject row : Json.rows(cache.optJSONArray("rows"))) {
-            String id = Json.string(row, "id");
-            String type = Json.string(row, "type");
-            if (id.isEmpty() || type.isEmpty() || saved.size() >= CACHE_ROWS) continue;
-            Item item = new Item(id, Json.string(row, "turn"), type, Json.first(Json.string(row, "title"), label(type)));
-            item.put(Json.string(row, "text"));
-            if (type.equals("userMessage")) restoreAttachmentProjection(item, row.optJSONArray("bridgeAttachmentOffsets"));
-            item.questions = ConversationQuestions.read(row.optJSONArray("questions"));
-            item.detail = Json.string(row, "detail");
-            item.status = Json.string(row, "status");
-            if (type.equals("commandExecution")) item.exitCode = cachedExitCode(item.status);
-            item.outputDeferred = row.optBoolean("deferred");
-            item.nativeSeen = row.optBoolean("seen");
-            item.deltaOnly = row.optBoolean("deltaOnly");
-            item.settled = row.optBoolean("settled");
-            item.clipped = row.optBoolean("clipped");
-            item.startedAtMs = row.optLong("startedAt");
-            saved.put(id, item);
-        }
+        for (SavedItem row : snapshot.items()) saved.put(row.id(), row.restore());
         saved.putAll(items);
         items.clear();
         items.putAll(saved);
         changedOrder = true;
         if (turnChanged == 0) {
-            activeTurn = Json.string(cache, "activeTurn");
-            latestTurn = Json.string(cache, "latestTurn");
-            latestStatus = Json.string(cache, "latestStatus");
-            diff = Json.first(diff, Json.string(cache, "diff"));
-            if (totalTokens == 0) totalTokens = cache.optLong("totalTokens");
-            if (latestRequestTokens == 0) latestRequestTokens = cache.optLong("latestRequestTokens");
-            if (contextWindow == 0) contextWindow = cache.optLong("contextWindow");
+            activeTurn = snapshot.activeTurn();
+            latestTurn = snapshot.latestTurn();
+            latestStatus = snapshot.latestStatus();
+            diff = Json.first(diff, snapshot.diff());
+            if (totalTokens == 0) totalTokens = snapshot.totalTokens();
+            if (latestRequestTokens == 0) latestRequestTokens = snapshot.latestRequestTokens();
+            if (contextWindow == 0) contextWindow = snapshot.contextWindow();
         }
     }
 
@@ -864,14 +920,17 @@ public final class Timeline {
         if (!result.isEmpty()) row.body = truncate(body.toString(), MAX_TEXT);
     }
 
-    private static void restoreAttachmentProjection(Item row, JSONArray storedOffsets) {
+    private static void restoreAttachmentProjection(Item row, List<Integer> storedOffsets) {
+        if (storedOffsets != null && storedOffsets.isEmpty()) {
+            row.bridgeAttachmentOffsets = Collections.emptyList();
+            return;
+        }
         String[] lines = row.text.toString().split("\n", -1);
         int[] offsets = new int[lines.length];
         for (int index = 1; index < lines.length; index++) offsets[index] = offsets[index - 1] + lines[index - 1].length() + 1;
         Map<Integer, BridgeAttachment> documents = new LinkedHashMap<>();
         if (storedOffsets != null) {
-            java.util.HashSet<Integer> stored = new java.util.HashSet<>();
-            for (int index = 0; index < storedOffsets.length(); index++) stored.add(storedOffsets.optInt(index, -1));
+            Set<Integer> stored = new HashSet<>(storedOffsets);
             for (int index = 0; index < lines.length; index++) {
                 BridgeAttachment document = stored.contains(offsets[index]) ? bridgeAttachment(lines[index]) : null;
                 if (document != null) documents.put(index, document);

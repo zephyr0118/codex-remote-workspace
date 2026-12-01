@@ -148,7 +148,7 @@ class V5UxHelpersTest {
             threadId = "th1", title = "Test", epoch = "e1",
             response = Json.of("nextCursor", "cur-2", "backwardsCursor", "back-1"),
             timeline = timeline, mergedOldest = "",
-        )
+        ).diskRecord()
         assertEquals(2, prefetch.optInt("schemaVersion"))
         assertEquals("m1", prefetch.optString("olderAnchor"))
         assertTrue(local.codex.remote.ui.home.isNewerVersion("v3.0.1", "3.0.0"))

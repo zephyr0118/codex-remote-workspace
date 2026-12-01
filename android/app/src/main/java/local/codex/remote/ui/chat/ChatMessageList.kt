@@ -492,8 +492,9 @@ fun ChatMessageList(
                     following = false
                     hasDragged = false
                 }
-                list.scrollToItem(index + historyOffset)
-                if (!list.nearEnd(threshold)) following = false
+                // Following views resume at the tail when the receipt is consumed. The reply may
+                // have filled the viewport already, so revealing the prompt would jump backward.
+                if (!following) list.scrollToItem(index + historyOffset)
                 onSentMessageHandled(id)
             } else {
                 list.scrollToItem(index + historyOffset)

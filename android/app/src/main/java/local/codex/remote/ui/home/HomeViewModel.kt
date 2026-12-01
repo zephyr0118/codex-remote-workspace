@@ -26,6 +26,7 @@ import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.PendingRequestUiState
 import local.codex.remote.data.model.ProjectUiState
+import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.data.remote.JsonSnapshot
 import local.codex.remote.data.remote.RemoteRepository
@@ -227,13 +228,15 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         "deferOutput", Json.of("commandExecution", true, "mcpToolCall", true),
                     )
                     val response = withTimeout(5_000L) { repository.call("thread/items/list", args) }
-                    val rows = Json.rows(response.optJSONArray("data"))
-                    if (rows.isNotEmpty()) {
-                        val timeline = Timeline()
-                        val merged = timeline.mergeEntries(rows, "", timeline.revision())
-                        val record = local.codex.remote.data.model.SessionHistory.buildPrefetchRecord(
-                            thread.id, thread.title, epoch, response, timeline, merged.oldest(),
-                        )
+                    val record = withContext(Dispatchers.Default) {
+                        val rows = Json.rows(response.optJSONArray("data"))
+                        if (rows.isEmpty()) null else {
+                            val timeline = Timeline()
+                            val merged = timeline.mergeEntries(rows, "", timeline.revision())
+                            SessionHistory.buildPrefetchRecord(thread.id, thread.title, epoch, response, timeline, merged.oldest())
+                        }
+                    }
+                    if (record != null && !repository.hasMemoryThreadCache(scope, thread.id)) {
                         repository.putMemoryThreadCache(scope, thread.id, record)
                     }
                 }

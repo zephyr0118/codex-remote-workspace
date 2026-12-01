@@ -12,6 +12,7 @@ const key = decodeKey(config.key);
 const Socket = globalThis.WebSocket;
 const dropUploadReceipt = process.env.CODEX_REMOTE_PREVIEW_DROP_UPLOAD_ACK === "1";
 const dropQueueReceipt = process.env.CODEX_REMOTE_PREVIEW_DROP_QUEUE_ACK === "1";
+const delayStartReceipt = process.env.CODEX_REMOTE_PREVIEW_DELAY_START_ACK === "1";
 const queueWrites = new Set(["thread/queue/reorder", "thread/queue/delete", "thread/queue/start"]);
 const queueReceipts = new Map();
 const droppedQueueReceipts = new Set();
@@ -19,6 +20,7 @@ const droppedUploads = new Set();
 let uploadChunk;
 let targetId;
 let dropped = false;
+const delayedStarts = new Set();
 
 function decode(packet) {
   try {
@@ -41,10 +43,24 @@ globalThis.WebSocket = class PreviewSocket extends Socket {
       }
       if (!targetId && request?.method === "turn/start" &&
           request.params?.input?.some((item) => item.type === "text" && item.text === "preview-drop-ack")) targetId = request.id;
+      if (delayStartReceipt && request?.method === "turn/start" &&
+          request.params?.input?.some((item) => item.type === "text" && item.text === "preview-format-reading-position")) {
+        delayedStarts.add(request.id);
+      }
     });
   }
 
   send(packet) {
+    if (delayedStarts.size) {
+      const message = decode(packet);
+      if (message?.type === "result" && delayedStarts.delete(message.id) && message.ok === true) {
+        process.stderr.write("Long reply fixture delayed the normal send acknowledgement\n");
+        setTimeout(() => {
+          if (this.readyState === Socket.OPEN) super.send(packet);
+        }, 4_000).unref();
+        return;
+      }
+    }
     if (queueReceipts.size) {
       const message = decode(packet);
       const method = message?.type === "result" ? queueReceipts.get(message.id) : undefined;

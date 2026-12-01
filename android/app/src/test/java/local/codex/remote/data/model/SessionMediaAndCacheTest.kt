@@ -86,4 +86,30 @@ class SessionMediaAndCacheTest {
         assertEquals("", Json.string(refreshed, "olderCursor"))
         assertEquals("", Json.string(refreshed, "forwardCursor"))
     }
+
+    @Test fun memoryAndEncryptedHistoryRecordsRestoreTheSameMessagesAndPagination() {
+        val markdown = "汉字 **粗体**\n\n```kotlin\nval n = 1\n```"
+        val timeline = Timeline().apply {
+            restore(Json.of("rows", JSONArray()
+                .put(Json.of("id", "prompt", "turn", "t1", "type", "userMessage", "text", "  保留原始空格  ", "seen", true))
+                .put(Json.of("id", "reply", "turn", "t1", "type", "agentMessage", "text", markdown, "seen", true, "settled", true)),
+                "latestTurn", "t1", "latestStatus", "completed", "totalTokens", 77))
+        }
+        val header = Json.of("version", 1, "threadId", "t", "olderCursor", "prev", "olderAnchor", "prompt")
+        val record = CachedThreadHistory(header, timeline.snapshot())
+        header.put("olderCursor", "wrong")
+        timeline.clear()
+
+        val disk = checkNotNull(CachedThreadHistory.fromDisk(JSONObject(record.diskRecord().toString())))
+        for (copy in listOf(record, disk)) {
+            val reopened = Timeline().apply { restore(copy.snapshot) }
+            val history = SessionHistory("t", reopened, { true }) { _, _ -> error("cached history is local") }
+            history.restoreCheckpoint(copy.header())
+            assertTrue(history.canLoadEarlier)
+            assertEquals("prev", history.checkpoint(reopened.snapshot()).optString("olderCursor"))
+            assertEquals(listOf("  保留原始空格  ", markdown), reopened.view().rows().map { it.text() })
+            assertEquals("completed", reopened.view().latestStatus())
+            assertEquals(77L, reopened.view().totalTokens())
+        }
+    }
 }

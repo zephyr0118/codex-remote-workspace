@@ -246,9 +246,11 @@ stream_max_retries = 0
   if (process.argv.includes("--trace")) env.CODEX_REMOTE_PREVIEW_TRACE = "1";
   const dropUploadReceipt = process.argv.includes("--drop-upload-ack");
   const dropQueueReceipt = process.argv.includes("--drop-queue-ack");
+  const delayStartReceipt = process.argv.includes("--delay-start-ack");
   if (dropUploadReceipt) env.CODEX_REMOTE_PREVIEW_DROP_UPLOAD_ACK = "1";
   if (dropQueueReceipt) env.CODEX_REMOTE_PREVIEW_DROP_QUEUE_ACK = "1";
-  const faultArguments = process.argv.includes("--v3-drop-first-ack") || dropUploadReceipt || dropQueueReceipt
+  if (delayStartReceipt) env.CODEX_REMOTE_PREVIEW_DELAY_START_ACK = "1";
+  const faultArguments = process.argv.includes("--v3-drop-first-ack") || dropUploadReceipt || dropQueueReceipt || delayStartReceipt
     ? ["--import", new URL("../tests/drop-preview-receipt.mjs", import.meta.url).href] : [];
   bridge = spawn(process.execPath, [...faultArguments, join(root, "desktop", "bridge.mjs"), "app-server"], {
     env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],

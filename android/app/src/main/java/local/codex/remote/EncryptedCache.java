@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -73,6 +74,10 @@ public final class EncryptedCache {
     }
 
     public void read(String record, Consumer<JSONObject> ready) {
+        read(record, Function.identity(), ready);
+    }
+
+    public <T> void read(String record, Function<JSONObject, T> decode, Consumer<T> ready) {
         AtomicFile entry = entry(record);
         if (entry == null || !enabled.get()) {
             MAIN.post(() -> ready.accept(null));
@@ -81,7 +86,12 @@ public final class EncryptedCache {
         IO.execute(() -> {
             JSONObject loaded = enabled.get() ? decrypt(entry, record) : null;
             if (loaded != null) entry.getBaseFile().setLastModified(System.currentTimeMillis());
-            MAIN.post(() -> ready.accept(enabled.get() ? loaded : null));
+            T decoded = null;
+            try {
+                if (loaded != null && enabled.get()) decoded = decode.apply(loaded);
+            } catch (RuntimeException malformed) { /* Obsolete cache records can be downloaded again. */ }
+            T value = decoded;
+            MAIN.post(() -> ready.accept(enabled.get() ? value : null));
         });
     }
 

@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import local.codex.remote.data.model.CachedThreadHistory
 import local.codex.remote.data.remote.RemoteRepository
 import local.codex.remote.ui.chat.ChatViewModel
 import org.json.JSONArray
@@ -42,7 +43,7 @@ class SessionCacheIsolationTest {
         next.clear()
         val record = repository.getMemoryThreadCache(newDesktop, thread)
         assertNotNull("关闭当前电脑的会话仍应保留缓存", record)
-        assertTrue(record.toString().contains("B 的历史"))
+        assertTrue(record!!.diskRecord().toString().contains("B 的历史"))
     }
 
     @Test fun closingChatAfterAccountChangeCannotPopulateNewAccountCache() = withRepositoryOnMain { repository ->
@@ -67,8 +68,9 @@ class SessionCacheIsolationTest {
             val desktop = pairing(39124, "重连测试电脑")
             repository.connect(desktop)
             val encrypted = checkNotNull(EncryptedCache.forPairing(runner.targetContext, desktop))
-            repository.putMemoryThreadCache(repository.peerScope(), thread, Json.of(
-                "version", 1, "threadId", thread, "seenEpoch", "prior-bridge", "history", history(cached),
+            repository.putMemoryThreadCache(repository.peerScope(), thread, CachedThreadHistory(
+                Json.of("version", 1, "threadId", thread, "seenEpoch", "prior-bridge"),
+                Timeline.Snapshot.read(history(cached)),
             ))
             val factory = ChatViewModel.factory(repository, thread, "重连测试", initialDraft = draft, cache = encrypted)
             ViewModelProvider(store, factory)[ChatViewModel::class.java]
