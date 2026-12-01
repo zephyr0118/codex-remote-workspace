@@ -31,7 +31,7 @@ jobs:
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "${SDKMANAGER}" --channel=3 --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" --channel=3 "platforms;android-37" "build-tools;37.0.0" "platform-tools" || (
+          "${SDKMANAGER}" --channel=3 "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" || (
             echo "尝试列出可用 android-37/36 包："
             "${SDKMANAGER}" --channel=3 --list | grep -E "platforms;android-3[567]|build-tools;3[567]" | head -n 30
             exit 1
