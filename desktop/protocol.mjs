@@ -14,6 +14,9 @@ const receiveTimeout = 45_000;
 const watchdogCadence = 2_000;
 const resumeGap = 6_000;
 const resumeProbeTimeout = 4_000;
+const outboundHighWater = 1_000_000;
+const outboundDrainInterval = 50;
+const outboundStallTimeout = 8_000;
 
 export function decodeKey(value) {
   if (typeof value !== "string" || value.length !== 44 || !base64.test(value)) throw new Error("中转加密密钥格式无效");
@@ -100,8 +103,26 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   const replayTtlMs = 30_000;
   const outboundBuffer = [];
 
+  function cancelDrain(attempt) {
+    if (attempt.drainTimer) clearTimeout(attempt.drainTimer);
+    attempt.drainTimer = undefined;
+    attempt.backpressureSince = undefined;
+  }
+
+  function waitForDrain(attempt, now) {
+    attempt.backpressureSince ??= now;
+    if (now - attempt.backpressureSince >= outboundStallTimeout) {
+      retire(attempt, 4008, "Stream recovery required");
+      return;
+    }
+    attempt.drainTimer ??= setTimeout(() => {
+      attempt.drainTimer = undefined;
+      flushOutbound(attempt);
+    }, outboundDrainInterval).unref();
+  }
+
   function flushOutbound(attempt) {
-    if (!attempt?.ready || !attempt.peer || attempt.socket?.readyState !== WebSocket.OPEN) return;
+    if (!attempt?.ready || active !== attempt || !attempt.peer || attempt.socket?.readyState !== WebSocket.OPEN) return;
     const now = Date.now();
     while (outboundBuffer.length > 0) {
       const next = outboundBuffer[0];
@@ -109,17 +130,21 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
         outboundBuffer.shift();
         continue;
       }
-      if (attempt.socket.bufferedAmount > 1_000_000) {
-        retire(attempt, 4008, "Stream recovery required");
+      if (attempt.socket.bufferedAmount > outboundHighWater) {
+        waitForDrain(attempt, now);
         return;
       }
+      cancelDrain(attempt);
       try {
         attempt.socket.send(next.sealed);
+        next.sent = true;
         outboundBuffer.shift();
       } catch {
+        retire(attempt, 4000, "Relay send failed");
         return;
       }
     }
+    cancelDrain(attempt);
   }
 
   function report(next, observed) {
@@ -134,6 +159,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     active = undefined;
     clearTimeout(attempt.handshake);
     clearInterval(attempt.watchdog);
+    cancelDrain(attempt);
     if (code !== undefined) attempt.socket?.close(code, reason);
     report("closed", observedCode);
     if (stopped) return;
@@ -202,7 +228,8 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
           attempt.peer = frame.online;
           attempt.phoneCount = !attempt.peer ? 0 : Number.isInteger(frame.count) && frame.count >= 1 && frame.count <= 4 ? frame.count : 1;
           if (attempt.peer) flushOutbound(attempt);
-          onPeer(attempt.peer);
+          else cancelDrain(attempt);
+          if (active === attempt) onPeer(attempt.peer);
         } else if (typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
         else if (frame.type === "pong" && attempt.heartbeat) lastHeartbeat = Date.now();
         else return;
@@ -249,19 +276,17 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
       let sealed;
       try { sealed = seal(key, message, gzip); } catch { return false; }
       // A request can arrive before the relay's presence update reaches this socket.
-      if (attempt?.ready && (attempt.peer || message.type === "result") && attempt.socket.readyState === WebSocket.OPEN) {
-        if (attempt.socket.bufferedAmount > 1_000_000) retire(attempt, 4008, "Stream recovery required");
-        else {
-          try {
-            if (outboundBuffer.length > 0 && attempt.peer) flushOutbound(attempt);
-            attempt.socket.send(sealed);
-            return true;
-          } catch {}
-        }
+      if (attempt?.ready && !attempt.peer && message.type === "result" &&
+          attempt.socket.readyState === WebSocket.OPEN && attempt.socket.bufferedAmount <= outboundHighWater) {
+        try { attempt.socket.send(sealed); return true; }
+        catch { retire(attempt, 4000, "Relay send failed"); }
       }
       if (!stopped && (message.type === "event" || message.type === "result")) {
-        outboundBuffer.push({ sealed, queuedAt: Date.now() });
+        const frame = { sealed, queuedAt: Date.now(), sent: false };
+        outboundBuffer.push(frame);
         while (outboundBuffer.length > maxReplayBuffer) outboundBuffer.shift();
+        flushOutbound(attempt);
+        return frame.sent;
       }
       return false;
     },

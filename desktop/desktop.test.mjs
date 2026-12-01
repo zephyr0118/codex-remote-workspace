@@ -414,6 +414,56 @@ test("desktop resume probes immediately and schedules a new socket if the old on
   } finally { link.close(); }
 });
 
+test("short relay backpressure drains queued events and results in order without reconnecting", (t) => {
+  const key = randomBytes(32);
+  const token = randomBytes(32).toString("base64url");
+  const connections = relaySocketFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const link = connectRelay({ relayUrl: "wss://relay.example", key: key.toString("base64"), token }, () => {});
+  try {
+    const socket = connections[0];
+    socket.receive({ type: "ready", heartbeat: true });
+    socket.receive({ type: "peer", online: true });
+    socket.bufferedAmount = 1_200_000;
+    const frames = [{ type: "event", seq: 1 }, { type: "result", id: "reply" }, { type: "event", seq: 2 }];
+    for (const frame of frames) assert.equal(link.deliver(frame), false);
+    t.mock.timers.tick(150);
+    assert.equal(socket.closeCode, 0);
+    assert.deepEqual(socket.sent, []);
+    socket.bufferedAmount = 0;
+    t.mock.timers.tick(50);
+    assert.deepEqual(socket.sent.map(({ sealed }) => unseal(key, sealed)), frames);
+    assert.equal(connections.length, 1);
+  } finally { link.close(); }
+});
+
+test("a stalled relay reconnects and continues draining earlier frames before new ones", (t) => {
+  const key = randomBytes(32);
+  const connections = relaySocketFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const link = connectRelay({
+    relayUrl: "wss://relay.example", key: key.toString("base64"), token: randomBytes(32).toString("base64url"),
+  }, () => {});
+  try {
+    const socket = connections[0];
+    socket.receive({ type: "ready", heartbeat: true });
+    socket.receive({ type: "peer", online: true });
+    socket.bufferedAmount = 1_200_000;
+    const first = { type: "event", seq: 1 };
+    const next = { type: "event", seq: 2 };
+    link.deliver(first);
+    for (let i = 0; i < 160; i++) t.mock.timers.tick(50);
+    assert.equal(socket.closeCode, 4008);
+    link.deliver(next);
+    t.mock.timers.tick(450);
+    const recovered = connections[1];
+    assert.ok(recovered);
+    recovered.receive({ type: "ready", heartbeat: true });
+    recovered.receive({ type: "peer", online: true });
+    assert.deepEqual(recovered.sent.map(({ sealed }) => unseal(key, sealed)), [first, next]);
+  } finally { link.close(); }
+});
+
 test("JSONL preserves desktop data and consumes only bridge messages", async () => {
   const source = new PassThrough();
   const target = new PassThrough();
