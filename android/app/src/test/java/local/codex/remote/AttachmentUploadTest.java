@@ -38,6 +38,37 @@ public final class AttachmentUploadTest {
         assertEquals(Arrays.asList(AttachmentUpload.CHUNK, AttachmentUpload.STATUS), methods);
     }
 
+    @Test public void phoneNetworkLossChecksTheCommittedOffsetWithoutResendingTheChunk() throws Exception {
+        List<String> methods = new ArrayList<>();
+        int size = 64 * 1024;
+        var upload = new AttachmentUpload((method, args) -> {
+            methods.add(method);
+            if (method.equals(AttachmentUpload.CHUNK)) {
+                return new AttachmentUpload.Reply(null, "手机网络已断开，请在原会话核对待确认的操作。");
+            }
+            return ok("received", size * 2);
+        }, delay -> {}, true);
+        assertEquals(new AttachmentUpload.Receipt(size * 2, size), upload.chunk("id", size, new byte[size], size, size));
+        assertEquals(List.of(AttachmentUpload.CHUNK, AttachmentUpload.STATUS), methods);
+    }
+
+    @Test public void waitsPastTwentySecondsAndQueriesTheOffsetBeforeSendingAgain() throws Exception {
+        AtomicInteger pauseMs = new AtomicInteger();
+        AtomicInteger chunks = new AtomicInteger();
+        int size = 32 * 1024;
+        var upload = new AttachmentUpload((method, args) -> {
+            if (method.equals(AttachmentUpload.CHUNK)) {
+                chunks.incrementAndGet();
+                return new AttachmentUpload.Reply(null, "Network changed", "CONNECTION_LOST");
+            }
+            assertEquals(AttachmentUpload.STATUS, method);
+            return pauseMs.get() < 25_000
+                ? new AttachmentUpload.Reply(null, "Synchronizing", "NOT_READY") : ok("received", size);
+        }, millis -> pauseMs.addAndGet((int) millis), true);
+        assertEquals(new AttachmentUpload.Receipt(size, size), upload.chunk("id", 0, new byte[size], size, size));
+        assertEquals(1, chunks.get());
+    }
+
     @Test public void aSlowLinkShrinksAnUncommittedChunkAndRejectsImpossibleOffsets() throws Exception {
         byte[] data = new byte[64 * 1024];
         Arrays.fill(data, (byte) 0x59);

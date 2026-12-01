@@ -81,7 +81,7 @@ public final class DesktopImageDownload {
         if (canceled) throw new InterruptedException();
         CompletableFuture<Reply> result = new CompletableFuture<>();
         main.post(() -> {
-            if (!canceled) remote.send(method, params, (reply, error) -> result.complete(new Reply(reply, error)));
+            if (!canceled) remote.send(method, params, (reply, error, code) -> result.complete(new Reply(reply, error)));
         });
         Reply reply = result.get();
         if (reply.error != null || reply.result == null) {

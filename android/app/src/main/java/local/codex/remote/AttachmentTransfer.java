@@ -19,7 +19,7 @@ public final class AttachmentTransfer {
     private static final int MAX_CHUNK = 256 * 1024;
 
     public record Part(String name, File snapshot, int bytes) {}
-    public interface Call { void send(String method, JSONObject params, RemoteLink.Result callback); }
+    public interface Call { void send(String method, JSONObject params, RemoteLink.DetailedResult callback); }
     public interface Listener {
         void progress(int sent, int total);
         void done(List<String> uploadIds, String error, boolean canceled);
@@ -106,8 +106,8 @@ public final class AttachmentTransfer {
         CompletableFuture<AttachmentUpload.Reply> reply = new CompletableFuture<>();
         if (!main.post(() -> {
             if (canceled) return;
-            remote.send(method, params, (result, error) -> {
-                reply.complete(new AttachmentUpload.Reply(result, error));
+            remote.send(method, params, (result, error, code) -> {
+                reply.complete(new AttachmentUpload.Reply(result, error, code));
                 // Acknowledgement can arrive after the worker was canceled.
                 if (canceled && method.equals(AttachmentUpload.START) && error == null) {
                     String id = Json.string(result, "uploadId");
@@ -126,8 +126,8 @@ public final class AttachmentTransfer {
     }
 
     private static void release(Handler main, Call remote, String id, long retryDelay) {
-        remote.send(CANCEL, Json.of("uploadId", id), (result, error) -> {
-            if (AttachmentUpload.isTemporary(error) && retryDelay <= 8_000) {
+        remote.send(CANCEL, Json.of("uploadId", id), (result, error, code) -> {
+            if (AttachmentUpload.isTemporary(error, code) && retryDelay <= 8_000) {
                 main.postDelayed(() -> release(main, remote, id, retryDelay * 2), retryDelay);
             }
         });

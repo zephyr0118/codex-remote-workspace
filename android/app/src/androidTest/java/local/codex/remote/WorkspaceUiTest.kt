@@ -163,6 +163,69 @@ class WorkspaceUiTest {
         replaceEditorText(editor, text)
     }
 
+    @Test fun largeAttachmentResumesAfterPhoneNetworkLoss() = withRenderingFixture {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("uploadRecoveryFixture") == "true" && Build.HARDWARE == "ranchu")
+        assumeTrue(runInput("settings get global airplane_mode_on").trim() == "0")
+        val baseline = args.getString("uploadRecoveryBaseline") == "true"
+        val filename = "upload-resume-qa.zip"
+        tap("添加附件")
+        tap("文档")
+        if (findNow(filename) == null) {
+            val roots = findNow("Show roots") ?: findNow("显示根目录")
+            if (roots != null) {
+                tapNode(roots)
+                val downloads = awaitNode("下载目录") {
+                    it.isVisibleToUser && (matches(it, "Downloads", true) || matches(it, "下载", true))
+                }
+                tapNode(downloads)
+            }
+        }
+        tap(filename)
+        await("移除附件 $filename")
+        awaitNode("附件可发送") { it.isVisibleToUser && it.isEnabled && matches(it, "发送消息", true) }
+        tap("发送消息")
+        val deadline = SystemClock.elapsedRealtime() + 6_000L
+        var sentChunks = 0
+        while (sentChunks < 2 && SystemClock.elapsedRealtime() < deadline) {
+            val trace = runInput("logcat -d --pid=${android.os.Process.myPid()} -s CodexRemotePreview:D")
+            sentChunks = trace.lineSequence().count { it.endsWith("发送 remote/attachment/chunk") }
+            if (sentChunks < 2) SystemClock.sleep(100)
+        }
+        assertTrue("测试需要第二个分块进入等待回执的状态", sentChunks == 2)
+        val wifi = runInput("settings get global wifi_on").trim() == "1"
+        val cellular = runInput("settings get global mobile_data").trim() == "1"
+        val manager = checkNotNull(runner.targetContext.getSystemService(ConnectivityManager::class.java))
+        try {
+            runInput("cmd connectivity airplane-mode enable")
+            runInput("svc wifi disable")
+            runInput("svc data disable")
+            awaitDefaultNetwork(manager, available = false)
+            if (!baseline) {
+                await("等待网络恢复", exact = false)
+                capture("upload-disconnected")
+            }
+            SystemClock.sleep(25_000L)
+            if (baseline) {
+                awaitNode("旧版上传失败", timeoutMs = 8_000L) {
+                    it.isVisibleToUser && it.isEnabled && matches(it, "移除附件 $filename", true)
+                }
+                assertTrue(findNow("附件传输进度") == null)
+                capture("upload-disconnected-before")
+                return@withRenderingFixture
+            }
+            await("等待网络恢复", exact = false)
+        } finally {
+            runInput("cmd connectivity airplane-mode disable")
+            runInput(if (wifi) "svc wifi enable" else "svc wifi disable")
+            runInput(if (cellular) "svc data enable" else "svc data disable")
+        }
+        awaitDefaultNetwork(manager, available = true)
+        await("USB 预览已连通", exact = false)
+        await("桌面已连接", exact = false)
+        capture("upload-completed")
+    }
+
     private fun awaitDefaultNetwork(manager: ConnectivityManager, available: Boolean): Long {
         val until = SystemClock.elapsedRealtime() + 12_000L
         while (SystemClock.elapsedRealtime() < until) {

@@ -252,7 +252,12 @@ internal fun ChatComposer(
                     }
                 }
             }
-            ComposerTransfer(composer, actions.onCancelUpload)
+            val transferStatus = when {
+                connection == RemoteLink.State.NO_NETWORK -> "等待网络恢复"
+                !ready -> "等待电脑重连"
+                else -> "正在上传"
+            }
+            ComposerTransfer(composer, transferStatus, actions.onCancelUpload)
             val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
             val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
             if (feedback.isNotBlank()) Text(feedback,
@@ -460,7 +465,7 @@ private fun ComposerTools(
 }
 
 @Composable
-private fun ComposerTransfer(composer: ComposerUiState, onCancel: () -> Unit) {
+private fun ComposerTransfer(composer: ComposerUiState, status: String, onCancel: () -> Unit) {
     val progress = composer.upload
     val colors = CodexTheme.colors
     AnimatedVisibility(composer.preparing || progress != null) {
@@ -469,14 +474,15 @@ private fun ComposerTransfer(composer: ComposerUiState, onCancel: () -> Unit) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (progress == null) "正在准备附件…" else
-                        "正在上传 " + chatAttachmentSize(progress.sentBytes) + " / " + chatAttachmentSize(progress.totalBytes) +
-                            (progress.averageBytesPerSecond?.let { " · 平均 " + chatAttachmentSize(it) + "/秒" }.orEmpty()),
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "附件传输进度" },
+                        "$status " + chatAttachmentSize(progress.sentBytes) + " / " + chatAttachmentSize(progress.totalBytes) +
+                            (progress.averageBytesPerSecond?.takeIf { status == "正在上传" }
+                                ?.let { " · 平均 " + chatAttachmentSize(it) + "/秒" }.orEmpty()),
+                    modifier = Modifier.weight(1f),
                     style = CodexTypography.captionMeta, color = colors.textSecondary,
                 )
                 TextButton(onClick = onCancel) { Text("取消") }
             }
-            val bar = Modifier.fillMaxWidth().height(3.dp)
+            val bar = Modifier.fillMaxWidth().height(3.dp).semantics { contentDescription = "附件传输进度" }
             if (progress != null && progress.totalBytes > 0) {
                 LinearProgressIndicator(progress = { fraction }, modifier = bar, trackColor = colors.surfaceElevated)
             } else LinearProgressIndicator(modifier = bar, trackColor = colors.surfaceElevated)

@@ -235,7 +235,9 @@ stream_max_retries = 0
     CODEX_REMOTE_PROJECT_FOLDER_HINT: extraProject };
   delete env.OPENAI_API_KEY;
   if (process.argv.includes("--trace")) env.CODEX_REMOTE_PREVIEW_TRACE = "1";
-  const faultArguments = process.argv.includes("--v3-drop-first-ack")
+  const dropUploadReceipt = process.argv.includes("--drop-upload-ack");
+  if (dropUploadReceipt) env.CODEX_REMOTE_PREVIEW_DROP_UPLOAD_ACK = "1";
+  const faultArguments = process.argv.includes("--v3-drop-first-ack") || dropUploadReceipt
     ? ["--import", new URL("../tests/drop-preview-receipt.mjs", import.meta.url).href] : [];
   bridge = spawn(process.execPath, [...faultArguments, join(root, "desktop", "bridge.mjs"), "app-server"], {
     env, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],

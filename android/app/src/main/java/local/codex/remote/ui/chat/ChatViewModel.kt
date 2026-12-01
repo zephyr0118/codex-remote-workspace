@@ -1049,9 +1049,9 @@ class ChatViewModel(
     private fun epochCallbacks(expectedEpoch: String, expectedProfile: String = repository.connection.value.profileId) =
         AttachmentTransfer.Call { method, args, callback ->
         when {
-            !sameUploadPeer(expectedEpoch, expectedProfile) -> callback.done(null, "桌面连接已更新，请重试。")
-            !repository.synchronization.value.ready -> callback.done(null, "连接尚未就绪，正在等待电脑重连。")
-            else -> repository.link.call(method, args, callback)
+            !sameUploadPeer(expectedEpoch, expectedProfile) -> callback.done(null, "桌面连接已更新，请重试。", "OPERATION_SCOPE_CHANGED")
+            !repository.synchronization.value.ready -> callback.done(null, "连接尚未就绪，正在等待电脑重连。", "NOT_READY")
+            else -> repository.link.request(method, args, null, false, callback)
         }
     }
 
