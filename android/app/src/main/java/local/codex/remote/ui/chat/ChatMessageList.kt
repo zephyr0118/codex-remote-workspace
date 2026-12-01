@@ -372,7 +372,7 @@ fun ChatMessageList(
             }, modifier = Modifier.fillMaxSize()) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(userScroll),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
-                    top = CodexSpacing.small, bottom = CodexSpacing.comfortable),
+                    top = CodexSpacing.small, bottom = 56.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 if (historyOffset != 0) item(key = "chat-history") {
                     EarlierMessages(state.history, actions.copy(onLoadEarlier = ::loadEarlier))
@@ -696,9 +696,10 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
             contentColor = colors.textPrimary) {
             Column(Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                if (row.bodyText().isNotEmpty()) {
-                    if (row.bodyText().startsWith("> ")) MarkdownRenderer(row.bodyText())
-                    else Text(row.bodyText(), style = CodexTypography.bodyChat)
+                val trimmedBody = row.bodyText().trimEnd()
+                if (trimmedBody.isNotEmpty()) {
+                    if (trimmedBody.startsWith("> ")) MarkdownRenderer(trimmedBody)
+                    else Text(trimmedBody, style = CodexTypography.bodyChat)
                 }
                 val images = row.media().filter { it.kind() == "image" && it.imageData().isNotEmpty() }
                 if (images.isNotEmpty()) {

@@ -196,15 +196,16 @@ internal fun ChatComposer(
         modifier = modifier.fillMaxWidth()
             .padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = 10.dp),
         shape = CodexShapes.composer, color = colors.surfaceBase,
-        border = BorderStroke(1.dp, border), shadowElevation = 5.dp,
+        border = BorderStroke(1.dp, if (focused) colors.accentPrimary.copy(alpha = 0.45f) else colors.borderSubtle), shadowElevation = 4.dp,
     ) {
         Column {
             val slash = slashQuery(composer.text)
             AnimatedVisibility(slash != null && !busy) {
                 if (slash != null) SlashPromptPanel(slash, availableCommands, promptTemplates, onSlash, onUseTemplate)
             }
+            val hasInputNow = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
             ComposerTools(composer, ready, methods, modelDisplayName, actions) {
-                if (running && "turn/interrupt" in methods) {
+                if (running && hasInputNow && "turn/interrupt" in methods) {
                     IconButton(onClick = actions.onStop, enabled = ready && activeTurn.isNotEmpty()) {
                         Icon(Icons.Rounded.Stop, "停止当前执行", Modifier.size(21.dp), tint = colors.statusDanger)
                     }
@@ -294,7 +295,7 @@ internal fun ChatComposer(
                         }
                     },
                 )
-                if (running && mode != null) {
+                if (running && mode != null && hasInputNow) {
                     Box {
                         TextButton(onClick = { modesOpen = true }, enabled = availableModes.size > 1,
                             modifier = Modifier.sizeIn(minHeight = 48.dp)) {

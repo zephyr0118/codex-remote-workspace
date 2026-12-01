@@ -533,7 +533,7 @@ private fun ChatTopBar(
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                     StatusDot(if (running) colors.statusRunning else if (state.ready) colors.statusOnline else colors.textTertiary, running, 5.dp)
                     val latency = state.connection.rttMs?.takeIf { state.ready && it >= 800 }?.let { "${it}ms" }.orEmpty()
-                    val subtitle = listOf(state.projectName, status, latency, tokens).filter(String::isNotBlank).joinToString(" · ")
+                    val subtitle = listOf(status, state.projectName, latency, tokens).filter(String::isNotBlank).joinToString(" · ")
                     Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

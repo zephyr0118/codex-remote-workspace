@@ -297,7 +297,11 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
         if (current == '[' || current == '<') {
             val found = parseLink(source, i)
             if (found != null) {
-                add(MarkdownInline.Link(found.label, found.url))
+                if (found.localPath != null) {
+                    add(MarkdownInline.FilePath(found.label, found.localPath, found.line))
+                } else {
+                    add(MarkdownInline.Link(found.label, found.url))
+                }
                 i = found.end
                 continue
             }
@@ -349,7 +353,32 @@ private fun closingMark(text: String, start: Int, marker: Char, width: Int, emph
     return -1
 }
 
-private data class InlineLink(val label: String, val url: String, val end: Int)
+private data class InlineLink(val label: String, val url: String, val end: Int, val localPath: String? = null, val line: Int? = null)
+
+private val localLinkTarget = Regex("^(?:file:///|[A-Za-z]:[\\\\/]|/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/|\\.{1,2}/).+")
+private val hashLineSuffix = Regex("""^(.*?)#L([1-9]\d{0,8})(?:-L?\d+)?$""", RegexOption.IGNORE_CASE)
+
+private fun parseLocalLinkTarget(raw: String): Pair<String, Int?>? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > 512 || '\n' in trimmed) return null
+    if (webLink(trimmed)) return null
+    val cleaned = if (trimmed.startsWith("file:///", ignoreCase = true)) {
+        val after = trimmed.removePrefix("file:///").removePrefix("FILE:///")
+        if (Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(after)) after else "/$after"
+    } else trimmed
+    val isLocal = localLinkTarget.matches(trimmed) ||
+        (!cleaned.contains("://") && inlineFilePath(cleaned) != null)
+    if (!isLocal) return null
+    val hashMatch = hashLineSuffix.matchEntire(cleaned)
+    if (hashMatch != null) {
+        return hashMatch.groupValues[1] to hashMatch.groupValues[2].toIntOrNull()
+    }
+    val colonMatch = fileLine.matchEntire(cleaned)
+    if (colonMatch != null) {
+        return colonMatch.groupValues[1] to colonMatch.groupValues[2].toIntOrNull()
+    }
+    return cleaned to null
+}
 
 private fun parseLink(text: String, start: Int): InlineLink? {
     if (text[start] == '<') {
@@ -368,7 +397,11 @@ private fun parseLink(text: String, start: Int): InlineLink? {
         val char = text[i]
         if (if (wrapped) char == '>' && text.getOrNull(i + 1) == ')' else char == ')' && nested == 0) {
             val url = text.substring(urlStart, i)
-            return if (webLink(url)) InlineLink(text.substring(start + 1, labelEnd), url, i + if (wrapped) 2 else 1) else null
+            val label = text.substring(start + 1, labelEnd)
+            val endPos = i + if (wrapped) 2 else 1
+            if (webLink(url)) return InlineLink(label, url, endPos)
+            val local = parseLocalLinkTarget(url)
+            return if (local != null) InlineLink(label, url, endPos, local.first, local.second) else null
         }
         if (!wrapped && char == '(') nested++
         if (!wrapped && char == ')') nested--

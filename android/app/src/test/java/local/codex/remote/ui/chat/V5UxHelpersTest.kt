@@ -3,6 +3,8 @@ package local.codex.remote.ui.chat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import local.codex.remote.ui.components.MarkdownInline
+import local.codex.remote.ui.components.inlineMarkdown
 import local.codex.remote.ui.components.compactLocalPathLabel
 import local.codex.remote.ui.components.looksLikeLongLocalPath
 import org.junit.Test
@@ -52,5 +54,21 @@ class V5UxHelpersTest {
 
         assertFalse(looksLikeLongLocalPath("bridge.mjs"))
         assertEquals("bridge.mjs", compactLocalPathLabel("bridge.mjs"))
+    }
+
+    @Test
+    fun parsesMarkdownLocalFileLinksIntoCleanFilePathTokens() {
+        val sample = "[上线验收记录](F:/VSCode/oneClickCustomerReport/docs/SZ三份报表上线与手动生成验收_2026-11-27.md)已同步提交。"
+        val tokens = inlineMarkdown(sample)
+        val fileToken = tokens.filterIsInstance<MarkdownInline.FilePath>().single()
+        assertEquals("上线验收记录", fileToken.text)
+        assertEquals("F:/VSCode/oneClickCustomerReport/docs/SZ三份报表上线与手动生成验收_2026-11-27.md", fileToken.path)
+        assertEquals(null, fileToken.line)
+
+        val withLine = "[90910 W47](F:/VSCode/oneClickCustomerReport/outputs/ui-download-90910.xlsx#L12)"
+        val lineToken = inlineMarkdown(withLine).filterIsInstance<MarkdownInline.FilePath>().single()
+        assertEquals("90910 W47", lineToken.text)
+        assertEquals("F:/VSCode/oneClickCustomerReport/outputs/ui-download-90910.xlsx", lineToken.path)
+        assertEquals(12, lineToken.line)
     }
 }

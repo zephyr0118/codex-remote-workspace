@@ -281,15 +281,17 @@ private fun AnnotatedString.Builder.appendTokens(
             }
         }
         is MarkdownInline.FilePath -> {
-            val shortLabel = compactLocalPathLabel(token.text, token.line)
+            val isExplicitLabel = token.text.trim() != token.path.trim() && !looksLikeLongLocalPath(token.text)
+            val shortLabel = if (isExplicitLabel) token.text.trim() else compactLocalPathLabel(token.text, token.line)
+            val fullDisplay = if (token.line != null && !token.path.endsWith(":${token.line}")) "${token.path}:${token.line}" else token.path
             val chip = SpanStyle(
                 background = colors.accentSoftBg,
                 color = colors.accentPrimary,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = if (isExplicitLabel) FontFamily.SansSerif else FontFamily.Monospace,
                 fontWeight = FontWeight.Medium,
             )
             pushLink(LinkAnnotation.Clickable(token.path, TextLinkStyles(style = chip)) {
-                onInspect(InspectedLocalPath(shortLabel, token.text, token))
+                onInspect(InspectedLocalPath(shortLabel, fullDisplay, token))
             })
             append(" $shortLabel ")
             pop()
@@ -381,8 +383,17 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val preferredWidths = remember(table) { table.header.indices.map { index ->
-        val largest = maxOf(table.header[index].length, table.rows.maxOfOrNull { it[index].length } ?: 0)
-        (largest * 8 + 24).coerceIn(88, 288).dp
+        fun renderedLen(cell: String): Int = inlineMarkdown(cell).sumOf { tok ->
+            when (tok) {
+                is MarkdownInline.Plain -> tok.text.length
+                is MarkdownInline.Code -> if (looksLikeLongLocalPath(tok.text)) compactLocalPathLabel(tok.text).length + 2 else tok.text.length
+                is MarkdownInline.FilePath -> if (tok.text.trim() != tok.path.trim()) tok.text.trim().length + 2 else compactLocalPathLabel(tok.text, tok.line).length + 2
+                is MarkdownInline.Link -> tok.label.length
+                is MarkdownInline.Emphasis -> tok.content.size * 6
+            }
+        }
+        val largest = maxOf(renderedLen(table.header[index]), table.rows.maxOfOrNull { renderedLen(it[index]) } ?: 0)
+        (largest * 9 + 24).coerceIn(80, 260).dp
     } }
     val available = maxWidth
     val widths = remember(preferredWidths, available) {
