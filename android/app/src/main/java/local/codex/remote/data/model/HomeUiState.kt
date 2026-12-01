@@ -8,7 +8,19 @@ enum class HomeFilter { ALL, UNREAD, RUNNING, DESKTOP, ARCHIVED }
 
 enum class HomeDestination { HOME, PAIRING, SEARCH }
 
-data class ProjectUiState(val id: String, val title: String, val threadCount: Int)
+data class ProjectUiState(
+    val id: String,
+    val title: String,
+    val threadCount: Int,
+    val roots: List<String> = emptyList(),
+) {
+    fun matches(query: String): Boolean = title.contains(query, ignoreCase = true) || matchingRoot(query) != null
+
+    fun matchingRoot(query: String): String? {
+        val path = query.replace('\\', '/')
+        return roots.firstOrNull { it.replace('\\', '/').contains(path, ignoreCase = true) }
+    }
+}
 
 data class ThreadUiState(
     val id: String,

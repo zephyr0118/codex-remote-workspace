@@ -19,7 +19,8 @@ const adb = process.env.CODEX_PREVIEW_ADB || "adb.exe";
 const python = process.env.CODEX_PREVIEW_PYTHON || "python.exe";
 const emulatorLan = process.argv.includes("--emulator-lan");
 const historyShowcase = process.argv.includes("--history-showcase");
-const chatShowcase = historyShowcase || process.argv.includes("--chat-showcase");
+const projectShowcase = process.argv.includes("--project-showcase");
+const chatShowcase = historyShowcase || projectShowcase || process.argv.includes("--chat-showcase");
 if (emulatorLan && !/^emulator-\d+$/u.test(execFileSync(adb, ["get-serialno"], { encoding: "utf8" }).trim())) {
   throw new Error("请通过 ANDROID_SERIAL 选择要用于局域网预览的 Android Emulator。");
 }
@@ -268,6 +269,21 @@ stream_max_retries = 0
   const { project } = await native("project/create", {
     name: "USB 示例项目", roots: [{ path: sandboxProject }], idempotencyKey: randomUUID(),
   });
+  if (projectShowcase) {
+    const entries = Array.from({ length: 24 }, (_, index) => {
+      const name = "QA 项目 " + String(index + 1).padStart(2, "0");
+      return [name, name];
+    });
+    for (const [name, folder] of [
+      ...entries.reverse(),
+      ["同名工作区", "Picker-Archive"],
+      ["同名工作区", "Picker-Current"],
+    ]) {
+      const path = join(workspaces, folder);
+      await mkdir(path);
+      await native("project/create", { name, roots: [{ path }], idempotencyKey: randomUUID() });
+    }
+  }
   const { thread } = await native("thread/start", { projectId: project.id, cwd: sandboxProject,
     ...(chatShowcase ? { sandbox: "workspace-write", approvalPolicy: "never" } : {}) });
   if (historyShowcase) {

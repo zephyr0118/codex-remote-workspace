@@ -152,7 +152,7 @@ private fun DrawerContent(
     val colors = CodexTheme.colors
     val search = state.query.trim()
     val projects = remember(state.projects, search) {
-        state.projects.filter { search.isEmpty() || it.title.contains(search, ignoreCase = true) }
+        state.projects.filter { it.matches(search) }
     }
     val matchingThreads = remember(state.threads, search) {
         if (search.isEmpty()) emptyList() else state.threads.asSequence()
@@ -232,6 +232,7 @@ private fun DrawerContent(
             items(projects, key = { "project:" + it.id }) { project ->
                 DrawerProjectRow(
                     project = project,
+                    path = if (search.isEmpty()) null else project.matchingRoot(search),
                     selected = project.id == state.selectedProject,
                     onOpen = { navigate { actions.onProject(project.id) } },
                     onManage = { navigate { actions.onManageProject(project.id) } },
@@ -356,7 +357,7 @@ private fun DrawerNavRow(label: String, icon: ImageVector, selected: Boolean, on
 }
 
 @Composable
-private fun DrawerProjectRow(project: ProjectUiState, selected: Boolean, onOpen: () -> Unit, onManage: () -> Unit) {
+private fun DrawerProjectRow(project: ProjectUiState, path: String?, selected: Boolean, onOpen: () -> Unit, onManage: () -> Unit) {
     val colors = CodexTheme.colors
     Surface(
         onClick = onOpen, modifier = Modifier.fillMaxWidth(), shape = CodexShapes.card,
@@ -367,8 +368,14 @@ private fun DrawerProjectRow(project: ProjectUiState, selected: Boolean, onOpen:
             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(Icons.Rounded.Folder, null, Modifier.size(20.dp), tint = if (selected) colors.accentPrimary else colors.textSecondary)
-            Text(project.title, Modifier.weight(1f), color = colors.textPrimary, style = CodexTypography.bodyDefault,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.weight(1f).padding(vertical = CodexSpacing.grid)) {
+                Text(project.title, color = colors.textPrimary, style = CodexTypography.bodyDefault,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (path != null) {
+                    Text(path, color = colors.textSecondary, style = CodexTypography.captionMeta,
+                        maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                }
+            }
             val count = project.threadCount
             Text(
                 count.toString(),

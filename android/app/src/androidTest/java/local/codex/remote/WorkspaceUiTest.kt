@@ -528,6 +528,73 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun projectPickerFindsTheCorrectSavedFolderAmongSameNameProjects() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("projectPickerFixture") == "true" && Build.HARDWARE == "ranchu")
+        val baseline = args.getString("projectPickerBaseline") == "true"
+        ActivityScenario.launch(MainActivity::class.java).use {
+            try {
+                await("10.0.2.2", exact = false)
+                tap("新建会话")
+                await("选择新会话所在的项目。")
+                if (baseline) {
+                    assertTrue(findNow("搜索项目名称或目录") == null)
+                    capture("project-picker-before")
+                    return@use
+                }
+
+                await("QA 项目 01")
+                val searchLabel = "搜索项目名称或目录"
+                fun search(query: String) {
+                    await(searchLabel)
+                    val field = awaitNode("项目搜索框") { it.isEditable && it.isVisibleToUser }
+                    replaceEditorText(field, query)
+                }
+                fun choosePath(path: String) {
+                    val row = awaitNode("项目目录 $path") { it.isVisibleToUser && matches(it, path, false) }
+                    val button = generateSequence(row) { it.parent }.firstOrNull { it.isClickable }
+                    if (button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) != true) tapNode(row)
+                }
+                search("missing-project-qa")
+                await("没有匹配的项目")
+                await("新增项目")
+                capture("project-picker-no-match")
+                tap("清除项目搜索")
+                await("QA 项目 01")
+                search("同名")
+                await("Picker-Archive", exact = false)
+                await("Picker-Current", exact = false)
+                capture("project-picker-duplicate-names")
+                search("workspaces/picker-current")
+                await("Picker-Current", exact = false)
+                capture("project-picker-path")
+                choosePath("Picker-Current")
+                await("开始和 Codex 对话")
+                await("同名工作区", exact = false)
+                sendFixture("picker-current-qa", "USB 预览已连通")
+
+                tap("返回")
+                tap("打开导航")
+                await("查找项目或会话")
+                val drawerSearch = awaitNode("侧栏项目搜索框") { it.isEditable && it.isVisibleToUser }
+                replaceEditorText(drawerSearch, "workspaces/picker-archive")
+                await("Picker-Archive", exact = false)
+                capture("project-drawer-path")
+                choosePath("Picker-Archive")
+                val create = awaitNode("选择项目后回到主页") { node ->
+                    node.isVisibleToUser && node.isEnabled && matches(node, "新建会话", true) &&
+                        findNow("查找项目或会话") == null && findNow("同名工作区") != null
+                }
+                tapNode(create)
+                await("开始和 Codex 对话")
+                sendFixture("picker-archive-qa", "USB 预览已连通")
+            } catch (error: AssertionError) {
+                capture("fixture-ui-failure")
+                throw error
+            }
+        }
+    }
+
     @Test fun realDesktopReplyCanBeReadAndContinued() {
         val parameters = InstrumentationRegistry.getArguments()
         val title = parameters.getString("liveChat").orEmpty()

@@ -35,6 +35,23 @@ class ScreenStateTest {
         assertFalse(ownsSavedDesktopState("", ""))
     }
 
+    @Test fun `projects with the same name retain every saved root even without a conversation`() {
+        val projects = listOf(
+            Json.of("id", "current", "name", "同名工作区", "roots",
+                JSONArray().put(Json.of("path", "D:\\Work\\Picker-Current")).put(Json.of("path", "D:\\Tools\\Shared"))),
+            Json.of("id", "archive", "name", "同名工作区", "roots",
+                JSONArray().put(Json.of("path", "D:\\Archive\\Picker-Archive"))),
+            Json.of("id", "no-root", "name", "短项目"),
+        )
+        val result = normalize(null, emptyList(), emptyList(), projects, emptyList()).projects
+        assertEquals(listOf("current", "archive", "no-root"), result.map { it.id })
+        assertTrue(result.all { it.threadCount == 0 })
+        assertEquals(listOf("current", "archive"), result.filter { it.matches("同名") }.map { it.id })
+        assertEquals(listOf("current"), result.filter { it.matches("work/picker-current") }.map { it.id })
+        assertEquals("D:\\Tools\\Shared", result.first().matchingRoot("d:/tools/shared"))
+        assertEquals(listOf("no-root"), result.filter { it.matches("短项目") }.map { it.id })
+    }
+
     @Test fun `running and project filters use the same normalized thread identity`() {
         val shell = DesktopSidebar.parse(Json.of("version", 1, "revision", "r9", "roots", JSONArray()
             .put(Json.of("kind", "folder", "key", "pinned", "label", "置顶", "expanded", true, "children", JSONArray()

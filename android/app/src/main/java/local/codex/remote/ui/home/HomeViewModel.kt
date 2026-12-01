@@ -384,10 +384,16 @@ internal fun normalize(
     pending: List<PendingRequestUiState>, fetchedArchive: List<ThreadUiState>? = null,
 ): NormalizedHomeCatalog {
     val projectLabels = LinkedHashMap<String, String>()
+    val projectRoots = HashMap<String, List<String>>()
     sidebar?.projects()?.let(projectLabels::putAll)
     nativeProjects.forEach { project ->
         val id = Json.string(project, "id")
-        if (id.isNotEmpty()) projectLabels[id] = Json.string(project, "name").ifEmpty { "项目" }
+        if (id.isNotEmpty()) {
+            projectLabels[id] = Json.string(project, "name").ifEmpty { projectLabels[id] ?: "项目" }
+            projectRoots[id] = Json.rows(project.optJSONArray("roots")).mapNotNull { root ->
+                Json.string(root, "path").takeIf { it.isNotBlank() }
+            }.distinct()
+        }
     }
     val pendingCount = pending.groupingBy { it.threadId }.eachCount()
     val fallbacks = active.mapNotNull { fromNative(it, projectLabels, archived = false) }.associateBy { it.id }
@@ -406,7 +412,7 @@ internal fun normalize(
     val archivedIds = archiveRows.mapTo(HashSet()) { it.id }
     val rows = (fallbacks.values.filterNot { it.id in desktopIds } + desktopRows).filterNot { it.id in archivedIds }
     val counts = rows.groupingBy { it.projectId }.eachCount()
-    val projects = projectLabels.map { (id, label) -> ProjectUiState(id, label, counts[id] ?: 0) }
+    val projects = projectLabels.map { (id, label) -> ProjectUiState(id, label, counts[id] ?: 0, projectRoots[id].orEmpty()) }
     return NormalizedHomeCatalog(rows.map { it.copy(pendingCount = pendingCount[it.id] ?: 0) }, archiveRows, projects,
         sidebar?.roots().orEmpty(), pending)
 }
