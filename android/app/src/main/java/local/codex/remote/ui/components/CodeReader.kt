@@ -10,6 +10,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -24,11 +26,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -110,6 +115,7 @@ private fun CopyCodeButton(code: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: Boolean, firstLine: Int, onWrap: () -> Unit, onClose: () -> Unit) {
     val colors = CodexTheme.colors
@@ -117,16 +123,31 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
     var scale by rememberSaveable { mutableFloatStateOf(1f) }
-    var selected by rememberSaveable { mutableStateOf(0) }
-    val matches by produceState(emptyList(), lines, query) {
+    var selectedLine by rememberSaveable { mutableIntStateOf(-1) }
+    var selectedQuery by rememberSaveable { mutableStateOf("") }
+    var showLineDialog by rememberSaveable { mutableStateOf(false) }
+    val found by produceState<Pair<String, List<Int>>?>(null, lines, query) {
         if (query.isNotBlank()) delay(160)
-        value = withContext(Dispatchers.Default) {
+        val indices = withContext(Dispatchers.Default) {
             if (query.isBlank()) emptyList() else lines.indices.filter { lines[it].text.contains(query, ignoreCase = true) }
         }
+        value = query to indices
     }
-    LaunchedEffect(matches) {
-        selected = 0
-        matches.firstOrNull()?.let { list.scrollToItem(it) }
+    val matches = found?.takeIf { it.first == query }?.second
+    val selected = matches?.binarySearch(selectedLine)?.coerceAtLeast(0) ?: 0
+    LaunchedEffect(query, matches) {
+        if (matches != null && (selectedQuery != query || matches.binarySearch(selectedLine) < 0)) {
+            selectedQuery = query
+            selectedLine = matches.firstOrNull() ?: -1
+            if (selectedLine >= 0) list.scrollToItem(selectedLine)
+        }
+    }
+    fun moveMatch(direction: Int) {
+        val indices = matches ?: return
+        if (indices.size < 2) return
+        val next = indices[(selected + direction + indices.size) % indices.size]
+        selectedLine = next
+        scope.launch { list.scrollToItem(next) }
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         FullScreenDialogBars()
@@ -140,21 +161,32 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
                     CopyCodeButton(code)
                 }
                 OutlinedTextField(query, { query = it.take(128) }, label = { Text("查找代码") }, singleLine = true,
+                    trailingIcon = if (query.isEmpty()) null else {
+                        { IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清除代码搜索") } }
+                    },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact))
-                Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                FlowRow(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                     TextButton(onClick = { scale = (scale - .1f).coerceAtLeast(.8f) }) { Text("缩小") }
                     TextButton(onClick = { scale = (scale + .1f).coerceAtMost(1.8f) }) { Text("放大") }
-                    if (query.isBlank() && lines.size > 100) {
+                    if (lines.size > 1) TextButton(onClick = { showLineDialog = true }) { Text("跳到行") }
+                    if (lines.size > 100) {
                         TextButton(onClick = { scope.launch { list.scrollToItem(lines.lastIndex) } }) { Text("末行") }
                     }
-                    if (query.isNotBlank()) {
-                        Text(if (matches.isEmpty()) "无匹配" else "${selected + 1} / ${matches.size}", Modifier.weight(1f),
+                }
+                if (query.isNotBlank()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        val resultLabel = when {
+                            matches == null -> "查找中…"
+                            matches.isEmpty() -> "无匹配"
+                            else -> "${selected + 1} / ${matches.size}"
+                        }
+                        Text(resultLabel, Modifier.weight(1f),
                             style = CodexTypography.captionMeta, color = colors.textSecondary)
-                        TextButton(enabled = matches.size > 1, onClick = {
-                            selected = (selected + 1) % matches.size
-                            scope.launch { list.animateScrollToItem(matches[selected]) }
-                        }) { Text("下一项") }
+                        val hasMore = (matches?.size ?: 0) > 1
+                        TextButton(enabled = hasMore, onClick = { moveMatch(-1) }) { Text("上一项") }
+                        TextButton(enabled = hasMore, onClick = { moveMatch(1) }) { Text("下一项") }
                     }
                 }
                 SelectionContainer(Modifier.weight(1f)) {
@@ -163,6 +195,44 @@ private fun CodeReader(name: String, code: String, lines: List<CodeLine>, wrap: 
             }
         }
     }
+    if (showLineDialog && lines.isNotEmpty()) {
+        CodeLineDialog(firstLine, lines.size, onClose = { showLineDialog = false }) { index ->
+            showLineDialog = false
+            scope.launch { list.scrollToItem(index) }
+        }
+    }
+}
+
+internal fun codeLineIndex(input: String, firstLine: Int, count: Int): Int? {
+    val number = input.trim().toLongOrNull() ?: return null
+    if (number < firstLine || number >= firstLine.toLong() + count) return null
+    return (number - firstLine).toInt()
+}
+
+@Composable
+private fun CodeLineDialog(firstLine: Int, count: Int, onClose: () -> Unit, onChoose: (Int) -> Unit) {
+    var input by rememberSaveable { mutableStateOf("") }
+    val target = codeLineIndex(input, firstLine, count)
+    fun jump() { target?.let(onChoose) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("跳到行") },
+        text = {
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("行号") },
+                supportingText = { Text("第 $firstLine–${firstLine.toLong() + count - 1} 行") },
+                isError = input.isNotBlank() && target == null,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { jump() }),
+            )
+        },
+        confirmButton = { TextButton(enabled = target != null, onClick = ::jump) { Text("跳转") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("取消") } },
+    )
 }
 
 @Composable
@@ -179,10 +249,15 @@ private fun CodeLines(
     val colors = CodexTheme.colors
     val style = CodexTypography.codeBlock.let { it.copy(fontSize = it.fontSize * scale, lineHeight = it.lineHeight * scale) }
     val gutterWidth = ((firstLine + lines.size).toString().length * 9 + 22).dp * scale
-    val longest = remember(lines) { (lines.maxOfOrNull { it.text.length } ?: 0).coerceAtMost(1400) }
+    val widthUnits = remember(lines) { lines.maxOfOrNull { it.widthTenthsOfEm } ?: 0 }
     val sideways = rememberScrollState()
+    val density = LocalDensity.current
+    val desired = with(density) {
+        // Very wide text wraps at the layout boundary instead of clipping or creating an unbounded child.
+        (gutterWidth + style.fontSize.toDp() * (widthUnits / 10f) + 16.dp).coerceAtMost(12_000.toDp())
+    }
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val width = if (wrap) maxWidth else maxOf(maxWidth, gutterWidth + (longest * style.fontSize.value * .70f + 16).dp)
+        val width = if (wrap) maxWidth else maxOf(maxWidth, desired)
         Box(Modifier.then(if (wrap) Modifier else Modifier.horizontalScroll(sideways))) {
             LazyColumn(Modifier.width(width).heightIn(min = 25.dp), state = list) {
                 itemsIndexed(lines) { index, line ->
@@ -193,7 +268,7 @@ private fun CodeLines(
                             Text("${index + firstLine}", Modifier.width(gutterWidth).padding(end = CodexSpacing.small),
                                 style = style, color = colors.textSecondary, textAlign = TextAlign.End)
                         }
-                        Text(colored, Modifier.weight(1f), style = style, color = colors.textPrimary, softWrap = wrap)
+                        Text(colored, Modifier.weight(1f), style = style, color = colors.textPrimary)
                     }
                 }
             }

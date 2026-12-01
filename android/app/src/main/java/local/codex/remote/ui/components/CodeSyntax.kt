@@ -2,27 +2,52 @@ package local.codex.remote.ui.components
 
 internal enum class CodeToken { COMMENT, STRING, NUMBER, KEYWORD, TYPE, ANNOTATION, KEY, TAG, ADD, DELETE, HUNK }
 internal data class CodeSpan(val token: CodeToken, val start: Int, val end: Int)
-internal data class CodeLine(val text: String, val spans: List<CodeSpan>)
+internal data class CodeLine(val text: String, val spans: List<CodeSpan>) {
+    val widthTenthsOfEm: Int = text.fold(0) { total, character ->
+        total + when (character) {
+            '\t' -> 32
+            in ' '..'~' -> 7
+            else -> 12
+        }
+    }
+}
 
 /** Completed lines retain their tokens while the tail of a fence is still streaming. */
 internal class CodeSyntax {
     private var language = ""
     private var lines = emptyList<CodeLine>()
     private var highlighted = true
+    private var previous = ""
+    private var lastLineStart = 0
 
     @Synchronized
     fun update(code: String, name: String): List<CodeLine> {
         val nextLanguage = name.lowercase(java.util.Locale.ROOT)
-        val input = code.lineSequence().toList()
-        val highlight = input.size <= 5_000 && code.length <= 180_000
+        if (language == nextLanguage && code == previous && lines.isNotEmpty()) return lines
+        // A trailing CR can become the first half of a CRLF across two updates.
+        val finishesCrLf = previous.endsWith('\r') && code.getOrNull(previous.length) == '\n'
+        val appended = language == nextLanguage && lines.isNotEmpty() && !finishesCrLf && code.startsWith(previous)
+        var prefix = if (appended) lines.lastIndex else 0
+        var tail = code.substring(if (appended) lastLineStart else 0).lineSequence().toList()
+        val highlight = prefix + tail.size <= 5_000 && code.length <= 180_000
+        if (prefix > 0 && highlighted != highlight) {
+            prefix = 0
+            tail = code.lineSequence().toList()
+        }
         val old = if (language == nextLanguage && highlighted == highlight) lines else emptyList()
         var stable = 0
-        while (stable < minOf(input.size, old.size) && old[stable].text == input[stable]) stable++
-        lines = old.take(stable) + input.drop(stable).map {
-            if (highlight && it.length <= 4_096) classifyCode(it, nextLanguage) else CodeLine(it, emptyList())
+        while (stable < tail.size && prefix + stable < old.size && old[prefix + stable].text == tail[stable]) stable++
+        lines = buildList(prefix + tail.size) {
+            addAll(old.subList(0, prefix + stable))
+            for (index in stable until tail.size) {
+                val line = tail[index]
+                add(if (highlight && line.length <= 4_096) classifyCode(line, nextLanguage) else CodeLine(line, emptyList()))
+            }
         }
         language = nextLanguage
         highlighted = highlight
+        previous = code
+        lastLineStart = code.lastIndexOfAny(charArrayOf('\r', '\n')) + 1
         return lines
     }
 }

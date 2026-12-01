@@ -20,6 +20,7 @@ import local.codex.remote.data.model.DiffStatus
 import local.codex.remote.ui.components.CalloutKind
 import local.codex.remote.ui.components.CodeSyntax
 import local.codex.remote.ui.components.CodeToken
+import local.codex.remote.ui.components.codeLineIndex
 import local.codex.remote.ui.components.inlineFilePath
 import local.codex.remote.ui.components.MarkdownBlock
 import local.codex.remote.ui.components.MarkdownInline
@@ -237,6 +238,26 @@ class ChatPresentationTest {
         assertEquals(CodeToken.KEY, parser.update("""{"name": "sample"}""", "json").single().spans.first().token)
         assertEquals(CodeToken.TAG, parser.update("<entry id='two'>", "xml").single().spans.first().token)
         assertEquals(CodeToken.ANNOTATION, parser.update("@dataclass", "python").single().spans.first().token)
+    }
+
+    @Test fun `code syntax keeps split CRLF correct and reuses the completed prefix`() {
+        val syntax = CodeSyntax()
+        val first = syntax.update("val one = 1\r", "kotlin")
+        val second = syntax.update("val one = 1\r\n\tprintln(\"宽字符\")", "kotlin")
+        assertEquals(listOf("val one = 1", "\tprintln(\"宽字符\")"), second.map { it.text })
+        assertSame(first.first(), second.first())
+        assertSame(second, syntax.update("val one = 1\r\n\tprintln(\"宽字符\")", "kotlin"))
+        assertTrue(second[1].widthTenthsOfEm > second[1].text.length * 7)
+        assertEquals(listOf("val changed = 2", ""), syntax.update("val changed = 2\n", "kotlin").map { it.text })
+    }
+
+    @Test fun `line jump uses the original file numbering with range validation`() {
+        assertEquals(0, codeLineIndex("42", 42, 6))
+        assertEquals(5, codeLineIndex(" 47 ", 42, 6))
+        assertEquals(null, codeLineIndex("41", 42, 6))
+        assertEquals(null, codeLineIndex("48", 42, 6))
+        assertEquals(null, codeLineIndex("800000000000000000000", 42, 6))
+        assertEquals(null, codeLineIndex("42", 42, 0))
     }
 
     @Test fun `callouts and safe file references preserve style and line number`() {

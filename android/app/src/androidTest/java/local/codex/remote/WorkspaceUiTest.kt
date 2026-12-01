@@ -1,5 +1,6 @@
 package local.codex.remote
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
 import android.graphics.Bitmap
 import android.content.ClipData
@@ -273,6 +274,102 @@ class WorkspaceUiTest {
         await("item-22")
         capture("table-last-row")
         tap("关闭全屏表格")
+    }
+
+    @Test fun codeReaderNavigatesSearchAndExposesTheWideLineEnding() = withRenderingFixture {
+        val baseline = InstrumentationRegistry.getArguments().getString("codeReaderBaseline") == "true"
+        enterFixturePrompt("preview-format-reader")
+        awaitNode("完整的代码块或结束标记") {
+            it.isVisibleToUser && (matches(it, "145 行", true) || matches(it, "CODE-READER-QA-END", false))
+        }
+        scrollUntil("全屏阅读代码", towardStart = true)
+        tap("全屏阅读代码")
+        await("关闭全屏代码")
+        fun fill(text: String) {
+            val field = awaitNode("代码阅读器输入框") { it.isVisibleToUser && it.isEditable }
+            replaceEditorText(field, text)
+        }
+        if (baseline) {
+            assertTrue(findNow("跳到行") == null)
+            fill("WIDE-SUFFIX-VERIFY")
+            await("1 / 1")
+        } else {
+            fill("reader-match")
+            await("1 / 2")
+            await("reader-match-early", exact = false)
+            tap("下一项")
+            await("2 / 2")
+            await("reader-match-late", exact = false)
+            capture("code-reader-search")
+            tap("上一项")
+            await("1 / 2")
+            val match = awaitNode("可选择的代码行") {
+                it.isVisibleToUser && !it.isEditable && matches(it, "reader-match-early", false)
+            }
+            val matchArea = Rect().also(match::getBoundsInScreen)
+            val windowArea = Rect().also { automation.rootInActiveWindow?.getBoundsInScreen(it) }
+            assertTrue(matchArea.intersect(windowArea))
+            val selectX = matchArea.left + matchArea.width() / 8
+            val selectY = matchArea.centerY()
+            val copySelection = runner.targetContext.getString(android.R.string.copy)
+            val selectionClipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+            runner.runOnMainSync { selectionClipboard.setPrimaryClip(ClipData.newPlainText("QA", "unselected-qa")) }
+            val service = automation.serviceInfo
+            val flags = service.flags
+            try {
+                service.flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                automation.serviceInfo = service
+                runner.waitForIdleSync()
+                runInput("input touchscreen swipe $selectX $selectY $selectX $selectY 850")
+                val copy = awaitNode(copySelection, timeoutMs = 8_000, includeAllWindows = true) {
+                    it.isVisibleToUser && matches(it, copySelection, true)
+                }
+                capture("code-reader-selection")
+                tapNode(copy)
+            } finally {
+                service.flags = flags
+                automation.serviceInfo = service
+            }
+            var selectedText = "unselected-qa"
+            repeat(15) {
+                if (selectedText != "unselected-qa") return@repeat
+                runner.runOnMainSync {
+                    selectedText = selectionClipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                }
+                SystemClock.sleep(140L)
+            }
+            assertTrue(selectedText.isNotBlank() && match.text.toString().contains(selectedText))
+            await("关闭全屏代码")
+            tap("清除代码搜索")
+            tap("跳到行")
+            await("行号")
+            fill("999")
+            await("第 1–145 行")
+            tap("跳转")
+            await("行号")
+            fill("64")
+            awaitNode("有效行号可跳转") { it.isVisibleToUser && it.isEnabled && matches(it, "跳转", true) }
+            capture("code-reader-line-dialog")
+            tap("跳转")
+            await("64")
+        }
+        val wide = awaitNode("宽代码行") { it.isVisibleToUser && !it.isEditable && matches(it, "WIDE-SUFFIX-VERIFY", false) }
+        val row = Rect().also(wide::getBoundsInScreen)
+        val screen = Rect().also { automation.rootInActiveWindow?.getBoundsInScreen(it) }
+        assertTrue(!row.isEmpty && !screen.isEmpty)
+        repeat(8) {
+            val start = screen.left + screen.width() * 85 / 100
+            val end = screen.left + screen.width() * 16 / 100
+            runInput("input swipe $start ${row.centerY()} $end ${row.centerY()} 240")
+        }
+        capture(if (baseline) "code-reader-wide-before" else "code-reader-wide-after")
+        tap("复制代码")
+        val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+        runner.runOnMainSync {
+            val copied = clipboard?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+            assertTrue(copied.contains("中文".repeat(42) + "  WIDE-SUFFIX-VERIFY"))
+            assertTrue(copied.contains("val line145"))
+        }
     }
 
     @Test fun deterministicStreamingTurnCanBeStopped() = withRenderingFixture {
@@ -811,10 +908,18 @@ class WorkspaceUiTest {
             FileInputStream(result.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
         }
 
-    private fun awaitNode(label: String, timeoutMs: Long = 50_000L, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+    private fun awaitNode(
+        label: String,
+        timeoutMs: Long = 50_000L,
+        includeAllWindows: Boolean = false,
+        match: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo {
         val until = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < until) {
             automation.rootInActiveWindow?.let { find(it, match) }?.let { return it }
+            if (includeAllWindows) {
+                automation.windows.firstNotNullOfOrNull { it.root?.let { root -> find(root, match) } }?.let { return it }
+            }
             SystemClock.sleep(180L)
         }
         throw AssertionError("Missing UI control: $label")

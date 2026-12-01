@@ -26,10 +26,25 @@ const table = [
   "TABLE-QA-END",
 ].join("\n");
 
+const reader = [
+  fence + "kotlin",
+  ...Array.from({ length: 145 }, (_, index) => {
+    const line = index + 1;
+    if (line === 31) return 'val early = "reader-match-early"';
+    if (line === 64) return "// " + "中文".repeat(42) + "  WIDE-SUFFIX-VERIFY";
+    if (line === 109) return 'val late = "reader-match-late"';
+    return 'val line' + line + ' = "reader fixture"';
+  }),
+  fence,
+  "",
+  "CODE-READER-QA-END",
+].join("\n");
+
 const examples = new Map([
   ["preview-format-whitespace", { text: whitespace, intervalMs: 38 }],
   ["preview-format-rich", { text: rich, intervalMs: 30 }],
   ["preview-format-table", { text: table, intervalMs: 20 }],
+  ["preview-format-reader", { chunks: reader.match(/.{1,240}/gsu) ?? [reader], intervalMs: 35 }],
   ["preview-format-stop", { text: "STOP-QA-START\n\n" + "可中断的长回复。\n\n".repeat(200), intervalMs: 500 }],
   ["preview-format-viewport", {
     chunks: [
