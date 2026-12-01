@@ -28,19 +28,23 @@ public final class LanTransportTest {
         assertEquals(false, restored.entries().get(0).samePairing(restored.entries().get(1)));
     }
 
-    @Test public void networkChangesProbeHealthyConnectionsAndRetryStalledAttempts() {
-        assertEquals(RemoteLink.NetworkAction.PROBE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, true));
-        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.ONLINE, 100_000, false));
-        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.CONNECTING, 1_999, true));
-        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.CONNECTING, 2_000, true));
-        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.RETRYING, 40, true));
+    @Test public void defaultNetworkChangesValidateOrReplaceThePreviousConnection() {
+        assertEquals(RemoteLink.NetworkAction.PROBE, RemoteLink.networkAction(RemoteLink.State.ONLINE, true, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.ONLINE, true, false));
+        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.ONLINE, false, true));
+        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.CONNECTING, false, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.CONNECTING, true, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.RETRYING, true, true));
+        assertEquals(RemoteLink.NetworkAction.RECONNECT, RemoteLink.networkAction(RemoteLink.State.NO_NETWORK, true, false));
+        assertEquals(RemoteLink.NetworkAction.NONE, RemoteLink.networkAction(RemoteLink.State.REJECTED, true, true));
     }
 
     @Test public void aSingleMissedPublicProbeDoesNotDropInFlightOperations() {
-        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, 0));
-        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, 1));
-        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(false, 2));
-        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(true, 1));
+        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, false, 0));
+        assertEquals(false, RemoteLink.reconnectAfterMissedProbes(false, false, 1));
+        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(false, false, 2));
+        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(true, false, 1));
+        assertEquals(true, RemoteLink.reconnectAfterMissedProbes(false, true, 1));
     }
 
     @Test public void oldPairingAndNewProfilesRetainTheirOwnIdentityAndRoute() throws Exception {

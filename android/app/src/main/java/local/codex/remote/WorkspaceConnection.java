@@ -55,6 +55,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private JSONObject publishedSidebarJson;
     private Network defaultNetwork;
     private boolean defaultWifi;
+    private boolean defaultNetworkChanged;
     private ConnectionConfig config;
     private boolean directoryLimited;
     private int sidebarCacheOwner;
@@ -93,31 +94,28 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         vault = ConnectionConfig.readVault(application);
         config = vault.active();
         loadSidebarCache();
-        repository.connect(config);
-        repository.attachSessionCoordinator(this);
 
         ConnectivityManager connectivity = application.getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
             defaultNetwork = connectivity.getActiveNetwork();
             NetworkCapabilities current = defaultNetwork == null ? null : connectivity.getNetworkCapabilities(defaultNetwork);
             defaultWifi = current != null && current.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
-            link.onNetworkAvailable(defaultWifi);
+            if (defaultNetwork == null) link.onNetworkUnavailable();
+            else link.onNetworkAvailable(defaultWifi, false);
             connectivity.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
-                    boolean changed = !network.equals(defaultNetwork);
+                    defaultNetworkChanged |= !network.equals(defaultNetwork);
                     defaultNetwork = network;
-                    if (changed || link.state() == RemoteLink.State.RETRYING) {
-                        defaultWifi = false;
-                        link.onNetworkAvailable(false);
-                    }
                 }
 
                 @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
                     if (!network.equals(defaultNetwork)) return;
                     boolean wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
-                    if (wifi != defaultWifi) {
+                    boolean changed = defaultNetworkChanged;
+                    defaultNetworkChanged = false;
+                    if (changed || wifi != defaultWifi) {
                         defaultWifi = wifi;
-                        link.onNetworkAvailable(wifi);
+                        link.onNetworkAvailable(wifi, changed);
                     }
                 }
 
@@ -125,10 +123,14 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                     if (network.equals(defaultNetwork)) {
                         defaultNetwork = null;
                         defaultWifi = false;
+                        defaultNetworkChanged = false;
+                        link.onNetworkUnavailable();
                     }
                 }
             }, main);
         }
+        repository.connect(config);
+        repository.attachSessionCoordinator(this);
     }
 
     RemoteRepository repository() { return repository; }

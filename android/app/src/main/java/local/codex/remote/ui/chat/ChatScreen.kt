@@ -520,7 +520,9 @@ private fun ChatTopBar(
         else if (state.contextWindow <= 0) format.format(state.latestRequestTokens) + " Token"
         else format.format(state.latestRequestTokens) + "/" + format.format(state.contextWindow) + " Token"
     }
+    val phoneOffline = state.connection.state == RemoteLink.State.NO_NETWORK
     val status = when {
+        phoneOffline -> "手机已断网"
         (state.ready || state.rows.isNotEmpty()) && running -> "执行中"
         state.ready || (state.connection.state == RemoteLink.State.ONLINE && state.rows.isNotEmpty()) -> "桌面已连接"
         state.connection.state == RemoteLink.State.ONLINE -> "正在同步"
@@ -541,7 +543,13 @@ private fun ChatTopBar(
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    StatusDot(if (running) colors.statusRunning else if (state.ready) colors.statusOnline else colors.textTertiary, running, 5.dp)
+                    val color = when {
+                        phoneOffline -> colors.statusPending
+                        running -> colors.statusRunning
+                        state.ready -> colors.statusOnline
+                        else -> colors.textTertiary
+                    }
+                    StatusDot(color, running && !phoneOffline, 5.dp)
                     val subtitle = listOf(status, state.projectName).filter(String::isNotBlank).joinToString(" · ")
                     Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)

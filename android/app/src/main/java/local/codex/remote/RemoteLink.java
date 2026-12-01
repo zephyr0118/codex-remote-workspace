@@ -38,7 +38,7 @@ import okhttp3.WebSocketListener;
 
 public final class RemoteLink {
     public enum State {
-        UNPAIRED, CONNECTING, PEER_OFFLINE, ONLINE, RETRYING, REJECTED
+        UNPAIRED, CONNECTING, PEER_OFFLINE, ONLINE, RETRYING, NO_NETWORK, REJECTED
     }
 
     public interface Listener {
@@ -92,6 +92,7 @@ public final class RemoteLink {
     private final Runnable verifyPrimaryRoute = this::probePrimary;
     private boolean fallbackActive;
     private boolean wifi;
+    private boolean networkAvailable = true;
     private RelayEndpoint activeTarget;
     private final Runnable handshake = () -> lose(socket, "配对验证超时。", true);
     private final Runnable probeTimeout = this::probeTimedOut;
@@ -104,7 +105,7 @@ public final class RemoteLink {
     private boolean gzip;
     private long probeStarted = -1;
     private int consecutiveMissedProbes;
-    private long attemptStarted;
+    private boolean handoverProbe;
     private long roundTrip = -1;
     private long lastFrameAt;
     private int failures;
@@ -137,26 +138,35 @@ public final class RemoteLink {
         }
     }
 
-    void onNetworkAvailable(boolean isWifi) {
+    void onNetworkUnavailable() {
+        if (!networkAvailable) return;
+        networkAvailable = false;
+        wifi = false;
+        if (config == null || state == State.REJECTED) return;
+        detach("手机网络已断开，请在原会话核对待确认的操作。");
+        setState(State.NO_NETWORK, "手机网络已断开，恢复后自动连接。");
+    }
+
+    void onNetworkAvailable(boolean isWifi, boolean defaultChanged) {
+        boolean changed = defaultChanged || !networkAvailable;
+        networkAvailable = true;
         wifi = isWifi;
-        if (fallbackActive && wifi && ready) {
-            probePrimary();
-            return;
-        }
-        switch (networkAction(state, SystemClock.elapsedRealtime() - attemptStarted, relayHeartbeat)) {
+        if (changed) resetPrimaryProbe();
+        switch (networkAction(state, changed, relayHeartbeat)) {
             case RECONNECT -> forceReconnect();
-            case PROBE -> probe();
+            case PROBE -> probe(true);
             case NONE -> {}
         }
+        if (fallbackActive && wifi && ready) probePrimary();
     }
 
     enum NetworkAction { NONE, PROBE, RECONNECT }
 
-    static NetworkAction networkAction(State state, long connectAge, boolean heartbeat) {
+    static NetworkAction networkAction(State state, boolean defaultChanged, boolean heartbeat) {
+        if (!defaultChanged) return NetworkAction.NONE;
         return switch (state) {
-            case RETRYING -> NetworkAction.RECONNECT;
-            case CONNECTING -> connectAge >= 2_000 ? NetworkAction.RECONNECT : NetworkAction.NONE;
-            case ONLINE, PEER_OFFLINE -> heartbeat ? NetworkAction.PROBE : NetworkAction.NONE;
+            case NO_NETWORK, RETRYING, CONNECTING -> NetworkAction.RECONNECT;
+            case ONLINE, PEER_OFFLINE -> heartbeat ? NetworkAction.PROBE : NetworkAction.RECONNECT;
             default -> NetworkAction.NONE;
         };
     }
@@ -169,7 +179,7 @@ public final class RemoteLink {
         }
         if (!ready || socket == null || SystemClock.elapsedRealtime() - lastFrameAt < FOREGROUND_STALE_MS) return;
         if (relayHeartbeat) {
-            probe();
+            probe(false);
         } else if (state == State.ONLINE) {
             call("remote/status", Json.of(), (ignored, error) -> {});
         }
@@ -180,9 +190,11 @@ public final class RemoteLink {
         foreground = active;
         if (!active) {
             main.removeCallbacks(heartbeat);
-            main.removeCallbacks(probeTimeout);
-            probeStarted = -1;
-            consecutiveMissedProbes = 0;
+            if (!handoverProbe) {
+                main.removeCallbacks(probeTimeout);
+                probeStarted = -1;
+                consecutiveMissedProbes = 0;
+            }
         } else if (ready && relayHeartbeat) {
             main.removeCallbacks(heartbeat);
             main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
@@ -192,12 +204,14 @@ public final class RemoteLink {
     private void heartbeat() {
         if (!ready || !relayHeartbeat || !foreground) return;
         if (fallbackActive && wifi) probePrimary();
-        probe();
+        probe(false);
         if (ready && relayHeartbeat && foreground) main.postDelayed(heartbeat, PROBE_INTERVAL_MS);
     }
 
-    private void probe() {
-        if (!ready || !relayHeartbeat || socket == null || probeStarted >= 0) return;
+    private void probe(boolean handover) {
+        if (!ready || !relayHeartbeat || socket == null) return;
+        handoverProbe |= handover;
+        if (probeStarted >= 0) return;
         probeStarted = SystemClock.elapsedRealtime();
         if (!socket.send("{\"type\":\"ping\"}")) forceReconnect();
         else main.postDelayed(probeTimeout, lanProbe() ? LAN_PROBE_MS : PUBLIC_PROBE_MS);
@@ -211,23 +225,26 @@ public final class RemoteLink {
         if (probeStarted < 0 || !ready) return;
         boolean trafficAfterProbe = lastFrameAt > probeStarted;
         probeStarted = -1;
+        boolean handover = handoverProbe;
+        handoverProbe = false;
         if (trafficAfterProbe) {
             consecutiveMissedProbes = 0;
-        } else if (reconnectAfterMissedProbes(lanProbe(), ++consecutiveMissedProbes)) {
+        } else if (reconnectAfterMissedProbes(lanProbe(), handover, ++consecutiveMissedProbes)) {
             forceReconnect();
         } else {
-            probe();
+            probe(false);
         }
     }
 
-    static boolean reconnectAfterMissedProbes(boolean lan, int misses) {
-        return misses >= (lan ? 1 : 2);
+    static boolean reconnectAfterMissedProbes(boolean lan, boolean handover, int misses) {
+        return misses >= (lan || handover ? 1 : 2);
     }
 
     private void receivePong() {
         if (probeStarted < 0) return;
         long sample = Math.max(0, SystemClock.elapsedRealtime() - probeStarted);
         probeStarted = -1;
+        handoverProbe = false;
         consecutiveMissedProbes = 0;
         main.removeCallbacks(probeTimeout);
         roundTrip = roundTrip < 0 ? sample : (roundTrip * 3 + sample + 2) / 4;
@@ -281,6 +298,15 @@ public final class RemoteLink {
         }
     }
 
+    private void resetPrimaryProbe() {
+        main.removeCallbacks(verifyPrimaryRoute);
+        primaryHealthySamples = 0;
+        if (primaryProbe != null) {
+            primaryProbe.cancel();
+            primaryProbe = null;
+        }
+    }
+
     private OkHttpClient socketClient(RelayEndpoint endpoint) {
         if (endpoint.mode() == RelayEndpoint.Mode.TLS) return http;
         return http.newBuilder()
@@ -295,7 +321,10 @@ public final class RemoteLink {
 
     private void open() {
         if (config == null || socket != null) return;
-        attemptStarted = SystemClock.elapsedRealtime();
+        if (!networkAvailable) {
+            setState(State.NO_NETWORK, "手机网络已断开，恢复后自动连接。");
+            return;
+        }
         ConnectionConfig candidate = config;
         RelayEndpoint target = fallbackActive && candidate.fallback != null ? candidate.fallback : candidate.target;
         activeTarget = target;
@@ -597,20 +626,16 @@ public final class RemoteLink {
         main.removeCallbacks(handshake);
         main.removeCallbacks(probeTimeout);
         main.removeCallbacks(heartbeat);
-        main.removeCallbacks(verifyPrimaryRoute);
-        primaryHealthySamples = 0;
+        resetPrimaryProbe();
         WebSocket previous = socket;
         socket = null;
         activeTarget = null;
-        if (primaryProbe != null) {
-            primaryProbe.cancel();
-            primaryProbe = null;
-        }
         ready = false;
         lanProofSent = false;
         relayHeartbeat = false;
         gzip = false;
         probeStarted = -1;
+        handoverProbe = false;
         consecutiveMissedProbes = 0;
         if (roundTrip >= 0) listener.onRoundTrip(-1);
         roundTrip = -1;

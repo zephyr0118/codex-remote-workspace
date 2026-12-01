@@ -148,6 +148,7 @@ internal fun ChatComposer(
         composer.preparing -> "正在准备附件"
         composer.upload != null -> "正在上传附件"
         composer.sending -> "正在等待电脑确认"
+        !ready && connection == RemoteLink.State.NO_NETWORK -> "手机网络已断开，草稿会保存在手机。"
         !ready && connection == RemoteLink.State.ONLINE -> if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
         !ready -> "电脑离线，草稿会保存在手机。"
         running && !canSteer && steerSupported &&

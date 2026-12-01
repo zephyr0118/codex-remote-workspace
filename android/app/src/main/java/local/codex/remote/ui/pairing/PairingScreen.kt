@@ -380,6 +380,7 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
         State.PEER_OFFLINE -> "等待电脑上线"
         State.ONLINE -> if (synchronization.ready) "电脑在线" else "正在同步"
         State.RETRYING -> "正在重连"
+        State.NO_NETWORK -> "手机已断网"
         State.REJECTED -> "配对未通过"
     }
     val tint = when {
@@ -416,7 +417,7 @@ private fun ConnectionMap(connection: ConnectionState, synchronization: Synchron
                     val guidance = when (connection.state) {
                         State.PEER_OFFLINE -> "请确认电脑已开机，且 Codex 远程桥接正在运行。"
                         State.REJECTED -> "请从电脑重新获取配对信息。"
-                        State.RETRYING -> "网络恢复后会自动重连。"
+                        State.RETRYING, State.NO_NETWORK -> "网络恢复后会自动重连。"
                         State.ONLINE -> if (synchronization.ready) relayLabel else "正在获取电脑的会话和待处理请求。"
                         else -> relayLabel
                     }
@@ -487,6 +488,7 @@ private fun diagnosticState(state: State): String = when (state) {
     State.PEER_OFFLINE -> "等待电脑"
     State.ONLINE -> "已连接"
     State.RETRYING -> "正在重连"
+    State.NO_NETWORK -> "手机已断网"
     State.REJECTED -> "验证失败"
 }
 

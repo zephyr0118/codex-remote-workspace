@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -108,6 +110,66 @@ class WorkspaceUiTest {
         tap("执行过程")
         tap("对话")
         await("qa-quote-draft", exact = false)
+    }
+
+    @Test fun airplaneModeShowsPhoneOfflineAndResumesTheSameDraft() = withRenderingFixture {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("networkRecoveryFixture") == "true" && Build.HARDWARE == "ranchu")
+        assumeTrue(runInput("settings get global airplane_mode_on").trim() == "0")
+        val wifi = runInput("settings get global wifi_on").trim() == "1"
+        val cellular = runInput("settings get global mobile_data").trim() == "1"
+        val manager = checkNotNull(runner.targetContext.getSystemService(ConnectivityManager::class.java))
+        val draft = "preview-format-whitespace"
+        setNetworkDraft("preview-format-reconnect")
+        try {
+            runInput("cmd connectivity airplane-mode enable")
+            runInput("svc wifi disable")
+            runInput("svc data disable")
+            val lostAt = awaitDefaultNetwork(manager, available = false)
+            try {
+                awaitNode("手机已断网", timeoutMs = 8_000L) { it.isVisibleToUser && matches(it, "手机已断网", false) }
+            } catch (failure: AssertionError) {
+                val status = listOf("桌面已连接", "正在重连", "桌面离线").firstOrNull { text ->
+                    automation.rootInActiveWindow?.let { root ->
+                        find(root) { it.isVisibleToUser && matches(it, text, false) }
+                    } != null
+                }
+                android.util.Log.i("CodexNetworkQa", "未及时识别手机断网，界面状态为 ${status.orEmpty()}")
+                throw failure
+            }
+            android.util.Log.i("CodexNetworkQa", "default-network-lost-to-ui-ms=${SystemClock.elapsedRealtime() - lostAt}")
+            setNetworkDraft(draft)
+            await("手机网络已断开，草稿会保存在手机。")
+            capture("phone-network-offline-draft")
+        } finally {
+            runInput("cmd connectivity airplane-mode disable")
+            runInput(if (wifi) "svc wifi enable" else "svc wifi disable")
+            runInput(if (cellular) "svc data enable" else "svc data disable")
+        }
+        val restoredAt = awaitDefaultNetwork(manager, available = true)
+        awaitNode("桌面已连接", timeoutMs = 15_000L) { it.isVisibleToUser && matches(it, "桌面已连接", false) }
+        val send = awaitNode("重连后草稿可发送", timeoutMs = 5_000L) {
+            it.isVisibleToUser && it.isEnabled && matches(it, "发送消息", true)
+        }
+        android.util.Log.i("CodexNetworkQa", "default-network-restored-to-ready-ms=${SystemClock.elapsedRealtime() - restoredAt}")
+        capture("phone-network-restored-draft")
+        tapNode(send)
+        // The fixture returns this marker only for the exact draft entered while offline.
+        await("WHITESPACE-QA-END", exact = false)
+    }
+
+    private fun setNetworkDraft(text: String) {
+        val editor = awaitNode("会话草稿编辑框") { it.isEditable && it.isVisibleToUser }
+        replaceEditorText(editor, text)
+    }
+
+    private fun awaitDefaultNetwork(manager: ConnectivityManager, available: Boolean): Long {
+        val until = SystemClock.elapsedRealtime() + 12_000L
+        while (SystemClock.elapsedRealtime() < until) {
+            if ((manager.activeNetwork != null) == available) return SystemClock.elapsedRealtime()
+            SystemClock.sleep(100L)
+        }
+        throw AssertionError("Android default network availability did not become $available")
     }
 
     @Test fun deterministicRichReplyKeepsRaggedRowsAndCode() = withRenderingFixture {
@@ -429,14 +491,13 @@ class WorkspaceUiTest {
     private fun findNow(label: String): AccessibilityNodeInfo? =
         automation.rootInActiveWindow?.let { root -> find(root) { matches(it, label, true) && it.isVisibleToUser } }
 
-    private fun runInput(command: String) {
+    private fun runInput(command: String): String =
         automation.executeShellCommand(command).use { result ->
-            FileInputStream(result.fileDescriptor).use { it.readBytes() }
+            FileInputStream(result.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
         }
-    }
 
-    private fun awaitNode(label: String, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
-        val until = SystemClock.uptimeMillis() + 50_000L
+    private fun awaitNode(label: String, timeoutMs: Long = 50_000L, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+        val until = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < until) {
             automation.rootInActiveWindow?.let { find(it, match) }?.let { return it }
             SystemClock.sleep(180L)

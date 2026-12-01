@@ -479,6 +479,9 @@ private fun HomeEmpty(state: HomeUiState, actions: HomeActions) {
         state.connection.state == RemoteLink.State.UNPAIRED -> HomeEmptyContent(
             Icons.Rounded.Computer, "连接电脑开始", "配对后即可查看电脑上的 Codex 项目与会话。", "连接电脑", actions.onPairing,
         )
+        state.connection.state == RemoteLink.State.NO_NETWORK -> HomeEmptyContent(
+            Icons.Rounded.Computer, "手机网络已断开", "恢复网络后会自动连接并同步会话。",
+        )
         state.connection.state != RemoteLink.State.ONLINE -> HomeEmptyContent(
             Icons.Rounded.Computer, "等待电脑上线", "中转连通后，电脑上的会话会自动同步。",
             if (state.connection.state == RemoteLink.State.REJECTED) "检查配对" else "重新连接",

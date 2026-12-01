@@ -49,6 +49,7 @@ internal fun connectionBadge(state: HomeUiState): ConnectionBadge {
         RemoteLink.State.CONNECTING -> ConnectionBadge("正在连接", colors.statusPending)
         RemoteLink.State.PEER_OFFLINE -> ConnectionBadge("等待电脑", colors.statusPending)
         RemoteLink.State.RETRYING -> ConnectionBadge("点击重连", colors.statusPending)
+        RemoteLink.State.NO_NETWORK -> ConnectionBadge("手机已断网", colors.statusPending)
         RemoteLink.State.REJECTED -> ConnectionBadge("检查配对", colors.statusDanger)
         RemoteLink.State.UNPAIRED -> ConnectionBadge("连接电脑", colors.statusDanger)
     }
