@@ -42,7 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +60,10 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
+
+private val ansiEscapePattern = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+internal fun stripAnsiCodes(text: String): String =
+    if ('\u001B' in text) ansiEscapePattern.replace(text, "") else text
 
 private val chatItemTypes = setOf("agentMessage", "userMessage")
 private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan")
@@ -207,8 +213,9 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
             color = colors.textSecondary, maxLines = if (expanded) 8 else 2, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan") && row.text().isNotBlank()) MarkdownRenderer(row.text())
         else if (expanded && row.text().isNotBlank()) {
-            if (type == "commandExecution" && active) LiveCommandOutput(row.text())
-            else Text(row.text().take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
+            val cleaned = remember(row.text()) { stripAnsiCodes(row.text()) }
+            if (type == "commandExecution" && active) LiveCommandOutput(cleaned)
+            else Text(cleaned.take(1200), color = colors.textSecondary, style = CodexTypography.codeBlock,
                 maxLines = 5, overflow = TextOverflow.Ellipsis)
         }
         if (openImage) TextButton(onClick = { actions.onOpenImage(row) }) { Text("预览桌面截图") }
@@ -232,7 +239,12 @@ private fun LiveCommandOutput(output: String) {
             Text(output.takeLast(12_000), style = CodexTypography.codeBlock, color = colors.textPrimary)
         }
     }
-    TextButton(onClick = { follow = !follow }) { Text(if (follow) "暂停终端滚动" else "跟随终端输出") }
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    Row(horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+        TextButton(onClick = { follow = !follow }) { Text(if (follow) "暂停终端滚动" else "跟随终端输出") }
+        TextButton(onClick = { clipboard.setText(AnnotatedString(output.takeLast(12_000))) }) { Text("复制输出") }
+    }
 }
 
 internal fun HistoryUiState.hasEarlierMessagesControl(): Boolean =

@@ -528,7 +528,8 @@ class ChatViewModel(
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                publishTimeline(error = failure.message?.take(800) ?: "无法读取原会话。")
+                val hasCached = timeline.hasNativeItems() || uiState.value.rows.isNotEmpty()
+                publishTimeline(loaded = if (hasCached) true else null, error = failure.message?.take(800) ?: "无法读取原会话。")
             } finally {
                 if (requestGeneration == generation) {
                     historyJob = null

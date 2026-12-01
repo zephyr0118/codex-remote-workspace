@@ -106,6 +106,7 @@ import kotlinx.coroutines.withContext
 import local.codex.remote.ConversationQuestions
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.data.local.builtInPrompts
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.components.SelectableMarkdownBlock
 import local.codex.remote.ui.components.SelectableMarkdownReply
@@ -129,6 +130,7 @@ data class ChatMessageActions(
     val onEdit: (String) -> Unit = {},
     val onOpenFailedActivity: (String) -> Unit = { onOpenActivity() },
     val onOpenDiffFile: (String) -> Unit = {},
+    val onStarterPrompt: (String) -> Unit = {},
 )
 
 internal sealed interface ConversationEntry {
@@ -414,7 +416,33 @@ fun ChatMessageList(
             }
         }
         if (entries.isEmpty() && !thinking && state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
-            Text("开始和 Codex 对话", Modifier.align(Alignment.Center), style = CodexTypography.bodyDefault, color = colors.textSecondary)
+            Column(
+                modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
+            ) {
+                Text("开始和 Codex 对话", style = CodexTypography.screenTitle, color = colors.textPrimary)
+                Text("点击下方常用指令快速起步，或直接输入 / 语音提问", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = CodexSpacing.grid),
+                    verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                ) {
+                    builtInPrompts.take(4).forEach { template ->
+                        Surface(
+                            onClick = { actions.onStarterPrompt(template.prompt) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CodexShapes.card,
+                            color = colors.surfaceBase,
+                            border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+                        ) {
+                            Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small)) {
+                                Text(template.title, style = CodexTypography.bodyDefault, color = colors.textPrimary)
+                                Text(template.prompt, style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (!following && !nearEnd && entries.isNotEmpty()) {
             Surface(onClick = { jumpRequested = true }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = CodexSpacing.small),

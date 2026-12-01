@@ -55,6 +55,13 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
+private val highRiskCommandPattern = Regex(
+    "(?i)(?:\\brm\\s+-[a-z]*[rf]|\\bdel\\s+/[fqsa]|remove-item\\b.*-recurse|git\\s+reset\\s+--hard|git\\s+push\\b.*--force|\\bdrop\\s+(?:table|database)\\b|\\bshutdown\\b|\\btaskkill\\b|\\bstop-process\\b|\\bformat\\s+[a-z]:|curl\\b.*\\|\\s*(?:sh|bash|iex)|invoke-expression\\b)",
+)
+
+internal fun isHighRiskApprovalCommand(command: String): Boolean =
+    command.isNotBlank() && highRiskCommandPattern.containsMatchIn(command)
+
 private const val customAnswerIndex = -1
 private const val maxCustomAnswerLength = 3_000
 
@@ -105,6 +112,20 @@ fun PendingApprovalCard(
                 }
             } else if (!compact) {
                 val preview = request.command.ifBlank { request.grantRoot.ifBlank { request.workingDirectory } }
+                if (isHighRiskApprovalCommand(request.command)) {
+                    Surface(
+                        color = colors.statusDangerBg,
+                        contentColor = colors.statusDanger,
+                        shape = CodexShapes.badge,
+                        border = BorderStroke(CodexSpacing.hairline, colors.statusDanger),
+                    ) {
+                        Text(
+                            "高风险命令 · 请仔细核对参数",
+                            modifier = Modifier.padding(horizontal = CodexSpacing.small, vertical = 4.dp),
+                            style = CodexTypography.captionMeta,
+                        )
+                    }
+                }
                 if (preview.isNotBlank()) ApprovalCodeBox(preview.take(1_800), maxLines = 2)
                 else if (request.reason.isNotBlank()) Text(request.reason, style = CodexTypography.bodyDefault,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -13,7 +13,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import kotlinx.coroutines.delay
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.WrapText
@@ -45,8 +48,18 @@ import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
+private val autoCollapsedDiffFiles = Regex("(?i)(?:^|/)(?:package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock|cargo\\.lock|gradle\\.lockfile|podfile\\.lock|composer\\.lock|.*\\.min\\.(?:js|css)|.*\\.map)$")
+
+internal fun isAutoCollapsedDiffFile(path: String): Boolean = autoCollapsedDiffFiles.containsMatchIn(path)
+
 @Composable
-fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: String? = null, onFocusConsumed: () -> Unit = {}) {
+fun DiffScreen(
+    state: SessionUiState,
+    modifier: Modifier = Modifier,
+    focusFile: String? = null,
+    onFocusConsumed: () -> Unit = {},
+    onAskAboutFile: ((String) -> Unit)? = null,
+) {
     val data = state.diffDocument
     val colors = CodexTheme.colors
     val list = rememberLazyListState()
@@ -99,15 +112,15 @@ fun DiffScreen(state: SessionUiState, modifier: Modifier = Modifier, focusFile: 
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
             if (visibleFiles.isEmpty()) item { Text("没有匹配的变更路径", color = colors.textSecondary) }
             itemsIndexed(visibleFiles, key = { index, file -> "${file.path}#$index" }) { index, file ->
-                val expanded = expansion[file.path] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400)
-                DiffFileCard(file, expanded, onToggle = { expansion = HashMap(expansion).apply { put(file.path, !expanded) } })
+                val expanded = expansion[file.path] ?: expandAll ?: (index == 0 && file.displayRows.size <= 400 && !isAutoCollapsedDiffFile(file.path))
+                DiffFileCard(file, expanded, onAskAboutFile = onAskAboutFile) { expansion = HashMap(expansion).apply { put(file.path, !expanded) } }
             }
         }
     }
 }
 
 @Composable
-internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onToggle: () -> Unit) {
+internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onAskAboutFile: ((String) -> Unit)? = null, onToggle: () -> Unit) {
     val colors = CodexTheme.colors
     var wrap by rememberSaveable(file.path) { mutableStateOf(false) }
     val statusColor = when (file.status) {
@@ -137,6 +150,11 @@ internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onToggle: () -> Uni
                     Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                         if (expanded) "收起文件差异" else "展开文件差异", Modifier.size(20.dp))
                 }
+                if (onAskAboutFile != null) {
+                    IconButton(onClick = { onAskAboutFile(file.path) }) {
+                        Icon(Icons.Rounded.ChatBubbleOutline, "针对此文件追问", Modifier.size(18.dp), tint = colors.accentPrimary)
+                    }
+                }
                 if (file.patch.isNotEmpty()) CopyPatch(file.patch, "复制文件补丁")
             }
             if (!expanded && file.displayRows.size > 400) {
@@ -165,8 +183,23 @@ internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onToggle: () -> Uni
 @Composable
 private fun CopyPatch(patch: String, label: String) {
     val clipboard = LocalClipboardManager.current
-    IconButton(onClick = { clipboard.setText(AnnotatedString(patch)) }) {
-        Icon(Icons.Rounded.ContentCopy, label, Modifier.size(19.dp), tint = CodexTheme.colors.textSecondary)
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    IconButton(onClick = {
+        clipboard.setText(AnnotatedString(patch))
+        copied = true
+    }) {
+        Icon(
+            if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+            label,
+            Modifier.size(19.dp),
+            tint = if (copied) CodexTheme.colors.statusOnline else CodexTheme.colors.textSecondary,
+        )
     }
 }
 

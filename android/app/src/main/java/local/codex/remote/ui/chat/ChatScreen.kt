@@ -259,6 +259,7 @@ internal fun ChatScreen(
             onRetryHistory = viewModel::refresh,
             onOpenFailedActivity = { row -> revealRow = row; viewModel.selectTab(SessionTab.ACTIVITY) },
             onOpenDiffFile = { path -> revealFile = path; viewModel.selectTab(SessionTab.DIFF) },
+            onStarterPrompt = { prompt -> viewModel.editDraft(prompt); focusComposer = true },
         )
     }
     val composer = remember(viewModel, focus, voice) {
@@ -518,7 +519,7 @@ private fun ChatTopBar(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
                     StatusDot(if (running) colors.statusRunning else if (state.ready) colors.statusOnline else colors.textTertiary, running, 5.dp)
-                    val latency = state.connection.rttMs?.takeIf { state.ready }?.let { "${it}ms" }.orEmpty()
+                    val latency = state.connection.rttMs?.takeIf { state.ready && it >= 800 }?.let { "${it}ms" }.orEmpty()
                     val subtitle = listOf(state.projectName, status, latency, tokens).filter(String::isNotBlank).joinToString(" · ")
                     Text(subtitle, style = CodexTypography.captionMeta, color = colors.textSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -546,7 +547,7 @@ private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect:
         }
         Row(Modifier.selectableGroup().fillMaxWidth()) {
             SessionTab.entries.forEach { tab ->
-                Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CodexShapes.pill)
+                Row(Modifier.weight(1f).heightIn(min = 36.dp).clip(CodexShapes.pill)
                     .selectable(selected = tab == active, onClick = { onSelect(tab) }, role = Role.Tab)
                     .padding(horizontal = CodexSpacing.grid),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),

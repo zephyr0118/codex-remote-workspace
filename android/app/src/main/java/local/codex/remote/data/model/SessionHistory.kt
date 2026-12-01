@@ -210,7 +210,7 @@ internal class SessionHistory(
         }
     }
 
-    private suspend fun itemPage(cursor: String, direction: String, initialLimit: Int = 40, turn: String = ""): JSONObject {
+    private suspend fun itemPage(cursor: String, direction: String, initialLimit: Int = 16, turn: String = ""): JSONObject {
         var limit = initialLimit
         var defer = false
         while (true) {
@@ -220,7 +220,9 @@ internal class SessionHistory(
             if (defer) args.put("deferOutput", Json.of("commandExecution", true, "mcpToolCall", true))
             try { return call(ITEMS, args) }
             catch (failure: RemoteException) {
+                val msg = failure.message.orEmpty()
                 when {
+                    defer && (msg.contains("deferOutput", ignoreCase = true) || msg.contains("unknown field", ignoreCase = true)) -> defer = false
                     !failure.tooLarge() -> throw failure
                     limit > 1 -> limit = (limit / 4).coerceAtLeast(1)
                     !defer -> defer = true

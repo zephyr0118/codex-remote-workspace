@@ -117,7 +117,7 @@ class ScreenStateTest {
             page("", entry("resumed"))
         }
         history.refresh()
-        assertEquals(listOf(40, 10, 2, 1, 1), attempts)
+        assertEquals(listOf(16, 4, 1, 1), attempts)
         assertEquals("resumed", timeline.view().rows().single().id())
     }
 

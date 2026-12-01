@@ -47,6 +47,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -306,20 +307,54 @@ internal fun ChatComposer(
                         }
                     }
                 }
-                FilledIconButton(
-                    onClick = {
-                        if (mode != null) {
+                val hasInput = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
+                val showPrimaryStop = !hasInput && running && "turn/interrupt" in methods && activeTurn.isNotEmpty()
+                val showPrimaryVoice = !hasInput && !running && !busy
+                when {
+                    showPrimaryStop -> FilledIconButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actions.onStop()
+                        },
+                        enabled = ready,
+                        shape = CodexShapes.pill,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = colors.statusDanger,
+                            contentColor = colors.bgCanvas,
+                        ),
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Stop, "停止当前执行", Modifier.size(22.dp))
+                    }
+                    showPrimaryVoice -> FilledIconButton(
+                        onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-                            actions.onSend(mode)
-                        }
-                    },
-                    enabled = canSend, shape = CodexShapes.pill,
-                    modifier = Modifier.size(48.dp).semantics {
-                        stateDescription = reason.ifBlank { if (canSend) "可发送" else "请输入消息或添加附件" }
-                    },
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Send, mode?.takeUnless { it == SendMode.START }?.let { "以${it.label()}方式发送" }
-                        ?: "发送消息", Modifier.size(21.dp))
+                            actions.onVoice()
+                        },
+                        shape = CodexShapes.pill,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = colors.surfaceElevated,
+                            contentColor = colors.textPrimary,
+                        ),
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Mic, "语音输入", Modifier.size(21.dp))
+                    }
+                    else -> FilledIconButton(
+                        onClick = {
+                            if (mode != null) {
+                                haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                actions.onSend(mode)
+                            }
+                        },
+                        enabled = canSend, shape = CodexShapes.pill,
+                        modifier = Modifier.size(48.dp).semantics {
+                            stateDescription = reason.ifBlank { if (canSend) "可发送" else "请输入消息或添加附件" }
+                        },
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Send, mode?.takeUnless { it == SendMode.START }?.let { "以${it.label()}方式发送" }
+                            ?: "发送消息", Modifier.size(21.dp))
+                    }
                 }
             }
         }

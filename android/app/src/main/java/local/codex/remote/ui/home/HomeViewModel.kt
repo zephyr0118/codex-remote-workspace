@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -193,7 +195,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             if (!isCurrentDesktop(profile, epoch)) return@launch
             mutableState.update { it.copy(refreshing = true, actionError = "") }
             try {
-                val response = repository.call(DesktopSidebar.GET)
+                val response = withTimeout(8_000L) { repository.call(DesktopSidebar.GET) }
                 if (!isCurrentDesktop(profile, epoch)) return@launch
                 val catalog = repository.catalog.value
                 val initialPending = uiState.value.pending
@@ -211,6 +213,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         pendingCount = counts[it.id] ?: 0) }, desktopFolders = normalized.folders,
                         projects = normalized.projects, verifiedCatalog = true, warning = current.warning())
                 }
+            } catch (_: TimeoutCancellationException) {
+                if (isCurrentDesktop(profile, epoch)) mutableState.update { it.copy(actionError = "刷新桌面目录超时，请稍后重试。") }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "无法刷新桌面目录。") }
             finally { if (profile == repository.connection.value.profileId) mutableState.update { it.copy(refreshing = false) } }
