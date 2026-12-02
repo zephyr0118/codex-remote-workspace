@@ -75,7 +75,7 @@ internal fun CockpitAccountDialog(
                                     Column {
                                         if (account.workspace.isNotEmpty()) Text(account.workspace)
                                         if (!account.available && !active) Text("需在电脑上完成登录或导入")
-                                        else AccountQuota(account)
+                                        AccountQuota(account)
                                     }
                                 },
                                 trailingContent = {
@@ -139,7 +139,12 @@ private fun AccountQuota(account: DesktopAccount) {
         }.orEmpty()
         Text("${duration}剩余 ${100 - percent}%$reset")
     }
-    if (account.quotaStatus == "stale" || account.windows.none { it.usedPercent != null } && account.usageAllowed != false) {
-        Text(if (account.quotaStatus == "stale") "上次同步额度" else "额度待同步", Modifier.padding(top = 2.dp))
+    val detail = when {
+        account.quotaStatus == "stale" && account.windows.any { it.usedPercent != null } -> "上次同步额度"
+        account.windows.any { it.usedPercent != null } || account.usageAllowed == false -> ""
+        account.quotaStatus == "failed" -> "额度查询失败，可刷新重试"
+        account.quotaStatus == "unavailable" -> "此账号暂无可用额度数据"
+        else -> "额度待同步"
     }
+    if (detail.isNotEmpty()) Text(detail, Modifier.padding(top = 2.dp))
 }

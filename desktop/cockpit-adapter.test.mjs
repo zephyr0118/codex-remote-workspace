@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createCockpitAdapter, matchesCockpitAccount, runCockpitCommand } from "./cockpit-adapter.mjs";
 
@@ -30,6 +33,27 @@ test("corroborates canonical account records with workspace identity", () => {
   assert.equal(matchesCockpitAccount(id, "alpha@example.test", undefined), false);
   assert.equal(matchesCockpitAccount(id, "alpha@example.test", "workspace-2"), false);
   assert.equal(matchesCockpitAccount(id, "alpha@example.test", "workspace-1", "org-1"), false);
+});
+
+test("only accepts a completed Cockpit summary index with a unique selected mailbox", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const root = mkdtempSync(join(tmpdir(), "codex-cockpit-test-"));
+  const db = new DatabaseSync(join(root, "codex_accounts.sqlite"));
+  t.after(() => { db.close(); rmSync(root, { recursive: true }); });
+  const adapter = createCockpitAdapter({ env: { COCKPIT_TOOLS_DATA_DIR: root } });
+  db.exec("CREATE TABLE summaries(source, account_id, email); CREATE TABLE account_index_state(singleton, state)");
+  const sourceId = "codex_" + "f".repeat(32);
+  const email = "person@example.test";
+  const setState = db.prepare("INSERT OR REPLACE INTO account_index_state(rowid, singleton, state) VALUES (1, 1, ?)");
+  const addAccount = db.prepare("INSERT INTO summaries VALUES (?, ?, ?)");
+  addAccount.run(0, sourceId, email);
+  addAccount.run(1, "retired-source", email);
+  setState.run(JSON.stringify({ source: 0, current_id: sourceId, complete: false }));
+  assert.equal(await adapter.selectedAccount(), undefined);
+  setState.run(JSON.stringify({ source: 0, current_id: sourceId, complete: true }));
+  assert.deepEqual(await adapter.selectedAccount(), { sourceId, email });
+  addAccount.run(0, "second-record", email.toUpperCase());
+  assert.equal(await adapter.selectedAccount(), undefined);
 });
 
 test("normalizes only validated quota windows and passes refresh through the CLI", async () => {

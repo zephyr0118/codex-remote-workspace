@@ -29,6 +29,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private static final int MAX_EVENTS_DURING_SYNC = 500;
     private static final int MAX_LIVE_SYNC_BYTES = 4 * 1024 * 1024;
     private static final int MAX_PAGES = 16;
+    private static final long SESSION_CHECK_INTERVAL_MS = 30_000;
     private static final String SIDEBAR_CACHE = "sidebar-v1";
     private static final String CREATE_PROJECT_RESULT = "remote/project/create/result";
     private static WorkspaceConnection instance;
@@ -72,6 +73,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private int sidebarGeneration;
     private boolean ready;
     private boolean syncing;
+    private final Runnable checkSession = this::checkDesktopSession;
     private boolean syncOverflow;
     private int syncLiveBytes;
     private boolean loadingThreads;
@@ -141,7 +143,22 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     String draft(String id) { return drafts.get(id); }
     void rememberDraft(String id, String text) { drafts.remember(id, text); }
     void resume() { link.onForegroundResume(); }
-    void setForeground(boolean active) { link.setForeground(active); }
+    void setForeground(boolean active) {
+        link.setForeground(active);
+        main.removeCallbacks(checkSession);
+        if (active) main.post(checkSession);
+    }
+
+    private void checkDesktopSession() {
+        main.postDelayed(checkSession, SESSION_CHECK_INTERVAL_MS);
+        if (!ready() || !methods.contains("remote/account/switch")) return;
+        int connection = connectGeneration;
+        // A live relay socket can outlast the desktop peer it was originally paired with.
+        link.call("remote/status", Json.of(), (result, failure) -> {
+            if (connection != connectGeneration || !ready() || failure != null || result == null) return;
+            if (sessionChanged(epoch, accountStorageScope, result)) onSessionInvalidated();
+        });
+    }
 
     void flush() {
         drafts.flush();
@@ -316,6 +333,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         });
     }
 
+    @Override public void onSessionInvalidated() {
+        if (!syncing && link.state() == RemoteLink.State.ONLINE) establish();
+    }
+
     private void finishEstablish(int connection, JSONObject result) {
         if (connection != connectGeneration) return;
         String current = Json.string(result, "epoch");
@@ -324,9 +345,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             return;
         }
         JSONObject features = result.optJSONObject("features");
-        String claimedScope = Json.string(result, "accountScope");
-        boolean accountAware = (features != null && features.optBoolean("accountSwitch")) || result.has("accountScope");
-        String nextScope = claimedScope.matches("[A-Za-z0-9._:-]{8,128}") ? claimedScope : accountAware ? null : "";
+        String nextScope = scopeFromStatus(result);
         boolean legacyChange = "".equals(nextScope) && !epoch.equals(current) && result.optBoolean("accountChanged");
         boolean accountChanged = accountStorageVerified && !java.util.Objects.equals(accountStorageScope, nextScope)
             || legacyChange;
@@ -593,6 +612,18 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         if (!supports(DesktopSidebar.GET)) return;
         main.removeCallbacks(delayedSidebar);
         main.postDelayed(delayedSidebar, 160);
+    }
+
+    private static String scopeFromStatus(JSONObject result) {
+        String claimed = Json.string(result, "accountScope");
+        JSONObject features = result.optJSONObject("features");
+        boolean aware = (features != null && features.optBoolean("accountSwitch")) || result.has("accountScope");
+        return claimed.matches("[A-Za-z0-9._:-]{8,128}") ? claimed : aware ? null : "";
+    }
+
+    static boolean sessionChanged(String epoch, String scope, JSONObject status) {
+        String current = Json.string(status, "epoch");
+        return !current.isEmpty() && (!epoch.equals(current) || !java.util.Objects.equals(scope, scopeFromStatus(status)));
     }
 
     boolean ready() { return ready && link.state() == RemoteLink.State.ONLINE; }

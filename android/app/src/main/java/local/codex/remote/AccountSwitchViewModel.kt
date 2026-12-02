@@ -147,11 +147,11 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
         viewModelScope.launch {
             repository.synchronization.map { it.epoch to it.ready }.distinctUntilChanged().collect { (epoch, ready) ->
                 if (!ready || !matchesDesktop(generation)) return@collect
-                if (pending != null) checkStatus()
-                else if (previousCatalogEpoch != epoch && available()) {
+                if (previousCatalogEpoch != epoch && available()) {
                     status.value = status.value.copy(catalog = null)
                     refresh()
                 }
+                if (pending != null) checkStatus()
             }
         }
     }
@@ -192,6 +192,9 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
                 if (matchesDesktop(marker)) {
                     previousCatalogEpoch = repository.synchronization.value.epoch
                     status.value = status.value.copy(catalog = result)
+                    if (result.currentId != null && result.currentId != repository.accountScope.value) {
+                        repository.onSessionInvalidated()
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -256,12 +259,12 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
 
     private suspend fun follow(marker: Int, row: PendingAccountSwitch) {
         var lastReceiptMissing = false
-        repeat(12) {
+        // The desktop worker can take up to 170 seconds to restart and verify Cockpit.
+        repeat(144) {
             if (!matchesDesktop(marker)) return
             if (!repository.synchronization.value.ready) {
                 status.value = status.value.copy(message = "等待这台电脑重新连接…")
-                val ready = withTimeoutOrNull(4_000L) { repository.synchronization.first { it.ready } }
-                if (ready == null) return
+                repository.synchronization.first { it.ready }
             }
             if (!matchesDesktop(marker)) return
             val reply = try {
@@ -296,7 +299,10 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
     }
 
     private suspend fun finish(marker: Int, row: PendingAccountSwitch, text: String, confirmed: String? = null): Boolean {
-        if (confirmed != null && (repository.accountScope.value != confirmed || confirmed == row.originalScope)) return false
+        if (confirmed != null && repository.accountScope.value != confirmed) {
+            repository.onSessionInvalidated()
+            return false
+        }
         val saved = persist(null)
         if (!matchesDesktop(marker) || pending != row) return true
         if (!saved) {

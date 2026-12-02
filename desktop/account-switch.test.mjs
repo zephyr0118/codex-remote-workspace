@@ -172,6 +172,43 @@ test("Cockpit-only worker handoff survives desktop restart and needs exact nativ
   assert.equal(completions, 1);
 });
 
+test("an organization-scoped Cockpit ID is confirmed only after both local selections agree without ambiguity", async (t) => {
+  const dir = directory(t);
+  const sourceId = "codex_" + createHash("md5").update(accounts.b.email + "|workspace-b|org-test").digest("hex");
+  const choice = { sourceId, email: accounts.b.email, label: "组织账号" };
+  let selected;
+  let job;
+  const cockpit = { list: async () => ({ accounts: [choice] }), selectedAccount: async () => selected };
+  const queue = {
+    ready: async () => true,
+    enqueue: async (request) => { job = { ...request, state: "activation_requested" }; },
+    read: async () => job,
+    complete: async () => { job.state = "succeeded"; },
+  };
+  const before = fixture(t, dir, { cockpit, queue, saved: ["a"] });
+  const { epoch } = (await before.call("remote/status")).result;
+  const list = (await before.call("remote/account/list", {}, epoch)).result;
+  const requestId = randomUUID();
+  await before.call("remote/account/switch", { requestId,
+    accountId: list.accounts.find((item) => item.label === choice.label).id, expectedAccountId: list.currentId }, epoch);
+  await waitFor(() => job);
+  before.controller.close();
+  selected = choice;
+  for (const [initial, saved] of [["a", ["a"]], ["c", ["b", "c"]]]) {
+    const ambiguous = fixture(t, dir, { initial, saved, cockpit, queue });
+    assert.equal((await ambiguous.call("remote/account/switch/status", { requestId })).result.state, "pending");
+    ambiguous.controller.close();
+  }
+  const after = fixture(t, dir, { initial: "b", saved: ["b"], cockpit, queue });
+  const status = (await after.call("remote/status")).result;
+  assert.equal((await after.call("remote/account/switch/status", { requestId })).result.state, "succeeded");
+  const updated = (await after.call("remote/account/list", {}, status.epoch)).result;
+  assert.equal(updated.accounts.length, 1);
+  assert.equal(updated.accounts[0].label, choice.label);
+  assert.equal(updated.accounts[0].current, true);
+  assert.equal(updated.accounts[0].id, updated.currentId);
+});
+
 test("the original thread remains readable and streams on the new epoch when the target account has access", async (t) => {
   const bridge = fixture(t, directory(t), { sharedThread: threadA });
   const { epoch } = (await bridge.call("remote/status")).result;

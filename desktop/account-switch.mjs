@@ -16,6 +16,7 @@ const oldReceiptLimit = 32;
 const selector = /^[a-f0-9]{64}$/u;
 const cockpitSelector = /^codex_[a-f0-9]{32}$/u;
 const text = (value) => typeof value === "string" ? value : "";
+const mailbox = (value) => text(value).trim().toLowerCase();
 const label = (value) => text(value).replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, 120);
 const isRecord = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 const newFault = (code, message) => Object.assign(new Error(message), { code });
@@ -157,7 +158,20 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
       accounts.set(accountId, { id: accountId, label: maskedEmail(account.email) || "当前账号", email: text(account.email),
         workspace: label(account.workspaceName), owner: identity });
     }
-    return { verified, accountId, accounts, identity, email: text(account?.email) || text(active?.email) };
+    const email = text(account?.email) || text(active?.email);
+    const singleWorkspace = identity && accountWorkspace && identity.userId === active?.userId &&
+      accountWorkspace === active.selectedWorkspaceAccountId && active.workspaces?.length === 1 &&
+      active.workspaces[0]?.accountId === accountWorkspace && mailbox(account.email) === mailbox(active.email) &&
+      sessions.sessions.length === rows.length && rows.filter((item) => mailbox(item.email) === mailbox(email)).length === 1;
+    return { verified, accountId, accounts, identity, email, singleWorkspace };
+  }
+
+  async function selectedSource(native) {
+    if (!native.singleWorkspace || !provider?.selectedAccount) return;
+    const selected = await provider.selectedAccount();
+    if (selected && mailbox(selected.email) === mailbox(native.email) &&
+        ![...native.accounts.values()].some((item) => item.id !== native.accountId &&
+          matchesCockpitAccount(selected.sourceId, item.email, item.owner.workspaceId))) return selected.sourceId;
   }
 
   function invalidate() {
@@ -205,13 +219,15 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
       if (Array.isArray(result)) external = result;
     } catch {}
     const combined = new Map(native.accounts);
+    const selected = external.length ? await selectedSource(native) : undefined;
     const workerAvailable = !!external.length && await queue?.ready().catch(() => false);
     for (const item of external.slice(0, 100)) {
       if (!text(item.sourceId)) continue;
       const knownOwner = owner(item.userId, item.workspaceId);
       const matched = [...native.accounts.values()].filter((candidate) =>
         matchesCockpitAccount(item.sourceId, candidate.email, candidate.owner.workspaceId));
-      const id = ownerId(knownOwner) ?? (matched.length === 1 ? matched[0].id : hash("cockpit", item.sourceId));
+      const id = ownerId(knownOwner) ?? (matched.length === 1 ? matched[0].id :
+        selected === item.sourceId && mailbox(item.email) === mailbox(native.email) ? native.accountId : hash("cockpit", item.sourceId));
       const entry = combined.get(id);
       combined.set(id, { ...entry, id, label: label(item.label) || entry?.label || "Cockpit 账号",
         workspace: label(item.workspace) || entry?.workspace, owner: entry?.owner ?? knownOwner,
@@ -243,7 +259,8 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
         const active = await snapshot(true);
         const matched = active.verified && (value.sourceId
           ? !!active.accountId && active.accountId !== value.expectedAccountId &&
-            matchesCockpitAccount(value.sourceId, active.email, active.identity?.workspaceId)
+            (matchesCockpitAccount(value.sourceId, active.email, active.identity?.workspaceId) ||
+             value.sourceId === await selectedSource(active))
           : active.accountId === value.targetId);
         if (matched) {
           if (value.sourceId) await queue.complete(value.requestId);
@@ -282,7 +299,8 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
         if (await verify(pending, [0])) return;
         if (elapsedSinceSubmit(pending) >= workerFence) {
           if (result.state === "activation_requested" && cached?.verified && cached.accountId &&
-              !matchesCockpitAccount(pending.sourceId, cached.email, cached.identity?.workspaceId)) {
+              !matchesCockpitAccount(pending.sourceId, cached.email, cached.identity?.workspaceId) &&
+              pending.sourceId !== await selectedSource(cached)) {
             try { await queue.rejectVerification(pending.requestId); } catch {}
           }
           change(pending, "failed", "ACCOUNT_COCKPIT_UNVERIFIED");
@@ -296,26 +314,58 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
     return checkingReceipts;
   }
 
+  // Keep late local CLI results available on the next list request. A large catalog
+  // must not launch a CLI process per account simultaneously or starve later rows.
+  const cockpitQuotas = new Map();
+  let readingQuotas;
+  function loadCockpitQuotas(entries) {
+    if (!provider?.quota || readingQuotas) return readingQuotas;
+    const sources = new Set(entries.map((entry) => entry.sourceId).filter(Boolean));
+    for (const key of cockpitQuotas.keys()) if (!sources.has(key)) cockpitQuotas.delete(key);
+    const pending = entries.filter((entry) => {
+      const cached = cockpitQuotas.get(entry.sourceId);
+      return entry.sourceId && !entry.quota && (!cached || now() - cached.at >= 10_000);
+    });
+    async function load() {
+      while (pending.length && !closed) {
+        const { sourceId } = pending.shift();
+        let quota;
+        try { quota = safeQuota(await provider.quota(sourceId)); } catch {}
+        const previous = cockpitQuotas.get(sourceId)?.quota;
+        if (!quota?.windows.length && previous?.windows.length) quota = { ...previous, status: "stale" };
+        cockpitQuotas.set(sourceId, { quota: quota ?? { status: "failed", windows: [] }, at: now() });
+      }
+    }
+    readingQuotas = Promise.all(Array.from({ length: Math.min(4, pending.length) }, load))
+      .finally(() => { readingQuotas = undefined; });
+    return readingQuotas;
+  }
+
   async function list() {
     const native = await snapshot(true);
     const generation = readGeneration;
     const combined = await targets(native);
     const liveQuotaQuery = native.accountId ? rpc("account/rateLimits/read", {}).then(safeQuota, () => undefined) : undefined;
-    const standbyQueries = [...combined.values()].filter((item) => item.id !== native.accountId && item.sourceId && !item.quota)
-        .slice(0, 4).map(async (item) => {
-          try { item.quota = safeQuota(await provider?.quota?.(item.sourceId)); } catch {}
-        });
+    const entries = [...combined.values()];
     const deadline = new AbortController();
-    await Promise.race([Promise.all(standbyQueries), sleep(1_200, undefined, { signal: deadline.signal, ref: false })]);
+    let liveQuota;
+    await Promise.race([Promise.all([loadCockpitQuotas(entries), Promise.resolve(liveQuotaQuery).then((q) => { liveQuota = q; })]),
+      sleep(3_000, undefined, { signal: deadline.signal, ref: false })]);
     deadline.abort();
-    const liveQuota = await liveQuotaQuery;
     if (generation !== readGeneration) throw newFault("ACCOUNT_CHANGED", messages.ACCOUNT_CHANGED);
-    return { ...(native.accountId ? { currentId: native.accountId } : {}), accounts: [...combined.values()].map((entry) => ({
-      id: entry.id, label: entry.label, ...(entry.workspace ? { workspace: entry.workspace } : {}),
-      current: entry.id === native.accountId,
-      available: native.verified && (!!entry.owner && !!entry.sessionId || entry.external === true),
-      ...((entry.id === native.accountId && liveQuota || entry.quota) ? { quota: entry.id === native.accountId && liveQuota || entry.quota } : {}),
-    })) };
+    return { ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
+      let quota = entry.quota ?? cockpitQuotas.get(entry.sourceId)?.quota;
+      if (entry.id === native.accountId && liveQuota) {
+        if (liveQuota.windows.some((window) => Number.isFinite(window.usedPercent)) || !quota) quota = liveQuota;
+        else if (typeof liveQuota.ordinaryUsageAllowed === "boolean") quota = { ...quota, ordinaryUsageAllowed: liveQuota.ordinaryUsageAllowed };
+      }
+      return {
+        id: entry.id, label: entry.label, ...(entry.workspace ? { workspace: entry.workspace } : {}),
+        current: entry.id === native.accountId,
+        available: native.verified && (!!entry.owner && !!entry.sessionId || entry.external === true),
+        ...(quota ? { quota } : {}),
+      };
+    }) };
   }
 
   async function run(value) {

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createCockpitAdapter } from "./cockpit-adapter.mjs";
 
 const protocolVersion = 1;
-const officialApp = "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App";
+const desktopLauncher = fileURLToPath(new URL("./Start-InstalledCodex.ps1", import.meta.url));
 const requestIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/u;
 const sourceIdPattern = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,159}$/u;
 const knownFailures = new Set(["COCKPIT_ACCOUNT_MISSING", "COCKPIT_AUTH_REQUIRED", "COCKPIT_BUSY",
@@ -188,10 +188,12 @@ export function activateOfficialCodex({ env = process.env, platform = process.pl
     return Promise.reject(fail("COCKPIT_ACTIVATION_UNAVAILABLE", "无法请求 Windows 打开 Codex。"));
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(path.join(env.SystemRoot, "explorer.exe"), [officialApp],
-      { windowsHide: true, detached: true, shell: false, stdio: "ignore" });
+    const powershell = path.join(env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", desktopLauncher],
+      { windowsHide: true, shell: false, stdio: "ignore", timeout: 20_000 });
     child.once("error", () => reject(fail("COCKPIT_ACTIVATION_UNAVAILABLE", "Windows 未能打开 Codex。")));
-    child.once("spawn", () => { child.unref(); resolve(); });
+    child.once("close", (code) => code === 0 ? resolve()
+      : reject(fail("COCKPIT_ACTIVATION_UNAVAILABLE", "Windows 未能打开 Codex。")));
   });
 }
 

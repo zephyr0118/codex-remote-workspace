@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,6 +46,41 @@ function isFile(filename) {
     return statSync(filename).isFile();
   } catch {
     return false;
+  }
+}
+
+// Cockpit 1.5.x preserves historical and organization-scoped account IDs. Its
+// summary index names the selected record without opening any credential file.
+async function selectedAccount(env) {
+  let db;
+  try {
+    const home = homedir();
+    const suffix = env.COCKPIT_TOOLS_PROFILE?.trim().toLowerCase() === "dev" ? "_dev" : "";
+    let root = env.COCKPIT_TOOLS_DATA_DIR?.trim();
+    if (!root) {
+      const preference = path.join(home, ".cockpit_tools" + suffix + "-data-root.json");
+      if (lstatSync(preference, { throwIfNoEntry: false })) root = JSON.parse(readFileSync(preference, "utf8"));
+      if (!root) {
+        const legacy = path.join(home, ".antigravity_cockpit" + suffix);
+        root = lstatSync(legacy, { throwIfNoEntry: false }) ? legacy : path.join(home, ".cockpit_tools" + suffix);
+      }
+    }
+    if (typeof root !== "string" || !path.isAbsolute(root)) return;
+    const { DatabaseSync } = await import("node:sqlite");
+    db = new DatabaseSync(path.join(root, "codex_accounts.sqlite"), { readOnly: true });
+    const row = db.prepare(`SELECT s.account_id AS sourceId, s.email FROM account_index_state i
+        JOIN summaries s ON s.source = json_extract(i.state, '$.source')
+          AND s.account_id = json_extract(i.state, '$.current_id')
+        WHERE i.singleton = 1 AND json_extract(i.state, '$.complete') = 1
+          AND NOT EXISTS (SELECT 1 FROM summaries other WHERE other.source = s.source
+            AND other.account_id <> s.account_id AND lower(trim(other.email)) = lower(trim(s.email)))`).get();
+    if (/^codex_[a-f0-9]{32}$/u.test(row?.sourceId) && /^[^|\s@]+@[^|\s@]+$/u.test(row.email)) {
+      return { sourceId: row.sourceId, email: row.email };
+    }
+  } catch {
+    // Older Cockpit/Node builds and incomplete or locked indexes may have no corroborating evidence.
+  } finally {
+    db?.close();
   }
 }
 
@@ -188,6 +224,7 @@ export function createCockpitAdapter({ executable, env = process.env, platform =
   }
 
   return {
+    selectedAccount: () => selectedAccount(env),
     async list() {
       return normalizeAccounts(await invoke(["list", "codex"], 15_000));
     },

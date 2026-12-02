@@ -222,6 +222,11 @@ class RemoteRepository internal constructor(private val application: Context) : 
         sessionCoordinator?.onEvent(event)
     }
 
+    @MainThread
+    override fun onSessionInvalidated() {
+        sessionCoordinator?.onSessionInvalidated()
+    }
+
     override fun onRoute(endpoint: String?, lan: Boolean, fallback: Boolean) {
         connectionState.value = connectionState.value.copy(routeEndpoint = endpoint, lanMode = lan, fallbackActive = fallback)
     }

@@ -44,6 +44,7 @@ public final class RemoteLink {
     public interface Listener {
         void onState(State state, String detail);
         void onEvent(JSONObject event);
+        default void onSessionInvalidated() {}
         default void onRoundTrip(long milliseconds) {}
         default void onRoute(String endpoint, boolean lan, boolean fallback) {}
     }
@@ -495,8 +496,10 @@ public final class RemoteLink {
                 }
                 item.callback.done(value, null, null);
             } else {
+                String code = frame.has("code") ? frame.optString("code", "RPC_REJECTED") : "RPC_REJECTED";
+                if ("OPERATION_SCOPE_CHANGED".equals(code)) listener.onSessionInvalidated();
                 item.callback.done(null, Json.first(Json.string(frame, "error"), "电脑拒绝了这项操作。"),
-                    frame.has("code") ? frame.optString("code", "RPC_REJECTED") : "RPC_REJECTED");
+                    code);
             }
         }
     }

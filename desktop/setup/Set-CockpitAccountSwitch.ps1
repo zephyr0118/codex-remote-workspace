@@ -46,6 +46,8 @@ if ($Action -eq 'Disable') {
         [void][IO.Directory]::CreateDirectory($workerHome)
         $bootstrap = Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-CockpitSwitchWorker.ps1') -Destination $bootstrap -Force
+        $launcher = Join-Path $workerHome 'Start-InstalledCodex.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-InstalledCodex.ps1') -Destination $launcher -Force
         foreach ($name in 'cockpit-switch-worker.mjs','cockpit-adapter.mjs') {
             Copy-Item -LiteralPath (Join-Path $bridgeHome $name) -Destination $workerHome -Force
         }
@@ -70,6 +72,21 @@ if ($Action -eq 'Disable') {
         $shortcut.WorkingDirectory = $workerHome
         $shortcut.Description = 'Starts the independent Codex Remote Cockpit switch worker.'
         $shortcut.Save()
+        # An AppsFolder shortcut with the official AppID can resolve to itself repeatedly.
+        $linkFolders = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('DesktopDirectory'),
+            (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))
+        foreach ($folder in $linkFolders) {
+            $path = Join-Path $folder 'Codex.lnk'
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $link = $shell.CreateShortcut($path)
+            if ([IO.Path]::GetFileName($link.TargetPath) -ine 'explorer.exe' -or
+                $link.Arguments.Trim() -ine 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App') { continue }
+            $link.TargetPath = $shortcut.TargetPath
+            $link.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $launcher
+            $link.WorkingDirectory = $workerHome
+            $link.WindowStyle = 7
+            $link.Save()
+        }
         try {
             # Launch in the interactive Explorer process so closing Codex cannot stop the worker.
             $explorer = New-Object -ComObject Shell.Application

@@ -50,6 +50,17 @@ class AccountSwitchProtocolTest {
         assertNull(PendingAccountSwitch.from(Json.of("id", "invalid-operation", "target", "target")))
     }
 
+    @Test fun silentRelayPeerReplacementAndDesktopOwnerChangesInvalidateOldSession() {
+        val status = Json.of("epoch", "bridge-1", "accountScope", "account-A")
+        assertFalse(WorkspaceConnection.sessionChanged("bridge-1", "account-A", status))
+        assertTrue(WorkspaceConnection.sessionChanged("bridge-0", "account-A", status))
+        assertTrue(WorkspaceConnection.sessionChanged("bridge-1", "account-B", status))
+        val signedOut = Json.of("epoch", "bridge-1", "features", Json.of("accountSwitch", true))
+        assertTrue(WorkspaceConnection.sessionChanged("bridge-1", "account-A", signedOut))
+        assertFalse(WorkspaceConnection.sessionChanged("bridge-1", null, signedOut))
+        assertFalse(WorkspaceConnection.sessionChanged("bridge-1", "account-A", JSONObject()))
+    }
+
     @Test fun quotaShortcutOnlyUsesExplicitUsageLimitErrors() {
         assertTrue(isUsageLimitError("usageLimitExceeded"))
         assertTrue(isUsageLimitError("INSUFFICIENT_QUOTA"))
