@@ -74,6 +74,7 @@ import local.codex.remote.data.remote.RemoteException
 import local.codex.remote.data.remote.OutcomeUnknown
 import local.codex.remote.data.remote.PeerScope
 import local.codex.remote.data.remote.RemoteRepository
+import local.codex.remote.isUsageLimitError
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -124,6 +125,8 @@ class ChatViewModel(
     private var refreshAgain = false
     private var queueRefreshAgain = false
     private var threadStatus = ""
+    private var quotaTurnId = ""
+    private var submittedDraft: Pair<String, String>? = null
     private var draftEdited = false
     private var cacheReady = cache == null
     private val cacheWrites = HistoryCheckpointSchedule()
@@ -275,6 +278,10 @@ class ChatViewModel(
 
     fun hasUnfinishedComposerWork(): Boolean = with(uiState.value) {
         composer.preparing || composer.sending || composer.attachments.isNotEmpty() || uncertainOperationId != null
+    }
+
+    fun hasPendingAttachments(): Boolean = with(uiState.value) {
+        composer.preparing || composer.sending || composer.attachments.isNotEmpty()
     }
 
     fun currentComputerName(): String = repository.peerName()
@@ -649,16 +656,26 @@ class ChatViewModel(
             }
             "turn/started" -> {
                 threadStatus = "active"
-                mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime()) }
+                mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime(),
+                    quotaExhausted = false) }
             }
             "turn/completed" -> {
                 val turn = params.optJSONObject("turn")
                 threadStatus = Json.string(turn, "status").ifEmpty { "completed" }
                 val finishedAt = SystemClock.elapsedRealtime()
                 val turnId = Json.string(turn, "id")
+                val error = turn?.optJSONObject("error")
+                val quotaFailure = isUsageLimitError(Json.string(error, "codexErrorInfo"), Json.string(error, "message"))
+                val retry = submittedDraft?.takeIf { it.first == turnId }?.second
+                if (retry != null) submittedDraft = null
+                if (quotaFailure) {
+                    quotaTurnId = turnId
+                    if (!retry.isNullOrBlank() && uiState.value.composer.text.isBlank()) editDraft(retry)
+                }
                 mutableState.update { state ->
                     val elapsed = state.responseStartedAt?.let { (finishedAt - it).coerceAtLeast(0) / 1_000 }
-                    state.copy(responseStartedAt = null, completedResponse = elapsed?.let { ResponseTiming(turnId, it) })
+                    state.copy(responseStartedAt = null, completedResponse = elapsed?.let { ResponseTiming(turnId, it) },
+                        quotaExhausted = quotaFailure)
                 }
             }
             "thread/name/updated" -> {
@@ -762,12 +779,14 @@ class ChatViewModel(
         timeline.clear()
         history.reset()
         threadStatus = ""
+        quotaTurnId = ""
+        submittedDraft = null
         cacheJob?.cancel()
         cacheJob = null
         cacheJobDeadline = null
         cacheWrites.reset()
         cache?.remove(cacheRecord)
-        mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null,
+        mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null, quotaExhausted = false,
             responseStartedAt = null, completedResponse = null, completedThinking = null, sentMessageToReveal = null,
             composer = it.composer.copy(sending = false, upload = null, preparing = false),
             models = it.models.copy(loading = false), queue = it.queue.copy(loading = false, actionInProgress = null), output = null) }
@@ -1047,7 +1066,14 @@ class ChatViewModel(
                     deleteAttachments(selected)
                 }
                 val current = uiState.value.composer
-                if (original != null && current.text == original.text && current.quote == original.quote) {
+                val turn = response.optJSONObject("turn")
+                val submittedTurnId = Json.string(turn, "id")
+                val quotaFailure = submittedTurnId.isNotEmpty() && submittedTurnId == quotaTurnId
+                if (mode == SendMode.START && original != null && submittedTurnId.isNotEmpty() &&
+                    !quotaFailure && Timeline.isRunningStatus(Json.string(turn, "status"))) {
+                    submittedDraft = submittedTurnId to original.text
+                }
+                if (!quotaFailure && original != null && current.text == original.text && current.quote == original.quote) {
                     editDraft("")
                     quote("")
                     editComposer { it.copy(acceptedSubmissions = it.acceptedSubmissions + 1) }
@@ -1253,7 +1279,12 @@ class ChatViewModel(
         main.postDelayed(saveComposer, 320)
     }
     private fun supports(method: String) = method in repository.capabilities.value.methods
-    private fun fail(failure: Exception) = errorMessage(failure.message.orEmpty())
+    private fun fail(failure: Exception) {
+        if (failure is RemoteException && isUsageLimitError(failure.code, failure.message.orEmpty())) {
+            mutableState.update { it.copy(quotaExhausted = true) }
+        }
+        errorMessage(failure.message.orEmpty())
+    }
     private fun errorMessage(message: String) { mutableState.update { it.copy(actionError = message.take(800).ifBlank { "操作未完成。" }) } }
 
     override fun onCleared() {

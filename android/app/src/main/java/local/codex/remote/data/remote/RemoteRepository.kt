@@ -51,8 +51,8 @@ private val readMethods = setOf("model/list", "thread/list", "thread/read", "thr
     "thread/items/read", "thread/timeline/list", "thread/search", "thread/queue/list", "thread/goal/get", "project/list",
     "project/read", "remote/sidebar/get", "remote/pending/list", "remote/operation/status", "remote/workspace/list",
     "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",
-    "remote/image/info", "remote/image/read", "remote/image/chunk")
-private val definiteFailures = setOf("NOT_SENT", "LOCAL_BUSY", "BRIDGE_BUSY", "INVALID_PARAMS")
+    "remote/image/info", "remote/image/read", "remote/image/chunk", "remote/account/list", "remote/account/switch/status")
+private val definiteFailures = setOf("NOT_SENT", "LOCAL_BUSY", "BRIDGE_BUSY", "INVALID_PARAMS", "ACCOUNT_BUSY", "ACCOUNT_CHANGED")
 private const val operationStatus = "remote/operation/status"
 
 internal fun acceptsRemoteReply(expected: PeerScope, current: PeerScope, ready: Boolean, recordedWrite: Boolean): Boolean =
@@ -149,6 +149,8 @@ class RemoteRepository internal constructor(private val application: Context) : 
     val eventGaps = eventLoss.asStateFlow()
     private val accountChange = MutableStateFlow(0L)
     val accountChanges = accountChange.asStateFlow()
+    private val activeAccountScope = MutableStateFlow<String?>(null)
+    val accountScope = activeAccountScope.asStateFlow()
     private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
     val completions = finishedTurns.asStateFlow()
     private val resultInbox = ResultInbox(
@@ -182,9 +184,10 @@ class RemoteRepository internal constructor(private val application: Context) : 
         }
         pairing = config
         peerGeneration++
-        outbox = EncryptedCache.forPairing(application, config)?.let(::OutboundJournal)
+        outbox = null
+        activeAccountScope.value = null
         connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
-        resultInbox.select(config?.id().orEmpty())
+        resultInbox.select("")
         published.reset()
         syncState.value = SynchronizationState()
         available.value = RemoteCapabilities()
@@ -279,14 +282,19 @@ class RemoteRepository internal constructor(private val application: Context) : 
     }
 
     @MainThread
-    fun publishAccountChange() {
-        peerGeneration++
-        resultInbox.clear()
-        catalogState.value = CatalogState()
-        pendingRequests.value = emptyList()
-        finishedTurns.value = emptyList()
-        replyExcerpts.clear()
-        accountChange.value++
+    fun publishAccountStorage(scope: String?, cache: EncryptedCache?, changed: Boolean) {
+        if (changed) {
+            peerGeneration++
+            if (activeAccountScope.value == "" && scope == "") resultInbox.clear()
+            catalogState.value = CatalogState()
+            pendingRequests.value = emptyList()
+            finishedTurns.value = emptyList()
+            replyExcerpts.clear()
+        }
+        activeAccountScope.value = scope
+        outbox = cache?.let(::OutboundJournal)
+        resultInbox.select(if (scope == null) "" else connection.value.profileId, scope.orEmpty())
+        if (changed) accountChange.value++
     }
 
     @MainThread

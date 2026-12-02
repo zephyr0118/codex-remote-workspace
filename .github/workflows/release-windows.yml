@@ -24,6 +24,8 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/Test-BridgeConnectionStatus.ps1
+          & go.exe test ./desktop/launcher.go ./desktop/launcher_test.go
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tests = (Get-ChildItem -LiteralPath desktop -Filter '*.test.mjs' -File).FullName
           & node --test @tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

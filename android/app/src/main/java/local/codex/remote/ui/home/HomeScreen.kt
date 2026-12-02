@@ -122,6 +122,9 @@ fun HomeScreen(
     profiles: List<DesktopProfileSummary> = emptyList(),
     activeProfileId: String = "",
     onSelectProfile: (String) -> Unit = {},
+    accountLabel: String = "",
+    accountSwitchPending: Boolean = false,
+    onSwitchAccount: (() -> Unit)? = null,
 ) {
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
@@ -156,6 +159,15 @@ fun HomeScreen(
         AppUpdateBanner(state.connection.endpoint)
         if (profiles.size > 1) {
             HostSwitcherStrip(profiles, activeProfileId, onSelectProfile, actions.onPairing)
+        }
+        if (onSwitchAccount != null) {
+            TextButton(onClick = onSwitchAccount, modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal)) {
+                Text(when {
+                    accountSwitchPending -> "核对账号切换"
+                    accountLabel.isNotEmpty() -> "Codex 账号 · $accountLabel"
+                    else -> "切换 Codex 账号"
+                }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         AnimatedVisibility(state.pending.isNotEmpty()) {
             if (state.pending.isNotEmpty()) {

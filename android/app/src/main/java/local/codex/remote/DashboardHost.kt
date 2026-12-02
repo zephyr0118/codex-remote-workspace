@@ -59,7 +59,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,6 +77,7 @@ import local.codex.remote.data.remote.PeerScope
 import local.codex.remote.ui.chat.ChatScreen
 import local.codex.remote.ui.chat.ChatViewModel
 import local.codex.remote.ui.home.HomeActions
+import local.codex.remote.ui.home.CockpitAccountDialog
 import local.codex.remote.ui.home.HomeScreen
 import local.codex.remote.ui.home.HomeViewModel
 import local.codex.remote.ui.home.ProjectSelectionSheet
@@ -111,6 +115,11 @@ internal class DashboardHost(
             GlobalSearchViewModel(repository) as T
     })[GlobalSearchViewModel::class.java]
     private val preferences = PreferencesStore.get(activity)
+    private val accounts = ViewModelProvider(activity, object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
+            AccountSwitchViewModel(repository) as T
+    })[AccountSwitchViewModel::class.java]
     private val restoredDesktop = restored?.takeIf {
         ownsSavedDesktopState(it.getString("desktop-profile"), workspace.pairing()?.id())
     }
@@ -131,7 +140,7 @@ internal class DashboardHost(
         activity, workspace, restoredDesktop,
         onPair = { config -> applyPairing(config).takeIf { it.isNotEmpty() }?.let(::notify) },
         onAttachment = { threadId, uris, images, cleanup ->
-            val chat = navigation.chat.value?.viewModel
+            val chat = navigation.chat.value?.takeIf(::currentChat)?.viewModel
             if (chat?.threadId == threadId) chat.attach(uris, images, cleanup) else cleanup.run()
         },
         notify = ::notify,
@@ -141,19 +150,20 @@ internal class DashboardHost(
     private var desktopFolderJob: Job? = null
 
     init {
-        val project = restoredDesktop?.getString("selected-project").orEmpty()
-        val filter = HomeFilter.entries.firstOrNull { it.name == restoredDesktop?.getString("home-filter") }
-            ?: when (restoredDesktop?.getInt("home-view")) {
-                2 -> HomeFilter.DESKTOP
-                3 -> HomeFilter.ARCHIVED
-                else -> HomeFilter.ALL
-            }
-        if (restoredDesktop != null && !navigation.restored) {
-            if (project.isNotEmpty()) home.selectProject(project) else home.selectFilter(filter)
-            val restoredThread = restoredDesktop.getString("chat-thread").orEmpty()
-            if (restoredThread.isNotEmpty()) {
-                val seed = Json.of("id", restoredThread, "projectId", restoredDesktop.getString("chat-project").orEmpty())
-                showChat(seed, restoredDesktop.getBoolean("chat-archived"))
+        bindAccounts()
+        if (restoredDesktop != null && !navigation.restored && restoredDesktop.containsKey("account-scope")) {
+            val revision = navigation.revision
+            activity.lifecycleScope.launch {
+                val scope = repository.accountScope.first { it != null }
+                if (revision != navigation.revision || restoredDesktop.getString("account-scope") != scope) return@launch
+                val project = restoredDesktop.getString("selected-project").orEmpty()
+                val filter = HomeFilter.entries.firstOrNull { it.name == restoredDesktop.getString("home-filter") } ?: HomeFilter.ALL
+                if (project.isNotEmpty()) home.selectProject(project) else home.selectFilter(filter)
+                val restoredThread = restoredDesktop.getString("chat-thread").orEmpty()
+                if (restoredThread.isNotEmpty()) {
+                    val seed = Json.of("id", restoredThread, "projectId", restoredDesktop.getString("chat-project").orEmpty())
+                    showChat(seed, restoredDesktop.getBoolean("chat-archived"))
+                }
             }
         }
         navigation.restored = true
@@ -162,16 +172,24 @@ internal class DashboardHost(
             repository.accountChanges.collect { change ->
                 if (change != observed) {
                     observed = change
+                    val keepAccountSheet = accounts.uiState.value.pending != null && sheet.value == Sheet.Accounts
                     resetPairingContext()
                     showHome()
+                    if (keepAccountSheet) sheet.value = Sheet.Accounts
                 }
             }
         }
         activity.lifecycleScope.launch {
             workspace.draftsVersion.collect {
                 val chat = navigation.chat.value?.viewModel ?: return@collect
-                if (navigation.chat.value?.desktopProfile != workspace.pairing()?.id()) return@collect
+                val opened = navigation.chat.value ?: return@collect
+                if (!currentChat(opened)) return@collect
                 chat.restoreDraft(workspace.draft(chat.threadId))
+            }
+        }
+        activity.lifecycleScope.launch {
+            accounts.resolution.collectLatest { outcome ->
+                if (outcome != null) finishAccountSwitch(outcome)
             }
         }
     }
@@ -180,6 +198,8 @@ internal class DashboardHost(
         data object Appearance : Sheet
         data class Inspect(val request: InspectorRequest, val peer: PeerScope) : Sheet
         data object ChooseProject : Sheet
+        data object Accounts : Sheet
+        data class ContinueAccount(val outcome: AccountSwitchResolution, val hasProject: Boolean) : Sheet
         data class ChooseFolder(val canPickOnPhone: Boolean, val canPickOnDesktop: Boolean) : Sheet
         data class ManageProject(val id: String) : Sheet
     }
@@ -187,12 +207,13 @@ internal class DashboardHost(
     fun save(state: Bundle) {
         val desktop = workspace.pairing()?.id()
         state.putString("desktop-profile", desktop)
+        repository.accountScope.value?.let { state.putString("account-scope", it) }
         val homeState = home.uiState.value
         if (homeState.connection.profileId == desktop) {
             state.putString("home-filter", homeState.filter.name)
             state.putString("selected-project", homeState.selectedProject)
         }
-        navigation.chat.value?.takeIf { it.desktopProfile == desktop }?.let { chat ->
+        navigation.chat.value?.takeIf(::currentChat)?.let { chat ->
             state.putString("chat-thread", chat.viewModel.threadId)
             state.putString("chat-project", Json.string(chat.record, "projectId"))
             state.putBoolean("chat-archived", workspace.isArchived(chat.viewModel.threadId))
@@ -229,6 +250,66 @@ internal class DashboardHost(
         device.resetAttachmentRequests()
     }
 
+    private fun bindAccounts() {
+        val config = workspace.pairing()
+        accounts.bind(config?.id().orEmpty(), EncryptedCache.forPairing(activity, config))
+    }
+
+    private fun openAccounts() {
+        if (accountSwitchMethod !in repository.capabilities.value.methods && accounts.uiState.value.pending == null) return
+        sheet.value = Sheet.Accounts
+        accounts.refresh()
+    }
+
+    private fun requestAccountSwitch(account: DesktopAccount, expected: String?) {
+        val opened = navigation.chat.value?.takeIf(::currentChat)
+        if (opened?.viewModel?.hasPendingAttachments() == true) {
+            notify("请先处理当前会话的发送或附件任务。")
+            return
+        }
+        flush()
+        accounts.switchTo(account, AccountContinuation(opened?.viewModel?.threadId.orEmpty(),
+            Json.string(opened?.record, "projectId").ifEmpty { home.uiState.value.selectedProject }), expected)
+    }
+
+    private fun stillSameAccount(outcome: AccountSwitchResolution): Boolean =
+        workspace.pairing()?.id() == outcome.profile && repository.accountScope.value == outcome.accountScope
+
+    private suspend fun finishAccountSwitch(outcome: AccountSwitchResolution) {
+        if (!stillSameAccount(outcome)) {
+            accounts.consumeResolution()
+            return
+        }
+        sheet.value = null
+        val continuation = outcome.continuation
+        if (continuation.thread.isNotEmpty()) {
+            val navigationRevision = navigation.revision
+            val catalog = withTimeoutOrNull(8_000L) {
+                combine(repository.catalog, repository.accountScope, repository.synchronization) { catalog, scope, sync ->
+                    catalog.takeIf { scope == outcome.accountScope && sync.ready && it.verified && it.snapshot != null }
+                }.first { it != null }
+            }
+            if (stillSameAccount(outcome) && navigationRevision == navigation.revision) {
+                val sidebar = catalog?.snapshot?.toJson()?.let { runCatching { DesktopSidebar.parse(it) }.getOrNull() }
+                val original = sidebar?.thread(continuation.thread)
+                if (original != null) {
+                    showChat(Json.of("id", original.threadId(), "name", original.label(), "projectId", original.projectId()))
+                    notify("账号已切换，已返回原会话。")
+                } else {
+                    val hasProject = continuation.project.isNotEmpty() && (continuation.project in sidebar?.projects().orEmpty() ||
+                        catalog?.projects?.any { Json.string(it.toJson(), "id") == continuation.project } == true)
+                    sheet.value = Sheet.ContinueAccount(outcome, hasProject)
+                }
+            }
+        } else notify("账号已切换。")
+        accounts.consumeResolution()
+    }
+
+    private fun currentChat(chat: WorkspaceNavigation.Chat): Boolean {
+        val current = repository.peerScope()
+        return chat.desktopProfile == workspace.pairing()?.id() && chat.peerGeneration == current.generation
+    }
+
     private fun selectProject(id: String) {
         home.selectProject(id)
         showHome()
@@ -251,7 +332,10 @@ internal class DashboardHost(
         val previous = workspace.pairing()
         return try {
             workspace.applyPairing(config)
-            if (previous == null || !previous.samePairing(config)) resetPairingContext()
+            if (previous == null || !previous.samePairing(config)) {
+                resetPairingContext()
+                bindAccounts()
+            }
             pairing.value = workspace.pairing().toValues()
             refreshProfiles()
             ""
@@ -270,6 +354,7 @@ internal class DashboardHost(
         try {
             workspace.activatePairing(id)
             resetPairingContext()
+            bindAccounts()
             pairing.value = workspace.pairing().toValues()
             pairingError.value = ""
             refreshProfiles()
@@ -288,10 +373,7 @@ internal class DashboardHost(
         val request = intent.getStringExtra("request").orEmpty()
         if (thread.isEmpty() || thread.length > 128 || profile != workspace.pairing()?.id()) return
         val epoch = intent.getStringExtra("epoch").orEmpty()
-        if (request.isNotEmpty() && epoch != repository.synchronization.value.epoch) {
-            showThread(thread)
-            return
-        }
+        if (epoch.isEmpty() || epoch != repository.synchronization.value.epoch) return
         showThread(thread, pending = request.isNotEmpty(), requestId = request.takeIf(String::isNotEmpty))
     }
 
@@ -330,6 +412,7 @@ internal class DashboardHost(
 
     private fun showThread(id: String, pending: Boolean = false, requestId: String? = null) {
         val state = home.uiState.value
+        if (state.synchronization.epoch != repository.synchronization.value.epoch) return
         val thread = if (state.connection.profileId == workspace.pairing()?.id()) {
             (state.threads + state.archivedThreads).firstOrNull { it.id == id }
         } else null
@@ -338,11 +421,14 @@ internal class DashboardHost(
     }
 
     private fun showChat(seed: JSONObject, archived: Boolean = false, pending: Boolean = false, requestId: String? = null) {
+        val accountScope = repository.accountScope.value
+        if (accountScope == null && !repository.synchronization.value.ready) return
         val id = Json.string(seed, "id").ifBlank { return }
         val profile = workspace.pairing()?.id().orEmpty()
         val generation = desktopGeneration
+        val peerGeneration = repository.peerScope().generation
         val previous = navigation.chat.value
-        if (previous != null && previous.viewModel.threadId == id && previous.desktopProfile == profile) {
+        if (previous != null && previous.viewModel.threadId == id && currentChat(previous)) {
             if (pending) navigation.chat.value = previous.copy(openRequest = previous.openRequest + 1, openRequestId = requestId)
         } else {
             val record = workspace.threadRecord(seed, archived)
@@ -354,11 +440,12 @@ internal class DashboardHost(
             val factory = ChatViewModel.factory(
                 repository = repository, threadId = id, title = name, projectName = project,
                 initialDraft = workspace.draft(id), persistDraft = {
-                    if (desktopGeneration == generation && workspace.pairing()?.id() == profile) workspace.rememberDraft(id, it)
+                    if (desktopGeneration == generation && workspace.pairing()?.id() == profile &&
+                        repository.peerScope().generation == peerGeneration) workspace.rememberDraft(id, it)
                 },
                 attachmentContext = activity.applicationContext, cache = workspace.cache(),
             )
-            navigation.openChat(record, factory, profile, pending, requestId)
+            navigation.openChat(record, factory, profile, peerGeneration, accountScope.orEmpty(), pending, requestId)
         }
         home.navigate(HomeDestination.HOME)
         home.editQuery("")
@@ -585,6 +672,7 @@ internal class DashboardHost(
             try {
                 workspace.forgetPairing()
                 resetPairingContext()
+                bindAccounts()
                 pairing.value = workspace.pairing().toValues()
                 pairingError.value = ""
                 refreshProfiles()
@@ -616,6 +704,8 @@ internal class DashboardHost(
         val profiles by desktopProfiles.collectAsStateWithLifecycle()
         val state by home.uiState.collectAsStateWithLifecycle()
         val activeChat by navigation.chat.collectAsStateWithLifecycle()
+        val accountState by accounts.uiState.collectAsStateWithLifecycle()
+        val accountScope by repository.accountScope.collectAsStateWithLifecycle()
         val showChat = activeChat != null
         val modal by sheet.collectAsStateWithLifecycle()
         val focus = LocalFocusManager.current
@@ -628,9 +718,10 @@ internal class DashboardHost(
         val homeState = rememberSaveableStateHolder()
         val chatState = rememberSaveableStateHolder()
         val recentChatKeys = remember { mutableListOf<String>() }
-        val chatKey = activeChat?.let { "${it.desktopProfile}/${it.viewModel.threadId}" }
-        LaunchedEffect(chatKey, state.connection.profileId) {
-            recentChatKeys.filter { !it.startsWith(state.connection.profileId + "/") }.forEach {
+        val chatKey = activeChat?.key
+        val accountKey = "${state.connection.profileId}/${accountScope.orEmpty()}/"
+        LaunchedEffect(chatKey, accountKey) {
+            recentChatKeys.filter { !it.startsWith(accountKey) }.forEach {
                 chatState.removeState(it)
                 recentChatKeys.remove(it)
             }
@@ -640,7 +731,10 @@ internal class DashboardHost(
                 while (recentChatKeys.size > 8) chatState.removeState(recentChatKeys.removeAt(0))
             }
         }
-        val homeScope = "home/${state.connection.profileId}"
+        val homeScope = "home/$accountKey"
+        val accountAction = if (accountState.profile == state.connection.profileId &&
+            (accountSwitchMethod in state.methods || accountState.pending != null)) ::openAccounts else null
+        val accountLabel = accountState.catalog?.current?.label.orEmpty()
         LaunchedEffect(state.filter, state.synchronization.ready, state.methods) {
             if (state.filter == HomeFilter.ARCHIVED && state.synchronization.ready &&
                 "thread/list" in state.methods && state.archivedThreads.isEmpty()) home.loadArchive()
@@ -732,13 +826,15 @@ internal class DashboardHost(
                                     homeState.SaveableStateProvider(homeScope) {
                                         HomeScreen(state, homeActions, Modifier.width(sidebarWidth).fillMaxHeight(),
                                             activeChat?.viewModel?.threadId, repository.peerName(),
-                                            profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop)
+                                            profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop,
+                                            accountLabel = accountLabel, accountSwitchPending = accountState.pending != null,
+                                            onSwitchAccount = accountAction)
                                     }
                                     VerticalDivider()
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
                                         ChatPaneTransition(activeChat) { opened ->
-                                            if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
-                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen)
+                                            if (opened != null) chatState.SaveableStateProvider(opened.key) {
+                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen, accountAction)
                                             }
                                             else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
@@ -747,12 +843,14 @@ internal class DashboardHost(
                                     }
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
-                                if (opened != null) chatState.SaveableStateProvider("${opened.desktopProfile}/${opened.viewModel.threadId}") {
-                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen)
+                                if (opened != null) chatState.SaveableStateProvider(opened.key) {
+                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen, accountAction)
                                 }
                                 else homeState.SaveableStateProvider(homeScope) {
                                     HomeScreen(state, homeActions, computer = repository.peerName(),
-                                        profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop)
+                                        profiles = profiles, activeProfileId = state.connection.profileId, onSelectProfile = ::selectDesktop,
+                                        accountLabel = accountLabel, accountSwitchPending = accountState.pending != null,
+                                        onSwitchAccount = accountAction)
                                 }
                             }
                         }
@@ -786,6 +884,32 @@ internal class DashboardHost(
                         desktopOnly = !current.canPickOnPhone,
                     )
                     is Sheet.ManageProject -> ManageProject(current.id)
+                    Sheet.Accounts -> CockpitAccountDialog(
+                        desktop = repository.peerName().ifBlank { "当前电脑" },
+                        state = accountState,
+                        online = state.synchronization.ready && accountState.profile == state.connection.profileId,
+                        hasUnsentAttachments = activeChat?.viewModel?.let { viewModel ->
+                            val chatState by viewModel.uiState.collectAsStateWithLifecycle()
+                            chatState.composer.attachments.isNotEmpty() || chatState.composer.preparing || chatState.composer.sending
+                        } ?: false,
+                        onSwitch = ::requestAccountSwitch,
+                        onRefresh = accounts::refresh,
+                        onCheck = accounts::checkStatus,
+                        onEndReview = accounts::endReview,
+                        onDismiss = { sheet.value = null },
+                    )
+                    is Sheet.ContinueAccount -> if (stillSameAccount(current.outcome)) AlertDialog(
+                        onDismissRequest = { sheet.value = null },
+                        title = { Text("账号已切换") },
+                        text = { Text("目前无法在新账号下打开原会话。原账号的草稿和会话已保留。") },
+                        confirmButton = {
+                            if (current.hasProject) TextButton(onClick = {
+                                sheet.value = null
+                                if (stillSameAccount(current.outcome)) startThread(current.outcome.continuation.project)
+                            }) { Text("在同一项目新建会话") }
+                        },
+                        dismissButton = { TextButton(onClick = { sheet.value = null }) { Text("返回会话列表") } },
+                    )
                     null -> Unit
                 }
             }
@@ -797,15 +921,21 @@ internal class DashboardHost(
         chat: WorkspaceNavigation.Chat?,
         content: @Composable (WorkspaceNavigation.Chat?) -> Unit,
     ) {
-        AnimatedContent(chat, contentKey = { if (it == null) "" else "${it.desktopProfile}/${it.viewModel.threadId}" }, modifier = Modifier.fillMaxSize(),
+        AnimatedContent(chat, contentKey = { it?.key.orEmpty() }, modifier = Modifier.fillMaxSize(),
             transitionSpec = { paneTransition(if (targetState == null) -1 else 1) }, label = "会话切换") { opened ->
             content(opened)
         }
     }
 
     @Composable
-    private fun ChatPane(opened: WorkspaceNavigation.Chat, showBack: Boolean, appearance: AppearancePreferences, resultVisible: Boolean) {
-        if (opened.desktopProfile != workspace.pairing()?.id()) return
+    private fun ChatPane(
+        opened: WorkspaceNavigation.Chat,
+        showBack: Boolean,
+        appearance: AppearancePreferences,
+        resultVisible: Boolean,
+        onSwitchAccount: (() -> Unit)?,
+    ) {
+        if (!currentChat(opened)) return
         val unread by repository.unreadResults.collectAsStateWithLifecycle()
         val threadId = opened.viewModel.threadId
         val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
@@ -819,7 +949,7 @@ internal class DashboardHost(
             onBack = ::showHome,
             onNewThread = ::createThread,
             onOpenThread = { thread ->
-                if (opened.desktopProfile == workspace.pairing()?.id()) {
+                if (currentChat(opened)) {
                     workspace.appendThread(thread)
                     showChat(thread)
                 }
@@ -832,12 +962,13 @@ internal class DashboardHost(
             projectId = projectId,
             unreadTurn = unread.turns[threadId].takeIf { resultVisible && unread.profileId == opened.desktopProfile },
             onResultSeen = { turn ->
-                if (navigation.chat.value?.viewModel === opened.viewModel && sheet.value == null &&
+                if (currentChat(opened) && navigation.chat.value?.viewModel === opened.viewModel && sheet.value == null &&
                     home.uiState.value.destination == HomeDestination.HOME && !home.uiState.value.drawerOpen) {
                     repository.markResultSeen(opened.desktopProfile, threadId, turn)
                 }
             },
             onOpenInspector = { tab, file, line -> openInspector(projectId, tab, file, line) },
+            onSwitchAccount = onSwitchAccount,
         )
     }
 
@@ -874,26 +1005,29 @@ internal class DashboardHost(
 
 internal class WorkspaceNavigation : ViewModel() {
     data class Chat(val record: JSONObject, val viewModel: ChatViewModel, val desktopProfile: String,
-                    val openRequest: Int = 0, val openRequestId: String? = null)
+                    val peerGeneration: Long, val accountScope: String, val openRequest: Int = 0, val openRequestId: String? = null) {
+        val key: String get() = "$desktopProfile/$accountScope/$peerGeneration/${viewModel.threadId}"
+    }
 
     val chat = MutableStateFlow<Chat?>(null)
     var revision = 0L
         private set
     var restored = false
-    private data class SessionKey(val profile: String, val thread: String)
+    private data class SessionKey(val profile: String, val generation: Long, val thread: String)
     private data class SavedSession(val store: ViewModelStore, val model: ChatViewModel)
     private val sessions = LinkedHashMap<SessionKey, SavedSession>(16, .75f, true)
 
     fun advance() { revision++ }
 
-    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, desktopProfile: String, pending: Boolean, requestId: String?) {
+    fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, desktopProfile: String, generation: Long,
+                 accountScope: String, pending: Boolean, requestId: String?) {
         closeChat()
-        val key = SessionKey(desktopProfile, Json.string(record, "id"))
+        val key = SessionKey(desktopProfile, generation, Json.string(record, "id"))
         val model = sessions.getOrPut(key) {
             val store = ViewModelStore()
             SavedSession(store, ViewModelProvider(store, factory)[ChatViewModel::class.java])
         }.model
-        chat.value = Chat(record, model, desktopProfile, if (pending) 1 else 0, requestId)
+        chat.value = Chat(record, model, desktopProfile, generation, accountScope, if (pending) 1 else 0, requestId)
         val idle = sessions.entries.filter { it.key != key && !it.value.model.hasUnfinishedComposerWork() }
         for (entry in idle.take((sessions.size - 8).coerceAtLeast(0))) sessions.remove(entry.key)?.store?.clear()
     }

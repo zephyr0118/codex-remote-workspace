@@ -26,14 +26,14 @@ func isUsableCodex(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func resolveCachedCodex(directory string) string {
+func resolveCachedCodex(directory string, followChain bool) string {
 	var pairing struct {
 		CodexPath     string `json:"codexPath"`
 		ChainPrevious string `json:"chainPrevious"`
 	}
 	if bytes, err := os.ReadFile(filepath.Join(directory, "desktop-pairing.json")); err == nil {
 		if json.Unmarshal(bytes, &pairing) == nil {
-			if isUsableCodex(pairing.ChainPrevious) {
+			if followChain && isUsableCodex(pairing.ChainPrevious) {
 				return pairing.ChainPrevious
 			}
 			if isUsableCodex(pairing.CodexPath) {
@@ -80,6 +80,40 @@ func runDirect(executable string, args []string) int {
 	return 0
 }
 
+// Match the Node wrapper so maintenance continues to work when the desktop bridge is enabled.
+func isAppServerRPC(args []string) bool {
+	server := slices.Index(args, "app-server")
+	if server < 0 {
+		return false
+	}
+	for i := server + 1; i < len(args); i++ {
+		argument := args[i]
+		switch argument {
+		case "-h", "--help", "-V", "--version", "--print-startup-config":
+			return false
+		case "--listen":
+			i++
+			if i >= len(args) || args[i] != "stdio://" {
+				return false
+			}
+		case "-c", "--config", "--enable", "--disable", "--startup-client-info",
+			"--cloud-skills-snapshot", "--code-mode-host", "--ws-auth", "--ws-token-file",
+			"--ws-token-sha256", "--ws-shared-secret-file", "--ws-issuer", "--ws-audience",
+			"--ws-max-clock-skew-seconds", "--sock":
+			i++
+		default:
+			if strings.HasPrefix(argument, "--listen=") {
+				if argument != "--listen=stdio://" {
+					return false
+				}
+			} else if argument != "proxy" && !strings.HasPrefix(argument, "-") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func main() {
 	launcher, err := os.Executable()
 	if err != nil {
@@ -88,11 +122,13 @@ func main() {
 	}
 	directory := filepath.Dir(launcher)
 	args := os.Args[1:]
+	rpc := isAppServerRPC(args)
+	sidecar := slices.Contains(args, "--sidecar")
+	followChain := !sidecar && (rpc || !slices.Contains(args, "app-server"))
 
-	// Fast-path pass-through: non-app-server invocations (e.g. exec-server, --version, mcp)
-	// bypass Node.js completely when the official Codex executable is already cached.
-	if !slices.Contains(args, "app-server") && !slices.Contains(args, "--sidecar") {
-		if direct := resolveCachedCodex(directory); direct != "" {
+	// Product CLI and daemon maintenance bypass Node.js when the Codex executable is cached.
+	if !rpc && !sidecar {
+		if direct := resolveCachedCodex(directory, followChain); direct != "" {
 			os.Exit(runDirect(direct, args))
 		}
 	}
@@ -108,7 +144,7 @@ func main() {
 	}
 	if runtime.NodePath == "" {
 		// Fail-open: never block the official Codex client if Node.js is unavailable.
-		if direct := resolveCachedCodex(directory); direct != "" {
+		if direct := resolveCachedCodex(directory, followChain); direct != "" {
 			fmt.Fprintln(os.Stderr, "Codex Remote bridge Node.js runtime missing; falling back directly to Codex.")
 			os.Exit(runDirect(direct, args))
 		}
@@ -127,7 +163,7 @@ func main() {
 			os.Exit(exit.ExitCode())
 		}
 		// Fail-open if Node.js could not even start.
-		if direct := resolveCachedCodex(directory); direct != "" {
+		if direct := resolveCachedCodex(directory, followChain); direct != "" {
 			fmt.Fprintln(os.Stderr, "Codex Remote bridge failed to start Node.js; falling back directly to Codex.")
 			os.Exit(runDirect(direct, args))
 		}

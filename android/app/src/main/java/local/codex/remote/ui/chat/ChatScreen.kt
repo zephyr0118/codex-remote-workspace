@@ -126,6 +126,7 @@ internal fun ChatScreen(
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
+    onSwitchAccount: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val tabs = rememberSaveableStateHolder()
@@ -391,6 +392,13 @@ internal fun ChatScreen(
             Text(state.draftNotice, Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
                 style = CodexTypography.captionMeta, color = colors.statusPending)
         }
+        if (state.quotaExhausted && onSwitchAccount != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("当前账号额度已用尽", Modifier.weight(1f), color = colors.statusPending, style = CodexTypography.captionMeta)
+                androidx.compose.material3.TextButton(onClick = onSwitchAccount) { Text("切换账号") }
+            }
+        }
         if (state.tab == SessionTab.CONVERSATION) {
             ChatComposer(
                 threadId = state.threadId, composer = state.composer, ready = readyToSend, running = running,
@@ -446,7 +454,9 @@ internal fun ChatScreen(
                     })
                 },
             )
-            ChatActionsSheet(available.filter { it.kind != ChatActionKind.WORKSPACE || projectId.isNotBlank() && projectFilesMethod in state.methods }, ::closeSheet)
+            val accountAction = onSwitchAccount?.let { handler -> action(ChatActionKind.ACCOUNT, "切换 Codex 账号", run = handler) }
+            ChatActionsSheet((listOfNotNull(accountAction) + available)
+                .filter { it.kind != ChatActionKind.WORKSPACE || projectId.isNotBlank() && projectFilesMethod in state.methods }, ::closeSheet)
         }
         ChatOverlay.Attach -> ChatAttachmentSheet(state, ::closeSheet,
             { closeSheet(); onCamera() }, { closeSheet(); onGallery() }, { closeSheet(); onDocuments() })

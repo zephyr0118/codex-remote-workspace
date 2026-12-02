@@ -48,14 +48,17 @@ internal class ResultMarks(encoded: String = "[]") {
 
 internal class ResultInbox(private val settings: SharedPreferences) {
     private var profileId = ""
+    private var storageKey = ""
     private var marks = ResultMarks()
     private val snapshots = MutableStateFlow(UnreadResults())
     val unread = snapshots.asStateFlow()
 
-    fun select(profile: String) {
-        if (profile == profileId) return
+    fun select(profile: String, accountScope: String = "") {
+        val key = if (profile.isEmpty() || accountScope.isEmpty()) profile else "$profile/$accountScope"
+        if (key == storageKey) return
         profileId = profile
-        marks = ResultMarks(if (profile.isEmpty()) "[]" else settings.getString(profile, "[]").orEmpty())
+        storageKey = key
+        marks = ResultMarks(if (key.isEmpty()) "[]" else settings.getString(key, "[]").orEmpty())
         publish()
     }
 
@@ -70,12 +73,12 @@ internal class ResultInbox(private val settings: SharedPreferences) {
     fun clear() {
         if (profileId.isEmpty()) return
         marks = ResultMarks()
-        settings.edit().remove(profileId).apply()
+        settings.edit().remove(storageKey).apply()
         publish()
     }
 
     private fun save() {
-        settings.edit().putString(profileId, marks.encode()).apply()
+        settings.edit().putString(storageKey, marks.encode()).apply()
         publish()
     }
 

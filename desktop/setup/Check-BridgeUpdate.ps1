@@ -26,7 +26,7 @@ try {
     $relayUri = [uri]$pairing.relayUrl
     $scheme = if ($relayUri.Scheme -in @('wss','https')) { 'https' } else { 'http' }
     $port = if ($relayUri.IsDefaultPort) { '' } else { ':' + $relayUri.Port }
-    $baseUrl = "$scheme://$($relayUri.Host)$port"
+    $baseUrl = "${scheme}://$($relayUri.Host)$port"
 
     $currentVer = '0.0.0'
     $updaterMjs = Join-Path $targets[0] 'bridge-updater.mjs'
@@ -72,19 +72,29 @@ try {
             foreach ($f in $mjsFiles) {
                 $dest = Join-Path $dir $f.Name
                 $staged = Join-Path $dir ('.upd-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+                $backup = $staged + '.previous'
                 try {
                     Copy-Item -LiteralPath $f.FullName -Destination $staged -Force
-                    if (Test-Path -LiteralPath $dest -PathType Leaf) { [IO.File]::Replace($staged, $dest, $null) }
+                    if (Test-Path -LiteralPath $dest -PathType Leaf) { [IO.File]::Replace($staged, $dest, $backup) }
                     else { [IO.File]::Move($staged, $dest) }
                 } finally {
-                    if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged -Force }
+                    foreach ($path in $staged, $backup) {
+                        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+                    }
                 }
             }
             [IO.File]::WriteAllText((Join-Path $dir '.bridge-update-applied.json'), (@{ version = "v$remoteVer"; appliedAt = (Get-Date).ToString('o') } | ConvertTo-Json))
         }
         Show-Msg "已成功更新电脑端桥接到 v$remoteVer（原版本 v$currentVer）！`n`n完全退出并重新打开 Codex Desktop 后立即生效。" 'Information'
     } finally {
-        if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tempDir) {
+            $resolved = (Resolve-Path -LiteralPath $tempDir).ProviderPath
+            $expectedParent = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath.TrimEnd('\')
+            if ((Split-Path -Parent $resolved).TrimEnd('\') -ieq $expectedParent -and
+                (Split-Path -Leaf $resolved) -match '^codex-bridge-manual-[0-9a-f]{32}$') {
+                Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 } catch {
     Show-Msg ("检查或更新失败：`n" + $_.Exception.Message) 'Error'

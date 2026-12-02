@@ -60,6 +60,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private boolean directoryLimited;
     private int sidebarCacheOwner;
     private EncryptedCache encryptedCache;
+    private boolean accountStorageVerified;
+    private String accountStorageScope;
     private String homeError = "";
     private String sidebarError = "";
     private String epoch = "";
@@ -93,7 +95,6 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         link = repository.getLink();
         vault = ConnectionConfig.readVault(application);
         config = vault.active();
-        loadSidebarCache();
 
         ConnectivityManager connectivity = application.getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
@@ -185,14 +186,19 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         boolean changed = previous == null || next == null || !previous.samePairing(next);
         if (changed) {
             flush();
-            EncryptedCache replacement = next == null ? null : EncryptedCache.forPairing(application, next);
-            if (encryptedCache != null && (removePrevious || replacement != null && previous != null
-                && previous.id().equals(next.id()) && !encryptedCache.samePairing(replacement))) encryptedCache.clear();
+            EncryptedCache replacement = EncryptedCache.forPairing(application, next);
+            EncryptedCache previousPair = EncryptedCache.forPairing(application, previous);
+            if (previousPair != null && (removePrevious || replacement != null
+                && previous.id().equals(next.id()) && !previousPair.samePairing(replacement))) {
+                previousPair.clear();
+                if (encryptedCache != null) encryptedCache.clear();
+            }
             config = next;
-            encryptedCache = replacement;
-            setDraftCache(replacement);
+            encryptedCache = null;
+            accountStorageVerified = false;
+            accountStorageScope = null;
+            setDraftCache(null);
             clearCachedState();
-            if (next != null) loadSidebarCache();
         } else config = next;
         repository.connect(next);
         if (link.state() == RemoteLink.State.REJECTED || link.state() == RemoteLink.State.RETRYING) repository.reconnect();
@@ -313,24 +319,31 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private void finishEstablish(int connection, JSONObject result) {
         if (connection != connectGeneration) return;
         String current = Json.string(result, "epoch");
-        if (!epoch.equals(current)) {
-            if (result.optBoolean("accountChanged")) {
-                sidebarCacheOwner++;
-                loadingSidebarCache = false;
-                threads.clear();
-                cachedThreads.clear();
-                projects.clear();
-                sections.clear();
-                archive.clear();
-                desktopSidebar = null;
-                sidebarVerified = false;
-                sidebarCacheDirty = false;
-                sidebarGeneration++;
-                catalogGeneration++;
-                listGeneration++;
-                if (encryptedCache != null) encryptedCache.remove("sidebar-v1");
-                repository.publishAccountChange();
+        if (current.isEmpty()) {
+            retrySynchronization(connection, "电脑未返回有效的同步版本。");
+            return;
+        }
+        JSONObject features = result.optJSONObject("features");
+        String claimedScope = Json.string(result, "accountScope");
+        boolean accountAware = (features != null && features.optBoolean("accountSwitch")) || result.has("accountScope");
+        String nextScope = claimedScope.matches("[A-Za-z0-9._:-]{8,128}") ? claimedScope : accountAware ? null : "";
+        boolean legacyChange = "".equals(nextScope) && !epoch.equals(current) && result.optBoolean("accountChanged");
+        boolean accountChanged = accountStorageVerified && !java.util.Objects.equals(accountStorageScope, nextScope)
+            || legacyChange;
+        if (!accountStorageVerified || accountChanged) {
+            if (accountChanged) {
+                flush();
+                clearAccountCatalog();
+                if (legacyChange && encryptedCache != null) encryptedCache.remove(SIDEBAR_CACHE);
             }
+            accountStorageVerified = true;
+            accountStorageScope = nextScope;
+            encryptedCache = EncryptedCache.forAccount(application, config, nextScope);
+            setDraftCache(encryptedCache);
+            repository.publishAccountStorage(nextScope, encryptedCache, accountChanged);
+            loadSidebarCache();
+        }
+        if (!epoch.equals(current)) {
             lastSequence = 0;
             statuses.clear();
             prompts.clear();
@@ -343,12 +356,31 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         methods.clear();
         JSONArray available = result.optJSONArray("methods");
         if (available != null) for (int i = 0; i < available.length(); i++) methods.add(available.optString(i));
-        readFeatures(result.optJSONObject("features"));
-        if (epoch.isEmpty()) {
-            retrySynchronization(connection, "电脑未返回有效的同步版本。");
-            return;
-        }
+        readFeatures(features);
         replay(connection, new ReplayWindow(epoch, lastSequence, MAX_EVENTS_DURING_SYNC), 0);
+    }
+
+    private void clearAccountCatalog() {
+        sidebarCacheOwner++;
+        loadingSidebarCache = false;
+        threads.clear();
+        cachedThreads.clear();
+        projects.clear();
+        sections.clear();
+        archive.clear();
+        desktopSidebar = null;
+        sidebarVerified = false;
+        sidebarCacheDirty = false;
+        sidebarGeneration++;
+        catalogGeneration++;
+        listGeneration++;
+        statuses.clear();
+        prompts.clear();
+        catalogsLoaded = false;
+        directoryLimited = false;
+        homeError = "";
+        sidebarError = "";
+        queueHome();
     }
 
     private void readFeatures(JSONObject features) {
@@ -633,10 +665,6 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     private void loadSidebarCache() {
-        if (encryptedCache == null && config != null) {
-            encryptedCache = EncryptedCache.forPairing(application, config);
-            setDraftCache(encryptedCache);
-        }
         EncryptedCache cache = encryptedCache;
         if (cache == null) return;
         int owner = sidebarCacheOwner;

@@ -59,12 +59,21 @@ public final class EncryptedCache {
     }
 
     public static EncryptedCache forPairing(Context context, ConnectionConfig config) {
-        if (config == null) return null;
+        return forAccount(context, config, "");
+    }
+
+    static EncryptedCache forAccount(Context context, ConnectionConfig config, String accountScope) {
+        if (config == null || accountScope == null) return null;
         MessageDigest identity = digest();
         identity.update(config.key);
         identity.update(config.endpoint.getBytes(StandardCharsets.UTF_8));
         identity.update((byte) 0);
-        String partition = hex(identity.digest(config.token.getBytes(StandardCharsets.UTF_8)));
+        identity.update(config.token.getBytes(StandardCharsets.UTF_8));
+        if (!accountScope.isEmpty()) {
+            identity.update((byte) 0);
+            identity.update(accountScope.getBytes(StandardCharsets.UTF_8));
+        }
+        String partition = hex(identity.digest());
         File base = new File(context.getApplicationContext().getNoBackupFilesDir(), ROOT);
         return new EncryptedCache(new File(base, partition), partition);
     }
@@ -145,7 +154,7 @@ public final class EncryptedCache {
         IO.execute(() -> {
             File[] records = directory.listFiles();
             if (records != null) for (File record : records) {
-                if (record.isFile() && record.getName().matches("(?:chat|sidebar|drafts|outbox|composer)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
+                if (record.isFile() && record.getName().matches("(?:chat|sidebar|drafts|outbox|composer|account-switch)-[0-9a-f]{64}\\.bin(?:\\.new|\\.bak)?")) {
                     record.delete();
                 }
             }
@@ -154,7 +163,7 @@ public final class EncryptedCache {
     }
 
     private AtomicFile entry(String record) {
-        if (record == null || !record.matches("sidebar-v1|drafts-v1|outbox-v1|(?:chat|composer)-[a-fA-F0-9-]{36}")) return null;
+        if (record == null || !record.matches("sidebar-v1|drafts-v1|outbox-v1|account-switch-v1|(?:chat|composer)-[a-fA-F0-9-]{36}")) return null;
         String prefix = record.substring(0, record.indexOf('-') + 1);
         String safeName = prefix
             + hex(digest().digest(record.getBytes(StandardCharsets.UTF_8)));

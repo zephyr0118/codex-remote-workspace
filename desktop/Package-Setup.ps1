@@ -29,6 +29,8 @@ try {
         'Add-Computer.cmd' = 'setup/Add-Computer.cmd'
         'Show-PhoneQr.ps1' = 'setup/Show-PhoneQr.ps1'
         'Check-BridgeUpdate.ps1' = 'setup/Check-BridgeUpdate.ps1'
+        'Set-CockpitAccountSwitch.ps1' = 'setup/Set-CockpitAccountSwitch.ps1'
+        'Start-CockpitSwitchWorker.ps1' = 'setup/Start-CockpitSwitchWorker.ps1'
         '查看配对二维码.cmd' = 'setup/查看配对二维码.cmd'
         '检查并更新桥接.cmd' = 'setup/检查并更新桥接.cmd'
         '查看连接状态.cmd' = 'setup/查看连接状态.cmd'
@@ -36,7 +38,8 @@ try {
         'Show-ConnectionStatus.ps1' = '../scripts/Show-ConnectionStatus.ps1'
         'New-Pairing.ps1' = '../scripts/New-Pairing.ps1'
     }
-    foreach ($name in 'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs',
+    foreach ($name in 'account-switch.mjs','app-server-invocation.mjs','cockpit-adapter.mjs','cockpit-switch-worker.mjs',
+        'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs',
         'sidebar.mjs','workspace.mjs','environment.ps1','install.ps1','uninstall.ps1') { $copy[$name] = $name }
     foreach ($item in $copy.GetEnumerator()) {
         $source = Join-Path $PSScriptRoot $item.Value

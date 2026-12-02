@@ -46,6 +46,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var archiveJob: Job? = null
     private var refreshJob: Job? = null
     private var prefetchJob: Job? = null
+    private var peerGeneration = repository.peerScope().generation
 
     private val latestPreview = linkedMapOf<String, String>()
 
@@ -62,7 +63,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     init {
         viewModelScope.launch {
             val synchronization = repository.synchronization.map { it.copy(sequence = 0) }.distinctUntilChanged()
-            combine(repository.connection, synchronization, repository.capabilities) { connection, sync, capabilities ->
+            combine(repository.connection, synchronization, repository.capabilities, repository.accountChanges) { connection, sync, capabilities, _ ->
                 Triple(connection, sync, capabilities.methods)
             }.collect { (connection, sync, methods) ->
                 if (connection.profileId != repository.connection.value.profileId) return@collect
@@ -74,7 +75,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val owner = repository.peerScope()
                 val connection = repository.connection.value
                 val sync = repository.synchronization.value.copy(sequence = 0)
-                if (shouldResetHomeDesktop(uiState.value, connection, sync)) {
+                if (peerGeneration != owner.generation || shouldResetHomeDesktop(uiState.value, connection, sync)) {
                     updateConnection(connection, sync, repository.capabilities.value.methods)
                 }
                 val existingSidebar = sidebar.takeIf { catalog.snapshot == catalogSnapshot }
@@ -156,7 +157,9 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
 
     private fun updateConnection(connection: ConnectionState, sync: SynchronizationState, methods: Set<String>) {
         val old = uiState.value
-        if (shouldResetHomeDesktop(old, connection, sync)) {
+        val generation = repository.peerScope().generation
+        if (peerGeneration != generation || shouldResetHomeDesktop(old, connection, sync)) {
+            peerGeneration = generation
             sidebar = null
             catalogSnapshot = null
             fetchedArchive = null

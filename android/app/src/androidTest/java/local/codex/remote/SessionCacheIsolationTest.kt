@@ -19,6 +19,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class SessionCacheIsolationTest {
@@ -52,11 +54,46 @@ class SessionCacheIsolationTest {
         val store = ViewModelStore()
         openWithHistory(store, repository, thread, "退出账户的历史")
 
-        repository.publishAccountChange()
+        repository.publishAccountStorage("account-b-test-scope", null, true)
         val newAccount = repository.peerScope()
         store.clear()
 
         assertNull("新账户不应看到已经退出的账户历史", repository.getMemoryThreadCache(newAccount, thread))
+    }
+
+    @Test fun encryptedDraftsUseBothDesktopAndAccountIdentity() {
+        val context = runner.targetContext
+        val desktop = pairing(39125, "测试电脑 A")
+        val otherDesktop = pairing(39126, "测试电脑 B")
+        val first = checkNotNull(EncryptedCache.forAccount(context, desktop, "account-scope-a"))
+        val second = checkNotNull(EncryptedCache.forAccount(context, desktop, "account-scope-b"))
+        val other = checkNotNull(EncryptedCache.forAccount(context, otherDesktop, "account-scope-a"))
+        val reopened = checkNotNull(EncryptedCache.forAccount(context, desktop, "account-scope-a"))
+        val key = "composer-${UUID.randomUUID()}"
+        try {
+            val written = CountDownLatch(1)
+            var saved = false
+            onMain {
+                first.writeConfirmed(key, { Json.of("text", "账号 A 的草稿") }) {
+                    saved = it
+                    written.countDown()
+                }
+            }
+            assertTrue(written.await(3, TimeUnit.SECONDS))
+            assertTrue(saved)
+            fun read(cache: EncryptedCache): String? {
+                val ready = CountDownLatch(1)
+                var text: String? = null
+                onMain { cache.read(key) { text = it?.optString("text"); ready.countDown() } }
+                assertTrue(ready.await(3, TimeUnit.SECONDS))
+                return text
+            }
+            assertNull(read(second))
+            assertNull(read(other))
+            assertEquals("账号 A 的草稿", read(reopened))
+        } finally {
+            onMain { first.clear(); second.clear(); other.clear() }
+        }
     }
 
     @Test fun reopeningCachedChatBeforeBridgeEpochKeepsItsDraftAndHistory() = withRepository { repository ->

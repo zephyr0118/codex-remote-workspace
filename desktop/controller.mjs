@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
+import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
 import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
 import { createWorkspaceBrowser, inspectProject, projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
 
@@ -27,6 +28,12 @@ const readOnly = new Set([
   "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
   "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
 ]);
+
+const accountRpcMethods = new Set(["account/read", "accountSession/list", "account/rateLimits/read", "thread/loaded/list"]);
+const accountFaults = new Set(["ACCOUNT_BUSY", "ACCOUNT_CHANGED", "ACCOUNT_RECEIPT_UNAVAILABLE",
+  "INVALID_PARAMS", "OPERATION_ID_CONFLICT"]);
+const desktopMutation = /^(?:turn\/(?:start|steer|interrupt)|review\/start|account(?:Session\/switch|\/logout|\/login\/start)|thread\/(?:start|fork|resume|revert|compact\/start|shellCommand|inject_items|queue\/(?:add|start))|project\/(?:create|update|move))$/u;
+const activeStatus = new Set(["active", "inProgress", "in_progress", "running"]);
 
 const sidebarEvents = new Set([
   "project/changed", "thread/started", "thread/archived", "thread/unarchived", "thread/deleted",
@@ -77,7 +84,8 @@ function removeUnpublishedDetails(value) {
 
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
   selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {},
-  codexVersion, bridgeMode = "stdio", notifyWake = () => {} }) {
+  codexVersion, bridgeMode = "stdio", notifyWake = () => {}, accountSwitchEnabled = false,
+  accountStateDir, accountProvider, accountSwitchQueue }) {
   let epoch = randomUUID();
   let peerOnline = false;
   const unavailable = new Set();
@@ -105,11 +113,75 @@ export function createController({ send, deliver, experimental = false, sidebarH
   let offlineUploadTimer;
   let queuedDelta;
   let deltaTimer;
+  let nativeActivityRevision = 0;
+  let accountReadBarrier;
+  let needsOwnerVerification = false;
+  const nativeMutations = new Map();
+  const remoteMutations = new Set();
+  const activeThreads = new Set();
+  const allowedThreads = new Set();
+  const checkingThreads = new Map();
+  const accountSwitch = accountSwitchEnabled ? createAccountSwitch({
+    rpc: (method, params, guard) => rpc(method, params, method, guard),
+    checkIdle, onOwnerChange: resetAccountViews,
+    directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
+  }) : undefined;
   const sidebarHistory = new Map();
   const stopPreferenceWatch = sidebarHome ? watchSidebarPreferences(sidebarHome, (ownerChanged) => {
-    if (ownerChanged) resetAccountViews();
+    if (ownerChanged) observeAccount();
     else invalidateSidebar();
   }, rendererSidebarFile) : () => {};
+
+  function observeAccount() {
+    if (!accountSwitch) {
+      resetAccountViews();
+      return;
+    }
+    nativeActivityRevision += 1;
+    needsOwnerVerification = true;
+    const observed = accountSwitch.observe();
+    accountReadBarrier = observed;
+    void observed.finally(() => {
+      if (accountReadBarrier === observed) {
+        accountReadBarrier = undefined;
+        needsOwnerVerification = !accountSwitch.verifiedScope;
+      }
+    });
+  }
+
+  function accountChanging() {
+    return Boolean(needsOwnerVerification || accountReadBarrier || accountSwitch?.committing);
+  }
+
+  function desktopBusy() {
+    for (const [key, started] of nativeMutations) {
+      if (Date.now() - started > 30_000) nativeMutations.delete(key);
+    }
+    return pending.size > 0 || activeThreads.size > 0 || nativeMutations.size > 0 ||
+      remoteMutations.size > 0 || Boolean(projectSelection);
+  }
+
+  async function checkIdle() {
+    const busy = () => operationError("电脑仍有活动任务，或暂时无法确认任务状态", "ACCOUNT_BUSY");
+    if (desktopBusy() || needsOwnerVerification || accountReadBarrier || closed) throw busy();
+    const revision = nativeActivityRevision;
+    const loaded = await rpc("thread/loaded/list", { limit: 80 });
+    if (!Array.isArray(loaded?.data) || loaded.nextCursor || loaded.data.length > 80 ||
+        loaded.data.some((id) => typeof id !== "string" || !uuid.test(id))) throw busy();
+    for (let offset = 0; offset < loaded.data.length; offset += 8) {
+      await Promise.all(loaded.data.slice(offset, offset + 8).map(async (threadId) => {
+        const result = await rpc("thread/read", { threadId, includeTurns: false });
+        const status = result?.thread?.status?.type;
+        if (status === "idle" || status === "systemError") return;
+        if (status !== "notLoaded") throw busy();
+        const turns = await rpc("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" });
+        if (!Array.isArray(turns?.data) || turns.data.some((turn) => typeof turn?.status !== "string" || activeStatus.has(turn.status))) {
+          throw busy();
+        }
+      }));
+    }
+    return () => !closed && !needsOwnerVerification && !accountReadBarrier && revision === nativeActivityRevision && !desktopBusy();
+  }
 
   function resetAccountViews() {
     accountRevision += 1;
@@ -125,6 +197,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
     settled.clear();
     operations.clear();
     threadWrites.clear();
+    activeThreads.clear();
+    allowedThreads.clear();
+    checkingThreads.clear();
     historyReads.clear();
     projectSelection?.abort();
     workspaceSession.abort();
@@ -186,12 +261,20 @@ export function createController({ send, deliver, experimental = false, sidebarH
       });
       const data = await Promise.race([loadSidebar(), timeout]);
       if (owner !== accountRevision) throw new Error("电脑端已切换账号，请刷新目录");
+      if (accountSwitch && !accountChanging()) {
+        const nodes = [...(data.roots ?? [])];
+        for (let index = 0; index < nodes.length; index += 1) {
+          const item = nodes[index];
+          if (item?.kind === "thread" && typeof item.threadId === "string") allowedThreads.add(item.threadId);
+          else if (Array.isArray(item?.children)) nodes.push(...item.children);
+        }
+      }
       return sidebarResponse(data, revision, sidebarHistory.get(revision));
     } finally { clearTimeout(timer); }
   }
 
   function rpc(method, params, alias = method, guard) {
-    if (!readOnly.has(method)) historyReads.clear();
+    if (!readOnly.has(method) && !accountRpcMethods.has(method)) historyReads.clear();
     if (guard || !historyPageMethods.has(method)) return nativeRpc(method, params, alias, guard);
     const key = JSON.stringify([method, alias, params]);
     const pendingRead = historyReads.get(key);
@@ -278,6 +361,11 @@ export function createController({ send, deliver, experimental = false, sidebarH
   function desktopInput(frame) {
     if (typeof frame?.method === "string" && !readOnly.has(frame.method)) historyReads.clear();
     if (frame && !frame.method && definedId(frame.id) && ("result" in frame || "error" in frame)) resolveRequest(frame.id);
+    if (accountSwitch && definedId(frame?.id) && desktopMutation.test(frame.method ?? "")) {
+      if (accountSwitch.committing) return { id: frame.id, error: { code: -32000, message: "Codex 正在切换账号，请稍后重试" } };
+      nativeActivityRevision += 1;
+      if (nativeMutations.size < 1_024) nativeMutations.set(rpcId(frame.id), Date.now());
+    }
   }
 
   function desktopOutput(frame) {
@@ -287,7 +375,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (!call) return true;
       clearTimeout(call.timer);
       rpcCalls.delete(frame.id);
-      if (!readOnly.has(call.method)) historyReads.clear();
+      if (!readOnly.has(call.method) && !accountRpcMethods.has(call.method)) historyReads.clear();
       if (call.serviceTier !== undefined) {
         try { onNativeTurn({ serviceTier: call.serviceTier, accepted: !frame.error }); }
         catch { /* Diagnostics must not delay the native response. */ }
@@ -303,14 +391,16 @@ export function createController({ send, deliver, experimental = false, sidebarH
       }
       return true;
     }
+    if (!frame.method && definedId(frame.id)) nativeMutations.delete(rpcId(frame.id));
     if (["account/updated", "account/login/completed"].includes(frame.method)) {
-      resetAccountViews();
+      observeAccount();
     }
     if (approvals.has(frame.method) && definedId(frame.id) && typeof frame.params?.threadId === "string") {
       const key = rpcId(frame.id);
       if (waiting.has(key)) return false;
       const params = { ...frame.params, remoteRequestedAtMs: Date.now() };
       const request = { requestId: randomUUID(), method: frame.method, params, nativeId: frame.id };
+      nativeActivityRevision += 1;
       if (pending.size >= 64) return false;
       pending.set(request.requestId, request);
       waiting.set(key, request);
@@ -319,6 +409,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
       historyReads.clear();
+      if (accountSwitch) {
+        const { threadId, status } = frame.params;
+        if (typeof threadId === "string" && ["turn/started", "turn/completed", "thread/status/changed", "thread/closed"].includes(frame.method)) {
+          nativeActivityRevision += 1;
+          if (frame.method === "turn/started" || activeStatus.has(status?.type)) activeThreads.add(threadId);
+          else activeThreads.delete(threadId);
+        }
+      }
       if (frame.method === "turn/completed") {
         const { threadId, turn } = frame.params;
         for (const request of waiting.values()) {
@@ -329,7 +427,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
           try { notifyWake(failed ? "turn_failed" : "turn_completed", 1); } catch {}
         }
       }
-      event(frame.method, frame.params);
+      if (!accountChanging()) event(frame.method, frame.params);
       if (sidebarEvents.has(frame.method)) invalidateSidebar(frame.method === "project/changed" || frame.method === "thread/section/changed");
     }
     return false;
@@ -399,6 +497,25 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return experimental && workspace.enabled && !unavailable.has(workspaceProject);
   }
 
+  async function checkThreadAccess(threadId, scopedRpc) {
+    if (!accountSwitch || allowedThreads.has(threadId)) return;
+    if (!uuid.test(threadId)) throw operationError("无法验证此会话的账号权限", "INVALID_PARAMS");
+    let check = checkingThreads.get(threadId);
+    if (!check) {
+      check = Promise.all([false, true].map((archived) => scopedRpc("thread/list", {
+        includedThreadIds: [threadId], currentAccountOnly: true, archived, limit: 1,
+      }))).then((pages) => {
+        if (!pages.some((page) => page?.data?.some((thread) => thread.id === threadId))) {
+          throw operationError("当前账号无法访问原会话，可在同一项目新建会话", "ACCOUNT_THREAD_UNAVAILABLE");
+        }
+        if (allowedThreads.size >= 10_000) allowedThreads.clear();
+        allowedThreads.add(threadId);
+      }).finally(() => { if (checkingThreads.get(threadId) === check) checkingThreads.delete(threadId); });
+      checkingThreads.set(threadId, check);
+    }
+    await check;
+  }
+
   async function createWorkspaceProject(params, id) {
     if (!supportsWorkspaceProject()) throw new Error("当前桌面连接暂不支持从手机选择项目目录");
     const name = projectName(params);
@@ -451,17 +568,23 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   async function handle(method, params, id, scopedRpc) {
-    if (method === "remote/status") return {
+    if (method === "remote/status") {
+      const accountScope = await accountSwitch?.scope();
+      if (accountSwitch?.verifiedScope && !accountReadBarrier) needsOwnerVerification = false;
+      return {
+      ...(accountScope ? { accountScope } : {}),
       protocol: 1, epoch, connected: true, accountChanged: accountRevision > 0,
       ...(codexVersion ? { codexVersion } : {}),
       bridgeMode,
-      methods: remoteMethods.filter((name) => name !== "project/create" && !unavailable.has(name) &&
+      methods: [...remoteMethods, ...(accountSwitch ? accountMethods : [])].filter((name) => name !== "project/create" && !unavailable.has(name) &&
         (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
         (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
       features: { serviceTiers: true, compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
-        sidebar: { incremental: true, threadMetadata: true }, wakeNotifications: true },
-    };
+        sidebar: { incremental: true, threadMetadata: true }, wakeNotifications: true,
+        ...(accountSwitch ? { accountSwitch: true } : {}) },
+      };
+    }
     if (method === "remote/sync") return synchronize(params);
     if (method === "remote/operation/status") {
       if (typeof params.operationId !== "string" || !uuid.test(params.operationId)) {
@@ -484,21 +607,51 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === workspaceList) return workspace.list(params);
     if (projectFileMethods.includes(method)) return inspectProject(method, params, scopedRpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
+    if (typeof params.threadId === "string") await checkThreadAccess(params.threadId, scopedRpc);
     if (method === "remote/attachment/start") return uploads.start(params, scopedRpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
     const result = await execute(method, params, id, scopedRpc, uploads);
+    if (accountSwitch && ["thread/start", "thread/fork"].includes(method) && typeof result?.thread?.id === "string") {
+      allowedThreads.add(result.thread.id);
+    }
     if (catalogMutations.has(method)) invalidateSidebar(true);
     return result;
   }
 
   function receive(command) {
-    if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) || !remoteMethods.includes(command.method)) return;
+    if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) ||
+        !(remoteMethods.includes(command.method) || accountSwitch && accountMethods.includes(command.method))) return;
     const { id, method } = command;
     const reply = (message) => deliver(message, { gzip: command.acceptCompression === "gzip" && message.ok === true });
     const reject = (code, error) => reply({ type: "result", id, ok: false, code, error });
+    const params = command.params ?? {};
+    if (!object(params)) { reject("INVALID_PARAMS", "操作参数格式无效"); return; }
+    if (accountSwitch && accountMethods.includes(method)) {
+      if (method !== "remote/account/switch/status" && command.epoch !== epoch) {
+        reject("OPERATION_SCOPE_CHANGED", "电脑已重新连接，请刷新账号列表");
+        return;
+      }
+      if (waitingLocalReads.has(id)) return;
+      if (waitingLocalReads.size >= 24) { reject("ACCOUNT_BUSY", "电脑端正在核对账号"); return; }
+      waitingLocalReads.add(id);
+      const operation = method === "remote/account/list" ? () => accountSwitch.list()
+        : method === "remote/account/switch" ? () => accountSwitch.start(params) : () => accountSwitch.status(params);
+      Promise.resolve().then(operation).then((result) => {
+        reply({ type: "result", id, ok: true, result });
+      }, (error) => {
+        const code = accountFaults.has(error?.code) ? error.code : "REQUEST_FAILED";
+        reject(code, accountFaults.has(error?.code) ? error.message : "无法读取电脑上的账号状态，请刷新重试");
+      }).finally(() => { waitingLocalReads.delete(id); });
+      return;
+    }
     const mutate = !readOnly.has(method);
+    if (accountSwitch && method !== "remote/status" && (accountChanging() ||
+        mutate && accountSwitch.busy)) {
+      reject("ACCOUNT_BUSY", "电脑正在确认账号，请稍后重试");
+      return;
+    }
     const remember = mutate && method !== "remote/attachment/chunk" && method !== "remote/attachment/cancel";
     const scopedRead = typeof command.epoch === "string" && command.epoch.length > 0 &&
       method !== "remote/status" && method !== "remote/sync" && method !== "remote/operation/status";
@@ -506,8 +659,6 @@ export function createController({ send, deliver, experimental = false, sidebarH
       reject("OPERATION_SCOPE_CHANGED", "电脑已重新连接。请刷新原会话并核对之前的操作");
       return;
     }
-    const params = command.params ?? {};
-    if (!object(params)) { reject("INVALID_PARAMS", "操作参数格式无效"); return; }
     let operation;
     if (remember) {
       let digest;
@@ -541,6 +692,10 @@ export function createController({ send, deliver, experimental = false, sidebarH
     }
     if (operation) operations.set(id, operation);
     if (lane) threadWrites.set(lane, id);
+    if (mutate && accountSwitch) {
+      remoteMutations.add(id);
+      nativeActivityRevision += 1;
+    }
     const waitingPool = local ? waitingLocalReads : waitingCommands;
     waitingPool.add(id);
     const owner = accountRevision;
@@ -548,7 +703,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
     let failureCode;
     let applied = false;
     function checkOwner() {
-      if (owner !== accountRevision) throw operationError("桌面已切换账号", "OPERATION_SCOPE_CHANGED");
+      if (method !== "remote/status" && (owner !== accountRevision || accountChanging())) {
+        throw operationError("桌面正在核对账号，请刷新重试", "OPERATION_SCOPE_CHANGED");
+      }
     }
     async function scopedRpc(method, parameters, alias) {
       checkOwner();
@@ -565,15 +722,17 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (encodeSize(response) > Math.min(replyBudget, plainLimit)) throw new Error("结果过大，请缩小页面大小后重试");
       return response;
     }).catch((error) => {
-      failureCode = Number.isSafeInteger(error?.code) || diagnosticErrors.has(error?.code) ? error.code : "REQUEST_FAILED";
+      failureCode = Number.isSafeInteger(error?.code) || diagnosticErrors.has(error?.code) ||
+        error?.code === "ACCOUNT_THREAD_UNAVAILABLE" ? error.code : "REQUEST_FAILED";
       const code = applied ? "OPERATION_RECEIPT_EXPIRED" : failureCode;
       return { type: "result", id, ok: false, code, error: short(error?.message, 640) || "操作失败" };
     }).then((response) => {
       waitingPool.delete(id);
+      remoteMutations.delete(id);
       if (lane && threadWrites.get(lane) === id) threadWrites.delete(lane);
       try { onRpc({ method, durationMs: Math.round(performance.now() - started), ok: response.ok, code: failureCode }); }
       catch { /* Diagnostics must not block the application response. */ }
-      if (owner !== accountRevision) {
+      if (method !== "remote/status" && (owner !== accountRevision || accountChanging())) {
         reject("OPERATION_SCOPE_CHANGED", "桌面已切换账号，请先核对原操作");
         return;
       }
@@ -605,6 +764,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     },
     close() {
       closed = true;
+      accountSwitch?.close();
       clearTimeout(deltaTimer);
       queuedDelta = undefined;
       projectSelection?.abort();

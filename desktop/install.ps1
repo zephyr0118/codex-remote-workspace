@@ -7,7 +7,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
-$bundle = 'codex-remote-launcher.exe','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
+$bundle = 'codex-remote-launcher.exe','account-switch.mjs','app-server-invocation.mjs','cockpit-adapter.mjs',
+    'cockpit-switch-worker.mjs','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs',
+    'controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 if ($UpdateOnly) {
     $targets = @()
     if (Test-Path -LiteralPath (Join-Path $destination 'desktop-pairing.json') -PathType Leaf) {

@@ -3,7 +3,10 @@ import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync, wr
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isAppServerRpc } from "./app-server-invocation.mjs";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
+import { createCockpitAdapter } from "./cockpit-adapter.mjs";
+import { createCockpitSwitchQueue } from "./cockpit-switch-worker.mjs";
 import { createBridgeStatusWriter } from "./bridge-status.mjs";
 import { BRIDGE_VERSION, scheduleBridgeAutoUpdate } from "./bridge-updater.mjs";
 import { createController } from "./controller.mjs";
@@ -290,7 +293,8 @@ function acquire(folder) {
   }
 }
 
-export function wireDesktop(child, { config, lockFolder, streams = process, logger, writeStatus, codexVersion, bridgeMode = "stdio" }) {
+export function wireDesktop(child, { config, lockFolder, streams = process, logger, writeStatus, codexVersion, bridgeMode = "stdio",
+  accountSwitchEnabled = false, accountProvider, accountSwitchQueue }) {
   const trace = process.env.CODEX_REMOTE_PREVIEW_TRACE === "1";
   let controller;
   const relays = [];
@@ -306,6 +310,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   let peerOnline = false;
   const onlineRelays = new Map();
   const additions = [];
+  const desktopResponses = [];
 
   function publishStatus(running = true, failure) {
     if (!writeStatus) return undefined;
@@ -317,7 +322,10 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     for (const pending of additions.splice(0)) {
       clearTimeout(pending.timer);
       if (pending.guard && !pending.guard()) {
-        pending.reject(new Error(pending.frame.method === "project/create" ? "项目目录已经变更，请重新选择" : "这项请求已在电脑端处理"));
+        const account = pending.frame.method === "accountSession/switch";
+        const message = account ? "电脑开始了其他任务，请稍后重试切换账号"
+          : pending.frame.method === "project/create" ? "项目目录已经变更，请重新选择" : "这项请求已在电脑端处理";
+        pending.reject(Object.assign(new Error(message), account ? { code: "ACCOUNT_BUSY" } : {}));
       } else child.stdin.write(JSON.stringify(pending.frame) + "\n", (error) => error ? pending.reject(error) : pending.resolve());
     }
   }
@@ -369,6 +377,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
           for (const { link } of relays) link.sendControl?.(frame);
         }, codexVersion, bridgeMode, experimental: desktopExperimental, sidebarHome: codexHome,
         workspaceRoots: config.workspaceRoots, onRpc: logger?.recordRpc, onNativeTurn: logger?.recordNativeTurn,
+        accountSwitchEnabled, accountStateDir: lockFolder, accountProvider, accountSwitchQueue,
         ...(process.platform === "win32" ? { selectProjectFolder: chooseProjectFolder } : {}),
         ...(lockFolder ? { rendererSidebarFile: join(lockFolder, "renderer-sidebar.json") } : {}),
       });
@@ -412,6 +421,22 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     enable();
   }
 
+  function flushDesktopResponses() {
+    if (streams.stdout.destroyed || !atDesktopOutputBoundary()) return;
+    for (const response of desktopResponses.splice(0)) {
+      streams.stdout.write(JSON.stringify(response) + "\n");
+    }
+  }
+  const atDesktopOutputBoundary = pipeFrames(child.stdout, streams.stdout, (frame) => {
+    // The official Windows client can continue on the initialize response alone.
+    if (!desktopInitialized && initializeRequestId !== undefined && frame?.id === initializeRequestId &&
+        !frame.method && !frame.error && frame.result && typeof frame.result === "object") {
+      if (typeof frame.result.codexHome === "string" && isAbsolute(frame.result.codexHome)) codexHome = frame.result.codexHome;
+      markInitialized();
+    }
+    const consumed = controller?.desktopOutput(frame) === true;
+    return consumed || (isolatedDiff && frame?.method === "turn/diff/updated");
+  }, flushDesktopResponses);
   const atBoundary = pipeFrames(streams.stdin, child.stdin, (frame) => {
     if (frame?.method === "initialize" && (typeof frame.id === "string" || typeof frame.id === "number")) {
       initializeRequestId = frame.id;
@@ -424,19 +449,12 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
       }
     }
     if (frame?.method === "initialized") markInitialized();
-    controller?.desktopInput(frame);
-    return false;
+    const blocked = controller?.desktopInput(frame);
+    if (!blocked) return false;
+    desktopResponses.push(blocked);
+    flushDesktopResponses();
+    return true;
   }, flush);
-  pipeFrames(child.stdout, streams.stdout, (frame) => {
-    // The official Windows client can continue on the initialize response alone.
-    if (!desktopInitialized && initializeRequestId !== undefined && frame?.id === initializeRequestId &&
-        !frame.method && !frame.error && frame.result && typeof frame.result === "object") {
-      if (typeof frame.result.codexHome === "string" && isAbsolute(frame.result.codexHome)) codexHome = frame.result.codexHome;
-      markInitialized();
-    }
-    const consumed = controller?.desktopOutput(frame) === true;
-    return consumed || (isolatedDiff && frame?.method === "turn/diff/updated");
-  });
   child.stdin.on("error", () => {});
   function cleanup() {
     if (finished) return;
@@ -475,11 +493,12 @@ function main() {
   const real = officialCodex(config?.codexPath);
   cacheResolvedCodex(real);
   const previous = config?.chainPrevious;
-  const chained = !sidecar && typeof previous === "string" && isAbsolute(previous) && /\.exe$/iu.test(previous)
+  const managementCommand = args.includes("app-server") && !isAppServerRpc(args);
+  const chained = !sidecar && !managementCommand && typeof previous === "string" && isAbsolute(previous) && /\.exe$/iu.test(previous)
     && basename(previous).toLowerCase() !== "codex-remote-launcher.exe" && existsSync(previous);
   const env = { ...process.env, CODEX_APP_RUNTIME_CLI_PATH: real };
   delete env.CODEX_CLI_PATH;
-  const capture = Boolean(config) && (sidecar || (args.includes("app-server") && !args.some((arg) => /^(?:ws|wss|unix):\/\//u.test(arg))));
+  const capture = Boolean(config) && (sidecar || isAppServerRpc(args));
   const codexVersion = capture ? detectCodexVersion(real) : undefined;
   const bridgeMode = sidecar ? "sidecar" : "stdio";
   const child = spawn(chained ? previous : real, args, { env, windowsHide: true, stdio: capture ? ["pipe", "pipe", "inherit"] : "inherit" });
@@ -496,9 +515,14 @@ function main() {
   const stopAutoUpdate = capture && config?.relayUrl
     ? scheduleBridgeAutoUpdate({ relayUrl: config.relayUrl, bridgeDir, logger })
     : () => {};
+  const accountSwitchEnabled = process.env.CODEX_REMOTE_ACCOUNT_SWITCH === "1" ||
+    (process.platform === "win32" && existsSync(join(bridgeDir, "account-switch.enabled")));
   const wireCleanup = capture ? wireDesktop(child, {
     config, logger, writeStatus, codexVersion, bridgeMode,
     lockFolder: bridgeDir,
+    accountSwitchEnabled,
+    accountProvider: accountSwitchEnabled && process.platform === "win32" ? createCockpitAdapter() : undefined,
+    accountSwitchQueue: accountSwitchEnabled && process.platform === "win32" ? createCockpitSwitchQueue() : undefined,
   }) : () => {};
   const cleanup = () => {
     stopAutoUpdate();

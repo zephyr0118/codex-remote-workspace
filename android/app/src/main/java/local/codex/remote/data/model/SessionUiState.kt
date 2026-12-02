@@ -203,6 +203,7 @@ data class SessionUiState(
     val output: OutputUiState? = null,
     val mediaPreview: MediaPreviewUiState? = null,
     val actionError: String = "",
+    val quotaExhausted: Boolean = false,
     val uncertainOperationId: String? = null,
     val draftNotice: String = "",
 )
