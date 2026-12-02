@@ -355,18 +355,23 @@ private fun closingMark(text: String, start: Int, marker: Char, width: Int, emph
 
 private data class InlineLink(val label: String, val url: String, val end: Int, val localPath: String? = null, val line: Int? = null)
 
-private val localLinkTarget = Regex("^(?:file:///|[A-Za-z]:[\\\\/]|/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/|\\.{1,2}/).+")
+internal val windowsDriveLinkPath = Regex("""^/?[A-Za-z]:[\\/].+""")
+private val localLinkTarget = Regex("""^(?:/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/|\.{1,2}/).+""")
 private val hashLineSuffix = Regex("""^(.*?)#L([1-9]\d{0,8})(?:-L?\d+)?$""", RegexOption.IGNORE_CASE)
+
+internal fun fileUriPath(target: String): String? =
+    if (target.startsWith("file:///", ignoreCase = true)) target.substring("file://".length) else null
 
 private fun parseLocalLinkTarget(raw: String): Pair<String, Int?>? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty() || trimmed.length > 512 || '\n' in trimmed) return null
     if (webLink(trimmed)) return null
-    val cleaned = if (trimmed.startsWith("file:///", ignoreCase = true)) {
-        val after = trimmed.removePrefix("file:///").removePrefix("FILE:///")
-        if (Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(after)) after else "/$after"
-    } else trimmed
-    val isLocal = localLinkTarget.matches(trimmed) ||
+    val uriPath = fileUriPath(trimmed)
+    val path = uriPath ?: trimmed
+    // Codex can emit a Windows drive path with the leading slash used by file URIs.
+    val windowsDrive = windowsDriveLinkPath.matches(path)
+    val cleaned = if (windowsDrive) path.removePrefix("/") else path
+    val isLocal = windowsDrive || (uriPath != null && path.length > 1) || localLinkTarget.matches(path) ||
         (!cleaned.contains("://") && inlineFilePath(cleaned) != null)
     if (!isLocal) return null
     val hashMatch = hashLineSuffix.matchEntire(cleaned)

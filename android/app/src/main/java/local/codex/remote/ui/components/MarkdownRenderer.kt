@@ -228,12 +228,14 @@ private val genericFileNames = setOf(
     "readme.md", "skill.md", "mod.rs", "lib.rs", "__init__.py", "dockerfile",
 )
 
-private val localAbsolutePathPattern = Regex("^(?:[A-Za-z]:[\\\\/]|/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/).+")
+private val localAbsolutePathPattern = Regex("""^/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/.+""")
 
 internal fun looksLikeLongLocalPath(text: String): Boolean {
     val trimmed = text.trim()
     if (trimmed.length <= 26 || '\n' in trimmed) return false
-    return localAbsolutePathPattern.matches(trimmed) && (trimmed.count { it == '/' || it == '\\' } >= 2)
+    val path = fileUriPath(trimmed) ?: trimmed
+    return (windowsDriveLinkPath.matches(path) || localAbsolutePathPattern.matches(path)) &&
+        path.count { it == '/' || it == '\\' } >= 2
 }
 
 internal fun compactLocalPathLabel(raw: String, line: Int? = null): String {

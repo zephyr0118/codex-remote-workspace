@@ -71,6 +71,10 @@ function streamingBudgetChunks(count = 5_000) {
 const examples = new Map([
   ["preview-format-whitespace", { text: whitespace, intervalMs: 38 }],
   ["preview-format-rich", { text: rich, intervalMs: 30 }],
+  ["preview-format-windows-file-link", {
+    text: "可以使用下方的安装包。\n\n[本机已校验的 Windows 3.1.7 安装包](/C:/Users/QA/AppData/Local/CodexRemoteBuild/bridge-317/codex-remote-windows-v3.1.7.zip)\n\nFILE-LINK-QA-END",
+    intervalMs: 35,
+  }],
   ["preview-format-table", { text: table, intervalMs: 20 }],
   ["preview-format-reader", { chunks: reader.match(/.{1,240}/gsu) ?? [reader], intervalMs: 35 }],
   ["preview-format-reading-position", { chunks: readingPosition.match(/.{1,240}/gsu), intervalMs: 35 }],

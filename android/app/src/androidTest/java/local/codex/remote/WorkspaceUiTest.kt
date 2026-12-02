@@ -315,6 +315,26 @@ class WorkspaceUiTest {
         tap("关闭全屏代码")
     }
 
+    @Test fun desktopDriveLinkShowsOnlyItsLabelAndCopiesTheWindowsPath() = withRenderingFixture {
+        val label = "本机已校验的 Windows 3.1.7 安装包"
+        val path = "C:/Users/QA/AppData/Local/CodexRemoteBuild/bridge-317/codex-remote-windows-v3.1.7.zip"
+        sendFixture("preview-format-windows-file-link", "FILE-LINK-QA-END")
+        val link = awaitNode("简短的安装包链接") {
+            it.isVisibleToUser && it.text?.toString()?.trim() == label
+        }
+        capture("windows-drive-link")
+        tapNode(link)
+        await("完整本机路径")
+        await(path)
+        capture("windows-drive-link-details")
+        tap("复制路径")
+        await("已复制路径")
+        val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+        runner.runOnMainSync {
+            assertEquals(path, clipboard?.primaryClip?.getItemAt(0)?.text?.toString())
+        }
+    }
+
     @Test fun deterministicLargeTableReachesLastRow() = withRenderingFixture {
         sendFixture("preview-format-table", "TABLE-QA-END")
         scrollUntil("全屏查看表格", towardStart = true)
