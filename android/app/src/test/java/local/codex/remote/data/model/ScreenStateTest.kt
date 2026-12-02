@@ -143,18 +143,19 @@ class ScreenStateTest {
         assertFalse(history.canLoadEarlier)
     }
 
-    @Test fun `oversized item pages shrink before requesting deferred output`() = runTest {
+    @Test fun `oversized history pages shrink while keeping tool output deferred`() = runTest {
         val timeline = Timeline()
         val attempts = mutableListOf<Int>()
         val history = SessionHistory("chat", timeline, { it == "thread/items/list" }) { _, args ->
             attempts += args.getInt("limit")
-            val deferred = args.optJSONObject("deferOutput") ?: throw RemoteException("response too large")
+            val deferred = args.getJSONObject("deferOutput")
             assertTrue(deferred.getBoolean("commandExecution"))
             assertTrue(deferred.getBoolean("mcpToolCall"))
+            if (args.getInt("limit") > 1) throw RemoteException("response too large")
             page("", entry("resumed"))
         }
         history.refresh()
-        assertEquals(listOf(16, 4, 1, 1), attempts)
+        assertEquals(listOf(24, 6, 1), attempts)
         assertEquals("resumed", timeline.view().rows().single().id())
     }
 
