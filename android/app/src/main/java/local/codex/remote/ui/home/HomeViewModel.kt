@@ -48,15 +48,13 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var prefetchJob: Job? = null
     private var peerGeneration = repository.peerScope().generation
 
-    private val latestPreview = linkedMapOf<String, String>()
+    private val outputPreviews = HomeOutputPreviews()
 
-    private fun rememberPreview(threadId: String, preview: String) {
-        if (threadId.isEmpty() || preview.isBlank()) return
-        latestPreview.remove(threadId)
-        latestPreview[threadId] = preview
-        if (latestPreview.size > 1_000) latestPreview.remove(latestPreview.keys.first())
+    private fun showPreview(threadId: String, preview: String) {
         mutableState.update { state ->
-            state.copy(threads = state.threads.map { if (it.id == threadId) it.copy(preview = preview) else it })
+            state.copy(threads = state.threads.map {
+                if (it.id == threadId && it.preview != preview) it.copy(preview = preview) else it
+            })
         }
     }
 
@@ -93,7 +91,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 mutableState.update { state ->
                     val counts = state.pending.groupingBy { it.threadId }.eachCount()
                     val active = normalized.active.map { row ->
-                        val preview = latestPreview[row.id] ?: row.preview
+                        val preview = outputPreviews.preview(row)
                         val count = counts[row.id] ?: 0
                         if (preview == row.preview && count == row.pendingCount) row
                         else row.copy(preview = preview, pendingCount = count)
@@ -130,27 +128,15 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         }
         viewModelScope.launch {
             repository.events.collect { event ->
-                if (event !is ControlEvent) return@collect
                 if (event.origin != null && event.origin != repository.peerScope()) return@collect
+                if (peerGeneration != repository.peerScope().generation) return@collect
                 if (uiState.value.connection.profileId != repository.connection.value.profileId ||
                     event.epoch.isNotEmpty() && event.epoch != repository.synchronization.value.epoch) return@collect
-                val params = event.params()
-                val threadId = Json.string(params, "threadId")
-                if (event.method == "item/started" || event.method == "item/completed") {
-                    val item = params.optJSONObject("item")
-                    if (item != null) {
-                        val excerpt = when (Json.string(item, "type")) {
-                            "agentMessage" -> if (event.method == "item/completed") Json.string(item, "text") else ""
-                            "commandExecution" -> if (event.method == "item/started") Json.string(item, "command") else ""
-                            "userMessage" -> Json.rows(item.optJSONArray("content")).firstOrNull { Json.string(it, "type") == "text" }
-                                ?.let { Json.string(it, "text") }.orEmpty()
-                            else -> ""
-                        }
-                        rememberPreview(threadId, previewLine(excerpt))
-                    }
+                outputPreviews.observe(event)?.let { (threadId, preview) -> showPreview(threadId, preview) }
+                if (event is ControlEvent && (event.method == "thread/archived" || event.method == "thread/unarchived")) {
+                    val params = event.params()
+                    applyArchiveEvent(Json.string(params, "threadId"), params.optJSONObject("thread"), event.method == "thread/archived")
                 }
-                if (event.method == "thread/archived" || event.method == "thread/unarchived") applyArchiveEvent(threadId,
-                    params.optJSONObject("thread"), event.method == "thread/archived")
             }
         }
     }
@@ -163,7 +149,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             sidebar = null
             catalogSnapshot = null
             fetchedArchive = null
-            latestPreview.clear()
+            outputPreviews.clear()
             archiveCursor = ""
             archiveJob?.cancel()
             refreshJob?.cancel()
@@ -263,7 +249,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 sidebar = current
                 mutableState.update { state ->
                     val counts = state.pending.groupingBy { it.threadId }.eachCount()
-                    state.copy(threads = normalized.active.map { it.copy(preview = latestPreview[it.id] ?: it.preview,
+                    state.copy(threads = normalized.active.map { it.copy(preview = outputPreviews.preview(it),
                         pendingCount = counts[it.id] ?: 0) }, desktopFolders = normalized.folders,
                         projects = normalized.projects, verifiedCatalog = true, warning = current.warning())
                 }
