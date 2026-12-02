@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { relative } from "node:path";
-import { attachmentUploadLimits, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
+import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
 import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
@@ -25,7 +25,7 @@ const localReads = new Set(["remote/status", "remote/sync", "remote/operation/st
 const readOnly = new Set([
   ...localReads, "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
-  "thread/timeline/list", "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
+  "thread/timeline/list", conversationHistory, "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
   "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
 ]);
 

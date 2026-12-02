@@ -754,30 +754,10 @@ class WorkspaceUiTest {
                 }
                 fun resultRow(node: AccessibilityNodeInfo): Boolean =
                     node.isVisibleToUser && !node.isEditable && matches(node, "合成历史回复 QA-HISTORY-$index", false)
-                var result = if (checkReadingPosition) {
-                    awaitNode("已有匹配或需加载历史", freshTree = true) {
-                        resultRow(it) || matches(it, "已载入的消息中无匹配", true)
-                    }.takeIf(::resultRow)
-                } else {
-                    await("已载入的消息中无匹配")
-                    null
-                }
-                for (batch in 1..3) {
-                    if (result != null) break
-                    val started = SystemClock.elapsedRealtime()
-                    tap("查找更早")
-                    try {
-                        result = awaitNode("较早回复", timeoutMs = 5_000L, freshTree = true, match = ::resultRow)
-                        android.util.Log.i("CodexHistoryQa",
-                            "history-$index-batches=$batch final-batch-to-result-ms=${SystemClock.elapsedRealtime() - started}")
-                        break
-                    } catch (failure: AssertionError) {
-                        if (batch == 3 || findNow("查找更早")?.isEnabled != true) throw failure
-                    }
-                }
+                val result = awaitNode("自动同步的较早回复", timeoutMs = 30_000L, freshTree = true, match = ::resultRow)
                 await("找到 1 条消息")
                 capture("history-search-result")
-                tapNode(checkNotNull(result))
+                tapNode(result)
                 await("会话操作")
                 fun visibleReply(label: String): AccessibilityNodeInfo {
                     return awaitNode(label, timeoutMs = 8_000L, freshTree = true) {

@@ -200,18 +200,19 @@ class ChatPresentationTest {
         timeline.accept("item/completed", item("visible-user", "userMessage", "content",
             JSONArray().put(Json.of("type", "text", "text", "开发计划"))))
         timeline.accept("item/completed", item("reason", "reasoning", "summary", JSONArray().put("分析已完成")))
-        timeline.accept("item/completed", item("first", "agentMessage", "text", "普通进度"))
+        timeline.accept("item/completed", item("first", "agentMessage", "text", "普通进度", "phase", "commentary"))
         timeline.accept("item/completed", item("run", "commandExecution", "exitCode", 3, "command", "npm test"))
-        timeline.accept("item/completed", item("last", "agentMessage", "text", "最终说明"))
+        timeline.accept("item/completed", item("last", "agentMessage", "text", "最终说明", "phase", "final_answer"))
+        timeline.accept("item/completed", item("after", "agentMessage", "text", "后到的进度", "phase", "partial_answer"))
         val activeEntries = conversationEntries(timeline.view().rows(), activeTurn = "turn-one")
-        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/first", "message/last"), activeEntries.map { it.key })
+        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), activeEntries.map { it.key })
 
         val settledEntries = conversationEntries(timeline.view().rows())
         assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), settledEntries.map { it.key })
         val group = settledEntries[1] as ConversationEntry.Group
-        assertEquals(listOf("reason", "first", "run"), group.rows.map { it.id() })
-        assertEquals(3, group.rows.last().exitCode())
-        assertEquals("思考摘要 · 执行 1 条命令", activitySummary(group.rows))
+        assertEquals(listOf("first", "after"), group.rows.map { it.id() })
+        assertEquals("过程消息（2）", activitySummary(group.rows))
+        assertEquals(3, timeline.renderedItem("run").exitCode())
     }
 
     @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
@@ -242,7 +243,7 @@ class ChatPresentationTest {
         assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
     }
 
-    @Test fun `new reply and command output are present before the turn completes`() {
+    @Test fun `running commands stay available in activity while the reply streams in conversation`() {
         val timeline = Timeline()
         val entries = ConversationEntryProjector()
         val list = ConversationListProjector()
@@ -262,10 +263,9 @@ class ChatPresentationTest {
         val initial = project(prepared)
         assertTrue(timeline.acceptDelta("item/agentMessage/delta", "running", "reply", more, 0))
         val intermediate = project(prepared)
-        val activity = intermediate.filterIsInstance<ConversationListItem.Original>().map { it.entry }
-            .filterIsInstance<ConversationEntry.Group>().single()
         assertEquals("running", timeline.activeTurn())
-        assertEquals("执行中收到的输出", activity.rows.single().text())
+        assertTrue(intermediate.filterIsInstance<ConversationListItem.Original>().none { it.entry is ConversationEntry.Group })
+        assertEquals("执行中收到的输出", timeline.renderedItem("command").text())
         assertSame(initial.filterIsInstance<ConversationListItem.ReplyContent>().single().value,
             intermediate.filterIsInstance<ConversationListItem.ReplyContent>().single().value)
         val tail = intermediate.filterIsInstance<ConversationListItem.StreamingTail>().single()

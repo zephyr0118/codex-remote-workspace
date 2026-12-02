@@ -37,8 +37,9 @@ public final class EncryptedCache {
     private static final String ALIAS = "codex-remote-cache-key-v1";
     private static final String AES = "AES/GCM/NoPadding";
     private static final int MAX_RECORD_BYTES = 2_000_000;
-    private static final int MAX_CHAT_BYTES = 10_000_000;
-    private static final int MAX_CHATS = 12;
+    private static final int MAX_CHAT_RECORD_BYTES = 7_000_000;
+    private static final int MAX_CHAT_BYTES = 96_000_000;
+    private static final int MAX_CHATS = 256;
     private static final int NONCE_BYTES = 12;
     private static final int TAG_BYTES = 16;
     private static final int VERSION = 1;
@@ -144,6 +145,37 @@ public final class EncryptedCache {
         });
     }
 
+    public <T> void readForPrefetch(String record, Function<JSONObject, T> decode, BiConsumer<T, Long> ready) {
+        AtomicFile entry = entry(record);
+        if (entry == null || !enabled.get()) {
+            MAIN.post(() -> ready.accept(null, -1L));
+            return;
+        }
+        IO.execute(() -> {
+            JSONObject stored = enabled.get() ? decrypt(entry, record) : null;
+            long modified = entry.getBaseFile().lastModified();
+            T decoded = null;
+            if (stored != null) {
+                try { decoded = decode.apply(stored); }
+                catch (RuntimeException malformed) { /* The history can be rebuilt from the desktop. */ }
+            }
+            T value = decoded;
+            MAIN.post(() -> ready.accept(enabled.get() ? value : null, enabled.get() ? modified : -1L));
+        });
+    }
+
+    public void writePrefetchedChat(String record, long previousModified, Supplier<JSONObject> snapshot) {
+        AtomicFile entry = entry(record);
+        if (entry == null || !record.startsWith("chat-") || previousModified < 0) return;
+        IO.execute(() -> {
+            // Foreground reads and writes take priority over an older background snapshot.
+            if (!enabled.get() || entry.getBaseFile().lastModified() != previousModified) return;
+            try {
+                if (encrypt(entry, record, snapshot.get())) pruneChats();
+            } catch (RuntimeException unavailable) { /* Prefetch is opportunistic. */ }
+        });
+    }
+
     public void remove(String record) {
         AtomicFile entry = entry(record);
         if (entry != null && enabled.get()) IO.execute(entry::delete);
@@ -176,7 +208,7 @@ public final class EncryptedCache {
             byte[] buffer = new byte[16_384];
             int length;
             while ((length = start.read(buffer)) >= 0) {
-                if (storage.size() + length > MAX_RECORD_BYTES + NONCE_BYTES + TAG_BYTES + 1) return null;
+                if (storage.size() + length > maxRecordBytes(record) + NONCE_BYTES + TAG_BYTES + 1) return null;
                 storage.write(buffer, 0, length);
             }
             byte[] bytes = storage.toByteArray();
@@ -195,7 +227,7 @@ public final class EncryptedCache {
         FileOutputStream stage = null;
         try {
             byte[] plain = value.toString().getBytes(StandardCharsets.UTF_8);
-            if (plain.length == 0 || plain.length > MAX_RECORD_BYTES) return false;
+            if (plain.length == 0 || plain.length > maxRecordBytes(record)) return false;
             Cipher cipher = Cipher.getInstance(AES);
             cipher.init(Cipher.ENCRYPT_MODE, localKey());
             byte[] nonce = cipher.getIV();
@@ -217,6 +249,10 @@ public final class EncryptedCache {
 
     private byte[] aad(String record) {
         return (ROOT + "/" + partition + "/" + record).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static int maxRecordBytes(String record) {
+        return record.startsWith("chat-") ? MAX_CHAT_RECORD_BYTES : MAX_RECORD_BYTES;
     }
 
     private void pruneChats() {

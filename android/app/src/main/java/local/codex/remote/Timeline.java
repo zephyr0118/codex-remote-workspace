@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.util.AbstractList;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -25,6 +26,8 @@ public final class Timeline {
     private static final int CACHE_ROWS = 200;
     private static final int CACHE_TOTAL_CHARS = 152_000;
     private static final int CACHE_ITEM_CHARS = 30_000;
+    private static final int CONVERSATION_CACHE_ROWS = 4_000;
+    private static final int CONVERSATION_CACHE_CHARS = 900_000;
     private static final int RETAINED_IMAGE_CHARS = 6_000_000;
     private static final String ATTACHMENT_PREFIX = "手机发送的附件（本地路径）：";
     private static final Pattern ATTACHMENT_BASENAME = Pattern.compile(
@@ -39,6 +42,7 @@ public final class Timeline {
         String title;
         String detail = "";
         String status = "";
+        String phase = "";
         boolean outputDeferred;
         boolean nativeSeen;
         boolean deltaOnly;
@@ -99,7 +103,7 @@ public final class Timeline {
                 rendered = new RenderRow(id, turn, type, title, display, detail, status, settled,
                     outputDeferred, clipped, nativeSeen, startedAtMs, changed, questions, questionReplies,
                     ConversationQuestions.isQuestionFallback(text, questions),
-                    body == null || !questionReplies.isEmpty() ? display : body, exitCode, fileChanges, media);
+                    body == null || !questionReplies.isEmpty() ? display : body, exitCode, fileChanges, media, phase);
             }
             return rendered;
         }
@@ -126,7 +130,7 @@ public final class Timeline {
                             boolean settled, boolean outputDeferred, boolean clipped, boolean fromHistory, long startedAtMs,
                             long revision, List<ConversationQuestions.Question> questions,
                             List<ConversationQuestions.Reply> questionReplies, boolean questionFallback, String bodyText,
-                            Integer exitCode, List<FilePatch> fileChanges, List<MessageMedia> media) {}
+                            Integer exitCode, List<FilePatch> fileChanges, List<MessageMedia> media, String phase) {}
 
     public record FilePatch(String path, String diff) {}
 
@@ -249,7 +253,7 @@ public final class Timeline {
     private record SavedItem(String id, String turn, String type, String title, String text, String detail,
                              String status, boolean deferred, boolean seen, boolean deltaOnly, boolean settled,
                              boolean clipped, long startedAt, List<ConversationQuestions.Question> questions,
-                             List<Integer> bridgeAttachmentOffsets) {
+                             List<Integer> bridgeAttachmentOffsets, String phase) {
         static SavedItem read(JSONObject row, String id, String type) {
             JSONArray offsets = row.optJSONArray("bridgeAttachmentOffsets");
             List<Integer> positions = null;
@@ -262,7 +266,7 @@ public final class Timeline {
                 Json.string(row, "text"), Json.string(row, "detail"), Json.string(row, "status"),
                 row.optBoolean("deferred"), row.optBoolean("seen"), row.optBoolean("deltaOnly"),
                 row.optBoolean("settled"), row.optBoolean("clipped"), row.optLong("startedAt"),
-                ConversationQuestions.read(row.optJSONArray("questions")), positions);
+                ConversationQuestions.read(row.optJSONArray("questions")), positions, Json.string(row, "phase"));
         }
 
         long retainedCharacters() {
@@ -283,6 +287,7 @@ public final class Timeline {
             item.questions = questions;
             item.detail = detail;
             item.status = status;
+            item.phase = phase;
             if (type.equals("commandExecution")) item.exitCode = cachedExitCode(status);
             item.outputDeferred = deferred;
             item.nativeSeen = seen;
@@ -296,7 +301,7 @@ public final class Timeline {
         JSONObject json() {
             return Json.of("id", id, "turn", turn, "type", type, "title", title, "text", text, "detail", detail,
                 "status", status, "deferred", deferred, "seen", seen, "deltaOnly", deltaOnly,
-                "settled", settled, "clipped", clipped, "startedAt", startedAt,
+                "settled", settled, "clipped", clipped, "startedAt", startedAt, "phase", phase.isEmpty() ? null : phase,
                 "questions", questions.isEmpty() ? null : ConversationQuestions.toJson(questions),
                 "bridgeAttachmentOffsets", bridgeAttachmentOffsets == null ? null : new JSONArray(bridgeAttachmentOffsets));
         }
@@ -319,7 +324,7 @@ public final class Timeline {
             for (JSONObject row : Json.rows(cache.optJSONArray("rows"))) {
                 String id = Json.string(row, "id");
                 String type = Json.string(row, "type");
-                if (id.isEmpty() || type.isEmpty() || saved.size() >= CACHE_ROWS) continue;
+                if (id.isEmpty() || type.isEmpty() || saved.size() >= CONVERSATION_CACHE_ROWS) continue;
                 saved.put(id, SavedItem.read(row, id, type));
             }
             return new Snapshot(new ArrayList<>(saved.values()), Json.string(cache, "activeTurn"),
@@ -342,18 +347,41 @@ public final class Timeline {
             return false;
         }
 
+        public Snapshot conversationOnly() {
+            List<SavedItem> text = new ArrayList<>();
+            for (SavedItem item : items) if (item.type.equals("userMessage") || item.type.equals("agentMessage")) text.add(item);
+            return new Snapshot(text, activeTurn, latestTurn, latestStatus, "", totalTokens, latestRequestTokens, contextWindow, trimmed);
+        }
+
     }
 
     public Snapshot snapshot() {
-        List<Item> recent = new ArrayList<>(Math.min(items.size(), CACHE_ROWS));
-        var rows = items.values().iterator();
-        for (int skip = items.size() - CACHE_ROWS; skip > 0; skip--) rows.next();
-        while (rows.hasNext()) recent.add(rows.next());
+        return snapshot(false);
+    }
+
+    public Snapshot conversationSnapshot() {
+        return snapshot(true);
+    }
+
+    private Snapshot snapshot(boolean conversationOnly) {
+        int rowLimit = conversationOnly ? CONVERSATION_CACHE_ROWS : CACHE_ROWS;
+        int budget = conversationOnly ? CONVERSATION_CACHE_CHARS : CACHE_TOTAL_CHARS;
+        var recent = new ArrayDeque<Item>(Math.min(items.size(), rowLimit));
+        int eligible = 0;
+        for (Item item : items.values()) {
+            if (conversationOnly && !item.chat()) continue;
+            eligible++;
+            if (recent.size() == rowLimit) recent.removeFirst();
+            recent.addLast(item);
+        }
         List<SavedItem> saved = new ArrayList<>(recent.size());
-        int budget = CACHE_TOTAL_CHARS;
-        for (int i = recent.size() - 1; i >= 0 && budget > 256; i--) {
-            Item item = recent.get(i);
-            int keep = Math.min(item.text.length(), Math.min(CACHE_ITEM_CHARS, budget));
+        for (var rows = recent.descendingIterator(); rows.hasNext() && budget > 256;) {
+            Item item = rows.next();
+            int keep = Math.min(item.text.length(), Math.min(conversationOnly ? MAX_TEXT : CACHE_ITEM_CHARS, budget));
+            // Keep whole conversation messages; a trimmed cache resumes from the desktop.
+            if (conversationOnly && keep < item.text.length()) {
+                break;
+            }
             int questionChars = 0;
             for (ConversationQuestions.Question question : item.questions) {
                 questionChars += question.title().length() + 64;
@@ -363,12 +391,12 @@ public final class Timeline {
             saved.add(new SavedItem(item.id, item.turn, item.type, item.title, item.text.substring(0, keep),
                 truncate(item.detail, 768), item.status, item.outputDeferred, item.nativeSeen, item.deltaOnly,
                 item.settled, item.clipped || keep < item.text.length(), item.startedAtMs, questions,
-                item.bridgeAttachmentOffsets));
+                item.bridgeAttachmentOffsets, item.phase));
             budget -= keep + Math.min(item.detail.length(), 768) + 180 + (questions.isEmpty() ? 0 : questionChars);
         }
         Collections.reverse(saved);
-        return new Snapshot(saved, activeTurn, latestTurn, latestStatus, truncate(diff, 16_000),
-            totalTokens, latestRequestTokens, contextWindow, saved.size() < items.size());
+        return new Snapshot(saved, activeTurn, latestTurn, latestStatus, conversationOnly ? "" : truncate(diff, 16_000),
+            totalTokens, latestRequestTokens, contextWindow, saved.size() < eligible);
     }
 
     public void restore(JSONObject cache) {
@@ -526,6 +554,7 @@ public final class Timeline {
     private static boolean equalItem(Item left, Item right) {
         return left == right || (left != null && right.title.equals(left.title) && right.type.equals(left.type)
             && right.turn.equals(left.turn) && right.detail.equals(left.detail) && right.status.equals(left.status)
+            && right.phase.equals(left.phase)
             && right.settled == left.settled && right.nativeSeen == left.nativeSeen && right.startedAtMs == left.startedAtMs
             && right.outputDeferred == left.outputDeferred && right.clipped == left.clipped
             && right.questions.equals(left.questions) && right.fileChanges.equals(left.fileChanges)
@@ -565,6 +594,7 @@ public final class Timeline {
             if (!current.status.isEmpty()) fetched.status = current.status;
         }
         fetched.changed = current.changed;
+        if (fetched.phase.isEmpty()) fetched.phase = current.phase;
         if (fetched.startedAtMs == 0) fetched.startedAtMs = current.startedAtMs;
         fetched.summarizedPart = current.summarizedPart;
         inheritMedia(fetched, current);
@@ -774,6 +804,7 @@ public final class Timeline {
                 collectUserPresentation(item, content);
             }
             case "agentMessage" -> {
+                item.phase = Json.string(raw, "phase");
                 item.put(Json.string(raw, "text"));
                 if (Json.string(raw, "delivery").equals("async") && ConversationQuestions.isAsyncItem(id)) {
                     item.questions = ConversationQuestions.read(raw.optJSONArray("questions"));

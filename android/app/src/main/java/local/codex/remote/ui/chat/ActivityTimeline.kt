@@ -108,6 +108,7 @@ fun ChatActivityList(
 }
 
 internal fun activitySummary(rows: List<Timeline.RenderRow>): String {
+    if (rows.isNotEmpty() && rows.all { it.type() == "agentMessage" }) return "过程消息（${rows.size}）"
     val commands = rows.count { it.type() == "commandExecution" }
     val files = rows.filter { it.type() == "fileChange" }
     val fileCount = files.flatMap { it.fileChanges() }.map { it.path() }.filter { it.isNotEmpty() }.distinct().size
@@ -335,9 +336,9 @@ internal fun EarlierMessages(history: HistoryUiState, actions: ChatMessageAction
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
         }
         history.canLoadEarlier -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            TextButton(onClick = actions.onLoadEarlier, enabled = !history.loading) {
-                Text(if (history.loading) "正在读取…" else if (history.hasGap) "补齐会话记录" else "查看更早消息")
-            }
+            Text(if (history.loading) "正在同步历史消息…" else "连接后自动补齐历史消息",
+                modifier = Modifier.padding(vertical = CodexSpacing.small),
+                style = CodexTypography.captionMeta, color = colors.textSecondary)
         }
     }
 }

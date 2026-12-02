@@ -112,4 +112,37 @@ class SessionMediaAndCacheTest {
             assertEquals(77L, reopened.view().totalTokens())
         }
     }
+
+    @Test fun textHistoryAutomaticallyCrossesEmptyPagesAndRestoresWholeReplies() = runBlocking {
+        val timeline = Timeline()
+        val calls = mutableListOf<String>()
+        val full = "完整回复".repeat(9_000)
+        fun reply(id: String, text: String, phase: String = "final_answer") =
+            Json.of("turnId", "turn", "completedAtMs", 1, "item",
+                Json.of("id", id, "type", "agentMessage", "text", text, "phase", phase))
+        val methods = setOf("thread/items/list", SessionHistory.CONVERSATION)
+        val history = SessionHistory("thread", timeline, methods::contains) { method, args ->
+            assertEquals(SessionHistory.CONVERSATION, method)
+            val cursor = Json.string(args, "cursor")
+            calls += cursor
+            when (cursor) {
+                "" -> Json.of("data", JSONArray().put(reply("last", full)), "nextCursor", "tools", "backwardsCursor", "tail")
+                "tools" -> Json.of("data", JSONArray().put(Json.of("turnId", "turn", "item",
+                    Json.of("type", "commandExecution", "id", "tool", "command", "fixture-command"))), "nextCursor", "older")
+                "older" -> Json.of("data", JSONArray().put(reply("previous", "过程文字", "commentary")))
+                else -> error("Unexpected cursor: $cursor")
+            }
+        }
+        history.refresh()
+        history.loadAllEarlier()
+        val snapshot = timeline.conversationSnapshot()
+        val checkpoint = history.checkpoint(snapshot)
+        assertEquals(listOf("", "tools", "older"), calls)
+        assertTrue(checkpoint.optBoolean("reachedStart"))
+        assertFalse(history.canLoadEarlier)
+        val restored = Timeline().apply { restore(snapshot.json()) }
+        assertEquals(listOf("previous", "last"), restored.view().rows().map { it.id() })
+        assertEquals("commentary", restored.renderedItem("previous").phase())
+        assertEquals(full, restored.renderedItem("last").text())
+    }
 }

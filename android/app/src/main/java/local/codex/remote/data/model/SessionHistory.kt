@@ -1,5 +1,6 @@
 package local.codex.remote.data.model
 
+import kotlinx.coroutines.yield
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.remote.RemoteException
@@ -21,6 +22,8 @@ internal class SessionHistory(
     private var latestStartedAt = 0L
     private var legacy = false
     private var needOlder = false
+    private var reachedStart = false
+    private var deferSupported = true
 
     val canLoadEarlier: Boolean get() = older != null || gap != null || needOlder
     val hasGap: Boolean get() = gap != null
@@ -32,6 +35,7 @@ internal class SessionHistory(
         latestStartedAt = 0
         legacy = false
         needOlder = false
+        reachedStart = false
     }
 
     fun restoreCheckpoint(record: JSONObject) {
@@ -51,6 +55,7 @@ internal class SessionHistory(
         forward = if (needOlder) "" else Json.string(record, "forwardCursor")
         latestStartedAt = record.optLong("latestStartedAt")
         legacy = record.optBoolean("legacyHistory")
+        reachedStart = !needOlder && record.optBoolean("reachedStart")
     }
 
     fun checkpoint(snapshot: Timeline.Snapshot): JSONObject {
@@ -64,7 +69,8 @@ internal class SessionHistory(
             "olderCursor", prior?.token.orEmpty(), "olderAnchor", prior?.anchor.orEmpty(),
             "gapCursor", missing?.token.orEmpty(), "gapAnchor", missing?.anchor.orEmpty(),
             "forwardCursor", if (reload) "" else forward, "savedMarker", "", "latestStartedAt", latestStartedAt,
-            "needOlderCursor", reload)
+            "needOlderCursor", reload, "reachedStart", reachedStart && !reload,
+            "schemaVersion", CACHE_SCHEMA_VERSION)
     }
 
     suspend fun refresh() {
@@ -95,19 +101,37 @@ internal class SessionHistory(
     suspend fun loadEarlier() {
         if (needOlder) {
             needOlder = false
-            try { refresh() }
+            try {
+                if (legacy || !supports(ITEMS)) loadLegacy(null)
+                else loadDescending(null, catchUp = false)
+            }
             catch (failure: Exception) { needOlder = true; throw failure }
+            return
         }
         val missing = gap
         if (missing != null) loadDescending(missing, catchUp = true)
         else older?.let { if (legacy || !supports(ITEMS)) loadLegacy(it) else loadDescending(it, catchUp = false) }
     }
 
+    suspend fun loadAllEarlier(onBatch: () -> Unit = {}) {
+        val visited = hashSetOf<String>()
+        var batches = 0
+        while (canLoadEarlier) {
+            val cursor = (gap ?: older)?.token
+            if (!needOlder && cursor != null && !visited.add(cursor)) {
+                throw RemoteException("历史游标重复，请刷新原会话。")
+            }
+            loadEarlier()
+            if (++batches % 3 == 0 || !canLoadEarlier) onBatch()
+            yield()
+        }
+    }
+
     private suspend fun synchronizeLatest() {
         if (!supports(TURNS)) return
         var revision = timeline.revision()
         val response = call(TURNS, Json.of("threadId", threadId, "limit", 1, "itemsView", "notLoaded", "sortDirection", "desc"))
-        val latest = rows(response).firstOrNull()
+        val latest = Json.rows(response.optJSONArray("data")).firstOrNull()
         if (latest == null) {
             if (response.optJSONArray("data") != null && timeline.revision() == revision && timeline.hasNativeItems()) {
                 timeline.clear()
@@ -173,7 +197,8 @@ internal class SessionHistory(
             val anchor = batch.oldest().ifEmpty { cursor?.anchor.orEmpty() }
             val next = nextToken.takeIf { it.isNotEmpty() }?.let { Cursor(it, anchor) }
             if (start == null && pass == 0) forward = Json.string(response, "backwardsCursor")
-            if (!catchUp || (older == null && batch.overlap()) || (!batch.overlap() && next == null)) older = next
+            if (!catchUp || (older == null && !reachedStart && batch.overlap()) || next == null) older = next
+            if (next == null) reachedStart = true
             if (!catchUp) {
                 if (next == null || chatMessagesLoaded >= 1) return
                 cursor = next
@@ -196,11 +221,11 @@ internal class SessionHistory(
             try {
                 val response = call(TURNS, args)
                 val entries = mutableListOf<JSONObject>()
-                for (turn in rows(response)) {
+                for (turn in Json.rows(response.optJSONArray("data"))) {
                     val id = Json.string(turn, "id")
                     if (view == "full") {
                         val completed = Json.string(turn, "status") != "inProgress"
-                        Json.rows(turn.optJSONArray("items")).asReversed().forEach { item ->
+                        Json.rows(turn.optJSONArray("items")).asReversed().filter(::conversationItem).forEach { item ->
                             entries += Json.of("turnId", id, "item", item, "completedAtMs", if (completed) 0 else null)
                         }
                     } else {
@@ -217,6 +242,7 @@ internal class SessionHistory(
                 }.orEmpty()
                 val batch = timeline.mergeEntries(entries, effectiveAnchor, revision)
                 older = response.nextAfter(token).takeIf { it.isNotEmpty() }?.let { Cursor(it, batch.oldest()) }
+                reachedStart = older == null
                 return
             } catch (failure: RemoteException) {
                 when {
@@ -229,23 +255,26 @@ internal class SessionHistory(
         }
     }
 
-    private suspend fun itemPage(cursor: String, direction: String, initialLimit: Int = 16, turn: String = ""): JSONObject {
+    private suspend fun itemPage(cursor: String, direction: String,
+        initialLimit: Int = if (supports(CONVERSATION)) 80 else 24, turn: String = ""): JSONObject {
         var limit = initialLimit
-        // Headers-only memory-saving mode for older historical pages: defer heavy command/tool outputs until tapped.
-        var defer = direction == "desc" && cursor.isNotEmpty()
+        var defer = deferSupported
+        val method = if (supports(CONVERSATION)) CONVERSATION else ITEMS
         while (true) {
             val args = Json.of("threadId", threadId, "sortDirection", direction, "limit", limit)
             if (cursor.isNotEmpty()) args.put("cursor", cursor)
             if (turn.isNotEmpty()) args.put("turnId", turn)
             if (defer) args.put("deferOutput", Json.of("commandExecution", true, "mcpToolCall", true))
-            try { return call(ITEMS, args) }
+            try { return call(method, args) }
             catch (failure: RemoteException) {
                 val msg = failure.message.orEmpty()
                 when {
-                    defer && (msg.contains("deferOutput", ignoreCase = true) || msg.contains("unknown field", ignoreCase = true)) -> defer = false
+                    defer && (msg.contains("deferOutput", ignoreCase = true) || msg.contains("unknown field", ignoreCase = true)) -> {
+                        deferSupported = false
+                        defer = false
+                    }
                     !failure.tooLarge() -> throw failure
                     limit > 1 -> limit = (limit / 4).coerceAtLeast(1)
-                    !defer -> defer = true
                     else -> throw failure
                 }
             }
@@ -259,7 +288,7 @@ internal class SessionHistory(
         try {
             val revision = timeline.revision()
             val response = call("thread/items/read", Json.of("threadId", threadId, "turnId", turn, "itemIds", JSONArray(unfinished)))
-            timeline.mergeUpdates(rows(response), revision)
+            timeline.mergeUpdates(Json.rows(response.optJSONArray("data")), revision)
         } catch (_: RemoteException) { /* Later stream events can settle these items. */ }
     }
 
@@ -283,44 +312,14 @@ internal class SessionHistory(
     }
 
     private fun rows(response: JSONObject): List<JSONObject> = Json.rows(response.optJSONArray("data"))
+        .filter { conversationItem(it.optJSONObject("item")) }
+    private fun conversationItem(item: JSONObject?): Boolean =
+        Json.string(item, "type").let { it == "userMessage" || it == "agentMessage" }
 
     companion object {
         private const val ITEMS = "thread/items/list"
         private const val TURNS = "thread/turns/list"
-        const val CACHE_SCHEMA_VERSION = 2
-
-        /** Single invariant-enforcing snapshot builder for prefetched thread caches. */
-        fun buildPrefetchRecord(
-            threadId: String,
-            title: String,
-            epoch: String,
-            response: JSONObject,
-            timeline: Timeline,
-            mergedOldest: String,
-        ): CachedThreadHistory {
-            val olderCursor = Json.string(response, "nextCursor")
-            val olderAnchor = if (olderCursor.isNotEmpty()) {
-                mergedOldest.ifEmpty { timeline.view().rows().firstOrNull()?.id().orEmpty() }
-            } else ""
-            val header = Json.of(
-                "version", 1,
-                "schemaVersion", CACHE_SCHEMA_VERSION,
-                "threadId", threadId,
-                "title", title,
-                "seenEpoch", epoch,
-                "seenSequence", 0,
-                "nativeHistory", true,
-                "legacyHistory", false,
-                "olderCursor", olderCursor,
-                "olderAnchor", olderAnchor,
-                "gapCursor", "",
-                "gapAnchor", "",
-                "forwardCursor", Json.string(response, "backwardsCursor"),
-                "savedMarker", "",
-                "latestStartedAt", 0,
-                "needOlderCursor", false,
-            )
-            return CachedThreadHistory(header, timeline.snapshot())
-        }
+        const val CONVERSATION = "remote/history/conversation"
+        const val CACHE_SCHEMA_VERSION = 3
     }
 }

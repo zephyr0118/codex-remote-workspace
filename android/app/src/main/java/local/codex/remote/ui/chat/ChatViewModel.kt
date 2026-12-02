@@ -95,7 +95,10 @@ class ChatViewModel(
 ) : ViewModel() {
     private val ownerPeer = repository.peerScope()
     private val timeline = Timeline()
-    private val history = SessionHistory(threadId, timeline, ::supports, repository::call)
+    private var historyScope = ownerPeer
+    private val history = SessionHistory(threadId, timeline, ::supports) { method, args ->
+        repository.readForPeer(historyScope, method, args)
+    }
     private val attachmentReader = attachmentContext?.applicationContext?.let(::SessionAttachments)
     private val main by lazy { Handler(Looper.getMainLooper()) }
     private val prepared = mutableListOf<PreparedAttachment>()
@@ -339,7 +342,7 @@ class ChatViewModel(
 
     fun refresh() { loadHistory(earlier = false) }
     fun loadEarlier() { loadHistory(earlier = true) }
-    fun loadEarlierForSearch() { loadHistory(earlier = true, batches = 4) }
+    fun loadEarlierForSearch() = loadEarlier()
 
     fun refreshAfterRevert() {
         resetTimeline()
@@ -363,7 +366,10 @@ class ChatViewModel(
         cacheReady = true
         val record = cached?.header()
         if (cached != null && record != null && record.optInt("version") == 1 && Json.string(record, "threadId") == threadId) {
-            timeline.restore(cached.snapshot)
+            timeline.restore(cached.snapshot.conversationOnly())
+            if (record.optInt("schemaVersion") < SessionHistory.CACHE_SCHEMA_VERSION) {
+                record.put("needOlderCursor", true)
+            }
             history.restoreCheckpoint(record)
             val savedEpoch = Json.string(record, "seenEpoch")
             val bridgeEpoch = repository.synchronization.value.epoch
@@ -389,7 +395,7 @@ class ChatViewModel(
     }
 
     private fun captureHistoryCache(): CachedThreadHistory {
-        val snapshot = timeline.snapshot()
+        val snapshot = timeline.conversationSnapshot()
         val header = history.checkpoint(snapshot)
             .put("version", 1)
             .put("threadId", threadId)
@@ -559,7 +565,7 @@ class ChatViewModel(
         }
     }
 
-    private fun loadHistory(earlier: Boolean, batches: Int = 1) {
+    private fun loadHistory(earlier: Boolean) {
         val requestScope = repository.peerScope()
         if (closed || !ownsPeer(requestScope) || !cacheReady ||
             !repository.synchronization.value.ready || earlier && !history.canLoadEarlier) return
@@ -568,19 +574,23 @@ class ChatViewModel(
             return
         }
         val requestGeneration = generation
+        historyScope = requestScope
         historyJob = viewModelScope.launch {
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
-                repeat(batches) {
-                    if (earlier && !history.canLoadEarlier) return@repeat
-                    if (earlier) history.loadEarlier() else history.refresh()
+                if (!earlier) {
+                    history.refresh()
                     if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
-                    if (!earlier) {
-                        verifiedHistoryScope = requestScope
-                        mutableState.update { it.copy(ready = true) }
-                    }
+                    verifiedHistoryScope = requestScope
+                    mutableState.update { it.copy(ready = true) }
                     publishTimeline(loaded = true)
                 }
+                history.loadAllEarlier {
+                    if (repository.peerScope() == requestScope && repository.synchronization.value.ready) {
+                        publishTimeline(loaded = true)
+                    }
+                }
+                if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
                 snapshotToMemoryCache(requestScope)
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }

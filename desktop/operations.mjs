@@ -427,6 +427,7 @@ const deferOutput = (value) => object(value) && Object.keys(value).every((key) =
   ["commandExecution", "mcpToolCall"].includes(key) && bool(value[key]));
 const itemCursor = (value) => value === null || list.cursor(value) || (object(value) && value.type === "item" &&
   itemId(value.itemId) && Object.keys(value).every((key) => key === "type" || key === "itemId"));
+const itemList = [{ ...turn, ...list, cursor: itemCursor, sortDirection: direction, deferOutput }, ["threadId"]];
 const standard = new Map(Object.entries({
   "project/list": [{ ...list, sortDirection: direction, sortKey: either("position", "recencyAt") }],
   "project/read": [{ projectId: itemId }, ["projectId"]],
@@ -438,7 +439,7 @@ const standard = new Map(Object.entries({
   "thread/search": [{ ...list, archived: bool, searchTerm: bounded(500), sortDirection: direction, sortKey: either("created_at", "updated_at", "recency_at") }, ["searchTerm"]],
   "thread/read": [thread, ["threadId"]],
   "thread/turns/list": [{ ...thread, ...list, sortDirection: direction, itemsView: either("full", "summary", "notLoaded") }, ["threadId"]],
-  "thread/items/list": [{ ...turn, ...list, cursor: itemCursor, sortDirection: direction, deferOutput }, ["threadId"]],
+  "thread/items/list": itemList,
   "thread/items/read": [{ ...turn, itemIds: items(itemId, 30) }, ["threadId", "turnId", "itemIds"]],
   "thread/timeline/list": [{ ...thread, ...list }, ["threadId"]],
   "thread/resume": [thread, ["threadId"]],
@@ -462,7 +463,8 @@ const standard = new Map(Object.entries({
   "turn/interrupt": [turn, ["threadId", "turnId"]],
 }));
 
-const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/thread/pin"];
+export const conversationHistory = "remote/history/conversation";
+const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/thread/pin", conversationHistory];
 export const methods = [...standard.keys(), ...special, ...attachmentUploadMethods, ...imageMethods, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
 
 export function projectName(raw) {
@@ -577,6 +579,22 @@ async function workspaceImage(method, raw, rpc) {
 }
 
 export async function execute(method, raw, commandId, rpc, uploads) {
+  if (method === conversationHistory) {
+    const result = await execute("thread/items/list", raw, commandId, rpc, uploads);
+    const data = Array.isArray(result?.data) ? result.data : [];
+    return {
+      data: data.flatMap((entry) => {
+        const item = entry?.item;
+        if (item?.type === "agentMessage") return [entry];
+        if (item?.type !== "userMessage") return [];
+        const content = Array.isArray(item.content) ? item.content.map((part) => part?.type === "text" ? part
+          : { type: part?.type, ...(typeof part?.name === "string" ? { name: part.name } : {}) }) : [];
+        return [{ ...entry, item: { ...item, content } }];
+      }),
+      nextCursor: result?.nextCursor ?? null,
+      backwardsCursor: result?.backwardsCursor ?? null,
+    };
+  }
   const mapped = method === "thread/section/list" ? "threadSection/list" : method;
   if (standard.has(mapped)) {
     const [allowed, required] = standard.get(mapped);

@@ -55,10 +55,9 @@ internal suspend fun findChatHistory(rows: List<Timeline.RenderRow>, term: Strin
         val text = when (row.type()) {
             "userMessage" -> cleanUserPromptText(row.text())
             "agentMessage" -> stripInternalDirectives(row.text())
-            else -> stripAnsiCodes(row.text())
+            else -> continue
         }
         val hit = text.searchHit(row, term)
-            ?: row.title().searchHit(row, term).takeUnless { row.isChatMessage() }
         if (hit != null) add(hit)
     }
 }
@@ -123,17 +122,17 @@ internal fun ChatHistorySearchSheet(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             val status = when {
                 history.loading -> "正在载入会话记录…"
-                term.isEmpty() -> if (history.canLoadEarlier) "可继续查找较早的消息" else ""
+                term.isEmpty() -> ""
                 matches == null -> "正在查找…"
                 matches.isNotEmpty() -> "找到 ${matches.size} 条消息"
                 history.canLoadEarlier -> "已载入的消息中无匹配"
                 else -> "未找到匹配消息"
             }
             Text(status, Modifier.weight(1f), color = colors.textSecondary, style = CodexTypography.captionMeta)
-            if (history.canLoadEarlier && ready) {
+            if (history.canLoadEarlier && ready && history.error.isNotEmpty()) {
                 TextButton(onClick = { keyboard?.hide(); onLoadEarlier() }, enabled = !history.loading,
                     modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(if (history.error.isEmpty()) "查找更早" else "重试载入")
+                    Text("重试载入")
                 }
             }
         }

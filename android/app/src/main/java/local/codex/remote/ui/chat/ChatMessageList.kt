@@ -168,22 +168,29 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
 private fun hiddenInternalReply(row: Timeline.RenderRow): Boolean =
     row.type() == "agentMessage" && !row.questionFallback() && row.questions().isEmpty() && isInternalDirectiveOnly(row.text())
 
+private val processPhases = setOf("commentary", "partial_answer", "partialAnswer")
+
 internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: String = ""): List<ConversationEntry> {
     fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
-    val visibleRows = rows.filterNot(::hiddenInternalReply)
+    val visibleRows = rows.filter { it.isChatMessage() && !hiddenInternalReply(it) }
     val finalReplyByTurn = hashMapOf<String, String>()
+    val explicitFinalTurns = hashSetOf<String>()
     for (row in visibleRows) {
         val turn = row.turnId()
-        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage") {
+        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage" &&
+            row.phase() !in processPhases && !row.questionFallback() && row.questions().isEmpty()) {
+            if (row.phase() == "final_answer") explicitFinalTurns.add(turn)
+            else if (turn in explicitFinalTurns) continue
             finalReplyByTurn[turn] = row.id()
         }
     }
     fun isFoldedProcess(row: Timeline.RenderRow): Boolean {
-        if (!row.isChatMessage()) return true
         if (row.type() != "agentMessage") return false
+        if (row.questionFallback() || row.questions().isNotEmpty()) return false
+        if (row.phase() in processPhases) return true
+        if (row.phase() == "final_answer") return false
         val turn = row.turnId()
         if (turn.isEmpty() || turn == activeTurn) return false
-        if (row.questionFallback() || row.questions().isNotEmpty()) return false
         val finalId = finalReplyByTurn[turn] ?: return false
         return row.id() != finalId
     }
@@ -379,10 +386,6 @@ fun ChatMessageList(
             }
         }
     }
-    LaunchedEffect(nearEnd) {
-        if (nearEnd) onImmersiveChange(false)
-    }
-
     fun loadEarlier() {
         following = false
         reading.pending = null
@@ -425,7 +428,10 @@ fun ChatMessageList(
         if (!dragging && hasDragged) snapshotFlow { list.isScrollInProgress }.collect { moving ->
             if (!moving && hasDragged) {
                 hasDragged = false
-                if (list.nearEnd(threshold)) following = true
+                if (!list.canScrollForward) {
+                    following = true
+                    onImmersiveChange(false)
+                }
             }
         }
     }
@@ -440,7 +446,7 @@ fun ChatMessageList(
         val index = restore.findIndex(listItems)
         if (index < 0) {
             // The saved message can fall outside the cached history after a cold restart.
-            if (listItems.isNotEmpty() || state.rows.isEmpty() && state.history.loaded) reading.pending = null
+            if (state.history.loaded && !state.history.loading && !state.history.canLoadEarlier) reading.pending = null
             return@LaunchedEffect
         }
         val item = listItems[index]
@@ -461,7 +467,7 @@ fun ChatMessageList(
                 // Wait for an actual measured change. Some token updates fit on the same line.
                 if (offset != 0) {
                     withFrameNanos { }
-                    if (list.followOffset() != 0) list.moveToEnd()
+                    if (!list.isScrollInProgress && list.followOffset() != 0) list.moveToEnd()
                 }
                 seenReply = reply
                 if (offset != 0) delay(66)
@@ -542,7 +548,7 @@ fun ChatMessageList(
                 pulledToRefresh = true
                 if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
-            val restoring = restore != null && state.rows.isNotEmpty()
+            val restoring = restore != null && restore.findIndex(listItems) >= 0
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f).nestedScroll(userScroll),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = 84.dp),
@@ -607,11 +613,7 @@ fun ChatMessageList(
                     it is ConversationEntry.Group && it.rows.any { r -> r.turnId() == state.activeTurn && !r.settled() }
                 }
                 if (thinking && !hasOngoingGroup) item("chat-thinking") {
-                    val reasoning = state.rows.lastOrNull { it.turnId() == state.activeTurn && it.type() == "reasoning" }
-                    ThinkingStatus(checkNotNull(state.responseStartedAt), reasoning?.text().orEmpty())
-                }
-                if (state.diffDocument.files.isNotEmpty()) item("chat-inline-diff") {
-                    InlineChangesCard(state.diffDocument.files, actions.onOpenDiffFile)
+                    ThinkingStatus(checkNotNull(state.responseStartedAt), "")
                 }
                 if (turnOutcome != null) item("chat-turn-outcome") {
                     Text(turnOutcome, style = CodexTypography.captionMeta, color = colors.textSecondary)

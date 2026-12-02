@@ -47,7 +47,7 @@ internal val recordedMethods = setOf("turn/start", "turn/steer", "turn/interrupt
     "thread/start", "thread/archive", "thread/unarchive", "thread/fork", "thread/revert", "thread/name/set",
     "thread/metadata/update", "thread/section/move", "thread/goal/set", "thread/goal/clear", "thread/compact/start",
     "remote/project/create", "remote/workspace/project/create", "remote/pending/respond", "remote/thread/pin", "review/start")
-private val readMethods = setOf("model/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list",
+private val readMethods = setOf("model/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "remote/history/conversation",
     "thread/items/read", "thread/timeline/list", "thread/search", "thread/queue/list", "thread/goal/get", "project/list",
     "project/read", "remote/sidebar/get", "remote/pending/list", "remote/operation/status", "remote/workspace/list",
     "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",
@@ -151,6 +151,8 @@ class RemoteRepository internal constructor(private val application: Context) : 
     val accountChanges = accountChange.asStateFlow()
     private val activeAccountScope = MutableStateFlow<String?>(null)
     val accountScope = activeAccountScope.asStateFlow()
+    internal var accountCache: EncryptedCache? = null
+        private set
     private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
     val completions = finishedTurns.asStateFlow()
     private val resultInbox = ResultInbox(
@@ -185,6 +187,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         pairing = config
         peerGeneration++
         outbox = null
+        accountCache = null
         activeAccountScope.value = null
         connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
         resultInbox.select("")
@@ -288,6 +291,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
 
     @MainThread
     fun publishAccountStorage(scope: String?, cache: EncryptedCache?, changed: Boolean) {
+        accountCache = cache
         if (changed) {
             peerGeneration++
             if (activeAccountScope.value == "" && scope == "") resultInbox.clear()
@@ -354,6 +358,12 @@ class RemoteRepository internal constructor(private val application: Context) : 
         if (method in recordedMethods) recordedCall(method, params).result
         else request(peerScope(), method, JSONObject(params.toString()))
     }
+
+    internal suspend fun readForPeer(scope: PeerScope, method: String, params: JSONObject): JSONObject =
+        withContext(Dispatchers.Main.immediate) {
+            require(method in readMethods)
+            request(scope, method, JSONObject(params.toString()))
+        }
 
     suspend fun recordedCall(method: String, params: JSONObject, suggestedId: String? = null): OperationReceipt =
         withContext(Dispatchers.Main.immediate) {
@@ -474,9 +484,6 @@ class RemoteRepository internal constructor(private val application: Context) : 
         if (threadId.isEmpty()) return null
         return synchronized(memoryLock) { memoryThreads[MemoryThreadKey(scope, threadId)] }
     }
-
-    fun hasMemoryThreadCache(scope: PeerScope, threadId: String): Boolean =
-        threadId.isNotEmpty() && synchronized(memoryLock) { memoryThreads.containsKey(MemoryThreadKey(scope, threadId)) }
 
     @MainThread
     internal fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: CachedThreadHistory) {

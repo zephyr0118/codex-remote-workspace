@@ -12,10 +12,31 @@ import "./bridge-logger.test.mjs";
 import "./workspace.test.mjs";
 import { officialCodex, pipeFrames, wireDesktop } from "./bridge.mjs";
 import { createController } from "./controller.mjs";
-import { attachmentUploadLimits, documentAttachments, execute } from "./operations.mjs";
+import { attachmentUploadLimits, conversationHistory, documentAttachments, execute } from "./operations.mjs";
 import { connectRelay, decodeKey, seal, serviceUrl, unseal } from "./protocol.mjs";
 import { getSidebar, pinnedSectionId, projectSidebar, sidebarResponse } from "./sidebar.mjs";
 import "./image-attachments.test.mjs";
+
+test("conversation history keeps native cursors and text without command output, diffs or image bytes", async () => {
+  const threadId = randomUUID();
+  const content = [{ type: "text", text: "原始问题" }, { type: "image", url: "data:image/png;base64,AAAA" }];
+  const commentary = { item: { type: "agentMessage", phase: "commentary", text: "过程文字" } };
+  const final = { item: { type: "agentMessage", phase: "final_answer", text: "完整结论" } };
+  const result = await execute(conversationHistory, { threadId, cursor: "older-page", limit: 80 }, randomUUID(),
+    async (method, params) => {
+      assert.equal(method, "thread/items/list");
+      assert.deepEqual(params, { threadId, cursor: "older-page", limit: 80 });
+      return {
+        data: [final, { item: { type: "fileChange", changes: ["diff"] } }, commentary,
+          { item: { type: "commandExecution", aggregatedOutput: "command-output" } },
+          { item: { type: "userMessage", content } }],
+        nextCursor: "next", backwardsCursor: "tail",
+      };
+    });
+  assert.deepEqual(result, { data: [final, commentary,
+    { item: { type: "userMessage", content: [content[0], { type: "image" }] } }],
+  nextCursor: "next", backwardsCursor: "tail" });
+});
 
 test("connects after the desktop's successful initialize response without a notification", (t) => {
   let connections = 0;

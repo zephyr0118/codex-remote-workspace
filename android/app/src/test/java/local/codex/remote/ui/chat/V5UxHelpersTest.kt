@@ -164,12 +164,10 @@ class V5UxHelpersTest {
         assertTrue(entries.single() is ConversationEntry.Message)
         assertEquals("m2", (entries.single() as ConversationEntry.Message).row.id())
 
-        val prefetch = SessionHistory.buildPrefetchRecord(
-            threadId = "th1", title = "Test", epoch = "e1",
-            response = Json.of("nextCursor", "cur-2", "backwardsCursor", "back-1"),
-            timeline = timeline, mergedOldest = "",
-        ).diskRecord()
-        assertEquals(2, prefetch.optInt("schemaVersion"))
+        val history = SessionHistory("th1", timeline, { true }) { _, _ -> error("Checkpoint only") }
+        history.restoreCheckpoint(Json.of("olderCursor", "cur-2", "forwardCursor", "back-1"))
+        val prefetch = history.checkpoint(timeline.conversationSnapshot())
+        assertEquals(3, prefetch.optInt("schemaVersion"))
         assertEquals("m1", prefetch.optString("olderAnchor"))
         assertTrue(local.codex.remote.ui.home.isNewerVersion("v3.0.1", "3.0.0"))
         assertFalse(local.codex.remote.ui.home.isNewerVersion("v3.0.0", "3.0.0"))
