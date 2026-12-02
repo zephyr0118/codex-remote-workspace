@@ -76,6 +76,26 @@ class ScreenStateTest {
         assertEquals(listOf("gone"), state.copy(filter = HomeFilter.ARCHIVED).visibleThreads.map { it.id })
     }
 
+    @Test fun `running view retains a desktop turn when the directory refresh still reports idle`() {
+        val folder = Json.of("kind", "folder", "key", "project:desktop", "label", "需求", "expanded", true,
+            "children", JSONArray().put(leaf("desktop-chat", "桌面开始的会话", "desktop", "idle", 42))
+                .put(leaf("idle-chat", "已完成会话", "desktop", "idle", 9)))
+        val sidebar = DesktopSidebar.parse(Json.of("version", 1, "revision", "stale", "roots", JSONArray().put(folder)))
+
+        fun home(status: Map<String, String>): HomeUiState {
+            val catalog = normalize(sidebar, emptyList(), emptyList(), emptyList(), emptyList(), threadStatuses = status)
+            return HomeUiState(ConnectionState(), SynchronizationState(ready = true), filter = HomeFilter.RUNNING,
+                selectedProject = "desktop", threads = catalog.active, desktopFolders = catalog.folders)
+        }
+
+        assertTrue(home(emptyMap()).visibleThreads.isEmpty())
+        val running = home(mapOf("desktop-chat" to "inProgress"))
+        assertEquals(listOf("desktop-chat"), running.visibleThreads.map { it.id })
+        assertEquals("需求", running.visibleThreads.single().projectName)
+        assertEquals(sidebar.roots(), running.desktopFolders)
+        assertTrue(home(mapOf("desktop-chat" to "completed")).visibleThreads.isEmpty())
+    }
+
     @Test fun `timeline freezes live rows and retains the exact async question bindings`() {
         val timeline = Timeline()
         timeline.accept("item/agentMessage/delta", Json.of("itemId", "live", "turnId", "one", "delta", "正在**"))

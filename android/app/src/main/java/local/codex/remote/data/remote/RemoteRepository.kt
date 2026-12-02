@@ -63,6 +63,7 @@ data class CatalogState(
     val projects: List<JsonSnapshot> = emptyList(),
     val threads: List<JsonSnapshot> = emptyList(),
     val archivedThreads: List<JsonSnapshot> = emptyList(),
+    val threadStatuses: Map<String, String> = emptyMap(),
     val verified: Boolean = false,
     val loading: Boolean = false,
     val error: String = "",
@@ -257,6 +258,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         projects: Collection<JSONObject>,
         threads: Collection<JSONObject>,
         archivedThreads: Collection<JSONObject>,
+        threadStatuses: Map<String, String>,
         verified: Boolean,
         loading: Boolean,
         error: String,
@@ -267,7 +269,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         val verifiedAt = if (verified && syncState.value.ready && (!old.verified || sidebar != old.snapshot))
             System.currentTimeMillis() else old.lastVerifiedAt
         catalogState.value = CatalogState(sidebar, snapshots(projects), snapshots(threads),
-            snapshots(archivedThreads), verified, loading, error, limited,
+            snapshots(archivedThreads), threadStatuses, verified, loading, error, limited,
             verifiedAt)
     }
 

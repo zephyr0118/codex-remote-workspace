@@ -84,7 +84,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         runCatching { DesktopSidebar.parse(snapshot) }.getOrNull()
                     }
                     current to normalize(current, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
-                        catalog.projects.map { it.toJson() }, emptyList(), savedArchive)
+                        catalog.projects.map { it.toJson() }, emptyList(), savedArchive, catalog.threadStatuses)
                 }
                 if (owner != repository.peerScope() || catalog !== repository.catalog.value) return@collectLatest
                 sidebar = parsed
@@ -148,17 +148,6 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         rememberPreview(threadId, previewLine(excerpt))
                     }
                 }
-                val status = when (event.method) {
-                    "thread/status/changed" -> Json.string(params.optJSONObject("status"), "type")
-                    "turn/started" -> "inProgress"
-                    "turn/completed" -> Json.string(params.optJSONObject("turn"), "status").ifEmpty { "completed" }
-                    else -> ""
-                }
-                if (threadId.isNotEmpty() && status.isNotEmpty()) {
-                    mutableState.update { state ->
-                        state.copy(threads = state.threads.map { if (it.id == threadId) it.copy(status = status) else it })
-                    }
-                }
                 if (event.method == "thread/archived" || event.method == "thread/unarchived") applyArchiveEvent(threadId,
                     params.optJSONObject("thread"), event.method == "thread/archived")
             }
@@ -188,6 +177,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     fun selectFilter(filter: HomeFilter) {
         mutableState.update { it.copy(filter = filter, selectedProject = "", drawerOpen = false) }
         if (filter == HomeFilter.ARCHIVED && fetchedArchive == null) loadArchive()
+        if (filter == HomeFilter.RUNNING) refreshCatalog()
     }
 
     fun selectProject(id: String) {
@@ -264,7 +254,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val (current, normalized) = withContext(Dispatchers.Default) {
                     val parsed = DesktopSidebar.parse(response)
                     parsed to normalize(parsed, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
-                        catalog.projects.map { it.toJson() }, initialPending, archive)
+                        catalog.projects.map { it.toJson() }, initialPending, archive, catalog.threadStatuses)
                 }
                 if (!isCurrentDesktop(profile, epoch) || catalog !== repository.catalog.value) return@launch
                 sidebar = current
@@ -385,6 +375,7 @@ internal data class NormalizedHomeCatalog(
 internal fun normalize(
     sidebar: DesktopSidebar?, active: List<JSONObject>, archived: List<JSONObject>, nativeProjects: List<JSONObject>,
     pending: List<PendingRequestUiState>, fetchedArchive: List<ThreadUiState>? = null,
+    threadStatuses: Map<String, String> = emptyMap(),
 ): NormalizedHomeCatalog {
     val projectLabels = LinkedHashMap<String, String>()
     val projectRoots = HashMap<String, List<String>>()
@@ -416,7 +407,9 @@ internal fun normalize(
     val rows = (fallbacks.values.filterNot { it.id in desktopIds } + desktopRows).filterNot { it.id in archivedIds }
     val counts = rows.groupingBy { it.projectId }.eachCount()
     val projects = projectLabels.map { (id, label) -> ProjectUiState(id, label, counts[id] ?: 0, projectRoots[id].orEmpty()) }
-    return NormalizedHomeCatalog(rows.map { it.copy(pendingCount = pendingCount[it.id] ?: 0) }, archiveRows, projects,
+    return NormalizedHomeCatalog(rows.map {
+        it.copy(status = threadStatuses[it.id] ?: it.status, pendingCount = pendingCount[it.id] ?: 0)
+    }, archiveRows, projects,
         sidebar?.roots().orEmpty(), pending)
 }
 

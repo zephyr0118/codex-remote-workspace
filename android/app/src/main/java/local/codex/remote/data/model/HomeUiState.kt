@@ -1,6 +1,7 @@
 package local.codex.remote.data.model
 
 import local.codex.remote.DesktopSidebar
+import local.codex.remote.Timeline
 import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.data.remote.SynchronizationState
 
@@ -35,10 +36,7 @@ data class ThreadUiState(
     val pendingCount: Int = 0,
     val preview: String = "",
 ) {
-    val running: Boolean get() = when (status) {
-        "active", "inProgress", "in_progress", "running" -> true
-        else -> false
-    }
+    val running: Boolean get() = Timeline.isRunningStatus(status)
 }
 
 data class HomeUiState(

@@ -45,7 +45,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private final Map<String, CachedThread> cachedThreads = new LinkedHashMap<>();
     private final Map<String, JSONObject> archive = new LinkedHashMap<>();
     private final Map<String, JSONObject> sections = new LinkedHashMap<>();
-    private final Map<String, String> statuses = new LinkedHashMap<>();
+    private final LiveThreadStatuses statuses = new LiveThreadStatuses(MAX_THREADS);
     private final Map<String, JSONObject> prompts = new LinkedHashMap<>();
     private final Set<String> methods = new LinkedHashSet<>();
     private final List<JSONObject> duringSync = new ArrayList<>();
@@ -508,17 +508,15 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             return;
         }
         String thread = Json.string(params, "threadId");
+        if (statuses.accept(method, thread, params)) {
+            if (Timeline.isRunningStatus(statuses.get(thread)) && !threads.containsKey(thread) &&
+                (desktopSidebar == null || desktopSidebar.thread(thread) == null)) requestSidebarRefresh();
+            queueHome();
+        }
         if (method.equals("thread/started")) {
             JSONObject nativeThread = params.optJSONObject("thread");
             if (nativeThread != null) appendThread(nativeThread);
             requestSidebarRefresh();
-            queueHome();
-        } else if (method.equals("turn/started") || method.equals("turn/completed")) {
-            statuses.put(thread, method.equals("turn/started") ? "inProgress" :
-                Json.first(Json.string(params.optJSONObject("turn"), "status"), "completed"));
-            queueHome();
-        } else if (method.equals("thread/status/changed")) {
-            statuses.put(thread, Json.string(params.optJSONObject("status"), "type"));
             queueHome();
         } else if (method.endsWith("requestApproval") || method.endsWith("requestUserInput")) {
             String id = Json.string(params, "requestId");
@@ -595,10 +593,14 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
     boolean isPinned(String thread) { return desktopSidebar != null && desktopSidebar.isPinned(thread); }
     String status(String thread) {
-        String latest = statuses.getOrDefault(thread, "");
+        String latest = statuses.get(thread);
         if (!latest.isEmpty()) return latest;
         DesktopSidebar.Thread leaf = desktopSidebar == null ? null : desktopSidebar.thread(thread);
-        return sidebarVerified && leaf != null ? leaf.status() : "";
+        return sidebarVerified && leaf != null ? leaf.status() : snapshotStatus(threads.get(thread));
+    }
+
+    private static String snapshotStatus(JSONObject thread) {
+        return thread == null ? "" : Json.string(thread.optJSONObject("status"), "type");
     }
 
     void call(String method, JSONObject options, RemoteLink.Result reply) {
@@ -610,9 +612,11 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     void queueHome() {
-        boolean hasWork = config != null && (!prompts.isEmpty() || statuses.values().stream().anyMatch(WorkspaceConnection::running)
+        boolean hasWork = config != null && (!prompts.isEmpty() || statuses.hasRunning()
             || desktopSidebar != null && desktopSidebar.recent().stream().anyMatch(thread ->
-                running(statuses.getOrDefault(thread.threadId(), thread.status()))));
+                Timeline.isRunningStatus(Json.first(statuses.get(thread.threadId()), thread.status())))
+            || threads.entrySet().stream().anyMatch(entry ->
+                Timeline.isRunningStatus(Json.first(statuses.get(entry.getKey()), snapshotStatus(entry.getValue())))));
         activeWork.setValue(hasWork);
         if (renderQueued) return;
         renderQueued = true;
@@ -622,14 +626,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                 publishedSidebar = desktopSidebar;
                 publishedSidebarJson = desktopSidebar == null ? null : desktopSidebar.snapshot();
             }
-            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(),
+            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(), statuses.snapshot(),
                 sidebarVerified, loadingSidebar || loadingThreads, Json.first(sidebarError, homeError), directoryLimited);
             repository.publishPending(prompts.values());
         }, 90);
-    }
-
-    private static boolean running(String status) {
-        return status.equals("active") || status.equals("inProgress") || status.equals("in_progress") || status.equals("running");
     }
 
     private void loadSidebarCache() {
@@ -741,7 +741,6 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         boolean requestDelta = previous != null && !forceFull;
         int request = ++sidebarGeneration;
         int connection = connectGeneration;
-        long requestedAfter = lastSequence;
         loadingSidebar = true;
         if (previous == null) queueHome();
         JSONObject options = requestDelta ? Json.of("revision", previous.revision()) : Json.of();
@@ -759,12 +758,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                         desktopSidebar = next;
                         persistSidebarSoon();
                     }
-                    boolean clearedStatuses = sidebarHasThreadMetadata && requestedAfter == lastSequence
-                        && statuses.keySet().removeIf(id -> {
-                            DesktopSidebar.Thread thread = next.thread(id);
-                            return thread != null && !thread.status().isEmpty();
-                        });
-                    if (changed || clearedStatuses || !sidebarVerified || !sidebarError.isEmpty()) queueHome();
+                    if (changed || !sidebarVerified || !sidebarError.isEmpty()) queueHome();
                     sidebarVerified = true;
                     sidebarError = "";
                 } catch (IllegalArgumentException invalid) {
@@ -822,7 +816,6 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                 String id = Json.string(entry, "id");
                 if (!id.isEmpty()) {
                     collected.put(id, entry);
-                    statuses.putIfAbsent(id, Json.string(entry.optJSONObject("status"), "type"));
                     cacheChanged |= rememberThread(entry);
                 }
             }
@@ -896,7 +889,6 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         String id = Json.string(thread, "id");
         if (!id.isEmpty()) {
             threads.put(id, thread);
-            statuses.put(id, Json.string(thread.optJSONObject("status"), "type"));
             if (rememberThread(thread)) persistSidebarSoon();
             queueHome();
         }
