@@ -1,7 +1,5 @@
 package local.codex.remote.ui.chat
 
-import android.os.SystemClock
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -22,9 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,17 +31,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -53,9 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.Json
 import local.codex.remote.Timeline
-import kotlinx.coroutines.delay
 import local.codex.remote.data.model.HistoryUiState
-import local.codex.remote.data.model.ResponseTiming
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexShapes
@@ -66,7 +57,6 @@ import local.codex.remote.ui.theme.CodexTypography
 // Command & ANSI sanitization unified in MessageProjector.kt
 
 private val chatItemTypes = setOf("agentMessage", "userMessage")
-private val nonToolActivityTypes = setOf("reasoning", "commandExecution", "fileChange", "plan", "agentMessage")
 internal fun Timeline.RenderRow.isChatMessage(): Boolean = type() in chatItemTypes
 
 @Composable
@@ -107,138 +97,37 @@ fun ChatActivityList(
     }
 }
 
-internal fun activitySummary(rows: List<Timeline.RenderRow>): String {
-    if (rows.isNotEmpty() && rows.all { it.type() == "agentMessage" }) return "过程消息（${rows.size}）"
-    val commands = rows.count { it.type() == "commandExecution" }
-    val files = rows.filter { it.type() == "fileChange" }
-    val fileCount = files.flatMap { it.fileChanges() }.map { it.path() }.filter { it.isNotEmpty() }.distinct().size
-    val tools = rows.count { it.type() !in nonToolActivityTypes }
-    return buildList {
-        if (rows.any { it.type() == "reasoning" }) add("思考摘要")
-        if (rows.any { it.type() == "plan" }) add("执行计划")
-        if (commands > 0) add("执行 $commands 条命令")
-        if (fileCount > 0) add("修改 $fileCount 个文件") else if (files.isNotEmpty()) add("文件变更")
-        if (tools > 0) add("调用 $tools 项工具")
-    }.joinToString(" · ").ifEmpty { "执行过程" }
-}
-
 @Composable
-internal fun TimelineActivityGroup(
-    rows: List<Timeline.RenderRow>,
+internal fun ProcessMessages(
+    group: ConversationEntry.Group,
     activeTurn: String,
-    actions: ChatMessageActions,
-    focusedRow: String? = null,
-    startedAt: Long? = null,
-    thought: ResponseTiming? = null,
+    focusedRow: String?,
+    message: @Composable (Timeline.RenderRow) -> Unit,
 ) {
     val colors = CodexTheme.colors
-    val haptic = LocalHapticFeedback.current
-    val ongoing = activeTurn.isNotEmpty() && rows.any { it.turnId() == activeTurn && !it.settled() }
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    var wasOngoing by remember { mutableStateOf(ongoing) }
-    LaunchedEffect(ongoing) {
-        if (wasOngoing && !ongoing) {
-            // Turn just settled: auto-collapse if user had expanded it while running.
-            expanded = false
-        }
-        wasOngoing = ongoing
+    val running = group.isRunning(activeTurn)
+    var expanded by remember(running) { mutableStateOf(running) }
+    LaunchedEffect(focusedRow) {
+        if (focusedRow != null && group.rows.any { it.id() == focusedRow }) expanded = true
     }
-    LaunchedEffect(focusedRow) { if (focusedRow != null && rows.any { it.id() == focusedRow }) expanded = true }
-    val failure = rows.lastOrNull { (it.exitCode() ?: 0) != 0 || it.status() == "failed" }
-    val liveCommand = if (ongoing) rows.lastOrNull { it.type() == "commandExecution" && !it.settled() } else null
-    val current = liveCommand?.detail()?.let(::compactCommandDisplay)
-        ?: if (ongoing) rows.lastOrNull { it.type() == "reasoning" && it.text().isNotBlank() }?.text()?.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim().orEmpty() else ""
-    val reasoningTime = thought?.takeIf { value -> rows.any { it.turnId() == value.turnId && it.type() == "reasoning" } }
-    val elapsed by produceState<Long?>(null, ongoing, startedAt) {
-        value = null
-        if (ongoing && startedAt != null) {
-            while (true) {
-                value = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0) / 1_000
-                delay(1_000)
-            }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(horizontal = CodexSpacing.grid),
+            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.statusRunning)
+            Text("过程消息（${group.rows.size}）", Modifier.weight(1f),
+                style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
+            Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                if (expanded) "收起过程消息" else "展开过程消息", Modifier.size(18.dp), tint = colors.textTertiary)
         }
-    }
-    val summary = remember(rows) { activitySummary(rows) }
-    val quietCollapsed = !ongoing && !expanded && failure == null
-    Surface(
-        Modifier.fillMaxWidth(),
-        shape = CodexShapes.card,
-        color = if (quietCollapsed) colors.bgCanvas else colors.surfaceBase,
-        border = if (quietCollapsed) null else BorderStroke(
-            CodexSpacing.hairline,
-            if (ongoing) colors.statusRunning.copy(alpha = .42f) else colors.borderSubtle,
-        ),
-    ) {
-        Column(Modifier.animateContentSize()) {
-            Row(
-                Modifier.fillMaxWidth()
-                    .heightIn(min = if (quietCollapsed) 34.dp else 46.dp)
-                    .clickable(role = Role.Button) {
-                        expanded = !expanded
-                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                    }
-                    .padding(
-                        horizontal = if (quietCollapsed) 4.dp else CodexSpacing.compact,
-                        vertical = if (quietCollapsed) 4.dp else CodexSpacing.small,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (ongoing) {
-                    CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.statusRunning)
-                } else if (failure != null) {
-                    Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(17.dp), tint = colors.diffDelText)
-                } else if (!quietCollapsed) {
-                    Icon(Icons.Rounded.CheckCircle, null, Modifier.size(16.dp), tint = colors.statusOnline)
-                }
-                Column(Modifier.weight(1f)) {
-                    val timing = elapsed?.let { "${it}s" } ?: reasoningTime?.let { "已思考 ${it.elapsedSeconds}s" }
-                    Text(
-                        listOfNotNull(summary, "有失败步骤".takeIf { failure != null }, timing).joinToString(" · "),
-                        style = CodexTypography.captionMeta,
-                        color = if (quietCollapsed) colors.textSecondary else colors.textPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (current.isNotEmpty()) Text(current, style = CodexTypography.codeBlock, color = colors.textSecondary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Icon(
-                    if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                    if (expanded) "收起执行过程" else "展开执行过程",
-                    Modifier.size(18.dp),
-                    tint = colors.textTertiary,
-                )
-            }
-            if (expanded) {
-                androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
-                rows.forEach { row ->
-                    ActivityItem(row, activeTurn, actions, expanded = row.id() == focusedRow || row.id() == liveCommand?.id())
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (failure != null) {
-                        Text(
-                            "定位失败步骤",
-                            style = CodexTypography.captionMeta,
-                            color = colors.diffDelText,
-                            modifier = Modifier.clickable(role = Role.Button) { actions.onOpenFailedActivity(failure.id()) }
-                                .padding(vertical = 4.dp),
-                        )
-                    } else {
-                        Box(Modifier.size(1.dp))
-                    }
-                    Text(
-                        "完整执行过程 ›",
-                        style = CodexTypography.captionMeta,
-                        color = colors.accentPrimary,
-                        modifier = Modifier.clickable(role = Role.Button, onClick = actions.onOpenActivity)
-                            .padding(vertical = 4.dp),
-                    )
-                }
+        if (expanded) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.grid, vertical = CodexSpacing.small),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                for (row in group.rows) key(row.id()) { message(row) }
             }
         }
     }

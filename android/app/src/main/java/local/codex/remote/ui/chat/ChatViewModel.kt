@@ -52,7 +52,6 @@ import local.codex.remote.data.model.QueueUiState
 import local.codex.remote.data.model.QueuedItemUiState
 import local.codex.remote.data.model.ResponseSpeed
 import local.codex.remote.data.model.ResponseTiming
-import local.codex.remote.data.model.SentMessageReveal
 import local.codex.remote.data.model.SessionAttachments
 import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionTab
@@ -220,11 +219,7 @@ class ChatViewModel(
     }
 
     fun selectTab(tab: SessionTab) {
-        mutableState.update { if (it.tab == tab) it else it.copy(tab = tab, sentMessageToReveal = null) }
-    }
-
-    fun consumeSentMessage(id: String) {
-        mutableState.update { if (it.sentMessageToReveal?.id == id) it.copy(sentMessageToReveal = null) else it }
+        mutableState.update { if (it.tab == tab) it else it.copy(tab = tab) }
     }
 
     internal suspend fun exportSource(loadHistory: Boolean): ExportSource {
@@ -733,13 +728,12 @@ class ChatViewModel(
         }
     }
 
-    private fun publishTimeline(loaded: Boolean? = null, error: String? = null, sentMessage: SentMessageReveal? = null) {
+    private fun publishTimeline(loaded: Boolean? = null, error: String? = null) {
         val view = timeline.view()
         updateDiff(view)
         mutableState.update { state ->
             state.copy(rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
                 threadRunning = Timeline.isRunningStatus(threadStatus),
-                sentMessageToReveal = sentMessage?.takeIf { state.tab == SessionTab.CONVERSATION } ?: state.sentMessageToReveal,
                 responseStartedAt = state.responseStartedAt.takeUnless {
                     state.activeTurn.isNotEmpty() && view.activeTurn().isEmpty() && !state.composer.sending
                 },
@@ -797,7 +791,7 @@ class ChatViewModel(
         cacheWrites.reset()
         cache?.remove(cacheRecord)
         mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null, quotaExhausted = false,
-            responseStartedAt = null, completedResponse = null, completedThinking = null, sentMessageToReveal = null,
+            responseStartedAt = null, completedResponse = null, completedThinking = null,
             composer = it.composer.copy(sending = false, upload = null, preparing = false),
             models = it.models.copy(loading = false), queue = it.queue.copy(loading = false, actionInProgress = null), output = null) }
         queueJob?.cancel()
@@ -1067,7 +1061,7 @@ class ChatViewModel(
                     response.optJSONObject("turn")?.let { timeline.syncLatestTurn(it, revision) }
                     if (selected.isEmpty()) timeline.sent(receipt.operationId, text)
                     else timeline.sent(receipt.operationId, text, selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) })
-                    publishTimeline(loaded = true, sentMessage = SentMessageReveal(receipt.operationId, keepInView = mode == SendMode.STEER))
+                    publishTimeline(loaded = true)
                     cacheChanged()
                 }
                 if (selected.isNotEmpty()) {

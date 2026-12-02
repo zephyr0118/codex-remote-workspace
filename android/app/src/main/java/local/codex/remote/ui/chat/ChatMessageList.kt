@@ -13,7 +13,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,6 +72,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -82,10 +82,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
@@ -110,6 +106,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.codex.remote.ConversationQuestions
 import local.codex.remote.Timeline
@@ -130,13 +127,11 @@ data class ChatMessageActions(
     val onRevert: (String) -> Unit,
     val onAnswer: (String, Int, String) -> Unit,
     val onLoadEarlier: () -> Unit,
-    val onOpenActivity: () -> Unit,
     val onOpenOutput: (Timeline.RenderRow) -> Unit,
     val onOpenImage: (Timeline.RenderRow) -> Unit,
     val onOpenAttachedImage: (Timeline.MessageMedia) -> Unit = {},
     val onRetryHistory: () -> Unit = onLoadEarlier,
     val onEdit: (String) -> Unit = {},
-    val onOpenFailedActivity: (String) -> Unit = { onOpenActivity() },
     val onOpenDiffFile: (String) -> Unit = {},
     val onStarterPrompt: (String) -> Unit = {},
 )
@@ -144,7 +139,9 @@ data class ChatMessageActions(
 internal sealed interface ConversationEntry {
     val key: String
     data class Message(val row: Timeline.RenderRow) : ConversationEntry { override val key = "message/${row.id()}" }
-    data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry
+    data class Group(override val key: String, val rows: List<Timeline.RenderRow>) : ConversationEntry {
+        fun isRunning(activeTurn: String): Boolean = activeTurn.isNotEmpty() && rows.firstOrNull()?.turnId() == activeTurn
+    }
 }
 
 // Prompt/directive sanitization unified in MessageProjector.kt
@@ -254,15 +251,10 @@ fun ChatMessageList(
     modifier: Modifier = Modifier,
     focusRowId: String? = null,
     onFocusConsumed: () -> Unit = {},
-    headerScroll: Int = 0,
-    onHeaderScrollConsumed: () -> Unit = {},
-    onImmersiveChange: (Boolean) -> Unit = {},
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
-    onSentMessageHandled: (String) -> Unit = {},
 ) {
     val colors = CodexTheme.colors
-    val list = rememberLazyListState()
     val profile = state.connection.profileId
     val entryProjector = remember(state.threadId, profile) { ConversationEntryProjector() }
     val listProjector = remember(state.threadId, profile) { ConversationListProjector() }
@@ -285,6 +277,14 @@ fun ChatMessageList(
     }
     val entries = projection?.first.orEmpty()
     val listItems = projection?.second.orEmpty()
+    if (projection == null || listItems.isEmpty() && !state.history.loaded && state.history.error.isEmpty()) {
+        Box(modifier.fillMaxSize()) { EarlierMessages(state.history, actions) }
+        return
+    }
+    val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
+    // Seed the first layout once. Subsequent items and text changes retain Compose's keyed scroll position.
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (listItems.lastIndex + historyOffset).coerceAtLeast(0))
+    val scrollScope = rememberCoroutineScope()
     val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
         state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
     })
@@ -298,10 +298,13 @@ fun ChatMessageList(
     })
     suspend fun prepareReply(request: MarkdownRequest) {
         markdown.prepare(request) { id ->
-            val anchor = replyAnchor(id)
-            id in runningReplies || list.layoutInfo.visibleItemsInfo.any { item ->
-                val key = item.key as? String
-                key == anchor || key?.startsWith("$anchor/") == true
+            if (id in runningReplies) true else {
+                val anchor = replyAnchor(id)
+                val group = entries.firstOrNull { it is ConversationEntry.Group && it.rows.any { row -> row.id() == id } }
+                list.layoutInfo.visibleItemsInfo.any { item ->
+                    val key = item.key as? String ?: return@any false
+                    key == anchor || key.startsWith("$anchor/") || key == group?.key
+                }
             }
         }
     }
@@ -311,16 +314,12 @@ fun ChatMessageList(
     }
     val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
     val nearEnd by remember(list, threshold) { derivedStateOf { list.nearEnd(threshold) } }
-    var following by rememberSaveable(state.threadId) { mutableStateOf(true) }
     val reading = rememberSaveable(state.threadId, state.connection.profileId, saver = ConversationReadingState.Saver) {
         ConversationReadingState()
     }
-    var heldSentMessage by remember(state.threadId, state.connection.profileId) { mutableStateOf<String?>(null) }
-    var dragging by remember { mutableStateOf(false) }
-    var hasDragged by remember { mutableStateOf(false) }
     var focusedActivity by remember { mutableStateOf<String?>(null) }
     var pendingQuestion by remember { mutableStateOf<QuestionTarget?>(null) }
-    val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" }
+    val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" && it.phase() !in processPhases && !hiddenInternalReply(it) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val markResultSeen by rememberUpdatedState(onResultSeen)
     val readableResult = unreadTurn?.takeIf {
@@ -359,40 +358,13 @@ fun ChatMessageList(
         "failed", "systemError" -> "本轮执行失败"
         else -> null
     }
-    val replyMark = latestReply?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
+    val replyMark = state.rows.lastOrNull { it.type() == "agentMessage" && !hiddenInternalReply(it) }
+        ?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
     val latestReplyMark by rememberUpdatedState(replyMark)
     var seenReply by rememberSaveable(state.threadId, profile) { mutableStateOf(replyMark) }
-    var jumpRequested by remember { mutableStateOf(false) }
     var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }
-    val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
     SideEffect {
-        reading.capture = {
-            if (following) null else reading.pending ?: list.captureReadingPosition(listItems, historyOffset)
-        }
-    }
-    val userScroll = remember(list, onImmersiveChange) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    hasDragged = true
-                    following = false
-                    reading.pending = null
-                    heldSentMessage = null
-                    jumpRequested = false
-                    if (available.y < -18f && list.firstVisibleItemIndex > 0) onImmersiveChange(true)
-                    else if (available.y > 14f) onImmersiveChange(false)
-                }
-                return Offset.Zero
-            }
-        }
-    }
-    fun loadEarlier() {
-        following = false
-        reading.pending = null
-        heldSentMessage = null
-        state.sentMessageToReveal?.let { onSentMessageHandled(it.id) }
-        // Stable list keys preserve the current item even if the user scrolls during the fetch.
-        actions.onLoadEarlier()
+        reading.capture = { reading.pending ?: list.captureReadingPosition(listItems, historyOffset) }
     }
 
     fun completedUsage(row: Timeline.RenderRow): String {
@@ -408,48 +380,16 @@ fun ChatMessageList(
             requests.forEach { prepareReply(it) }
         }
     }
-    LaunchedEffect(list) {
-        list.interactionSource.interactions.collect { interaction ->
-            when (interaction) {
-                is DragInteraction.Start -> {
-                    dragging = true
-                    hasDragged = true
-                    following = false
-                    reading.pending = null
-                    heldSentMessage = null
-                    jumpRequested = false
-                }
-                is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
-                else -> Unit
-            }
-        }
-    }
-    LaunchedEffect(list, dragging, hasDragged) {
-        if (!dragging && hasDragged) snapshotFlow { list.isScrollInProgress }.collect { moving ->
-            if (!moving && hasDragged) {
-                hasDragged = false
-                if (!list.canScrollForward) {
-                    following = true
-                    onImmersiveChange(false)
-                }
-            }
-        }
-    }
-    val sentMessage = state.sentMessageToReveal
     val restore = reading.pending
-    LaunchedEffect(restore, listItems, historyOffset, focusRowId, sentMessage, following) {
+    val restoreIndex = restore?.findIndex(listItems) ?: -1
+    LaunchedEffect(restore, restoreIndex, listItems, historyOffset, focusRowId) {
         if (restore == null) return@LaunchedEffect
-        if (focusRowId != null || sentMessage != null || following) {
+        if (focusRowId != null || restoreIndex < 0) {
+            // Never chase a saved bookmark after the first scrollable layout is visible.
             reading.pending = null
             return@LaunchedEffect
         }
-        val index = restore.findIndex(listItems)
-        if (index < 0) {
-            // The saved message can fall outside the cached history after a cold restart.
-            if (state.history.loaded && !state.history.loading && !state.history.canLoadEarlier) reading.pending = null
-            return@LaunchedEffect
-        }
-        val item = listItems[index]
+        val item = listItems[restoreIndex]
         val waiting = item as? ConversationListItem.AwaitingReply
         if (waiting != null && (item.key != restore.key || restore.offsetFraction > 0f) &&
             documents[waiting.request.rowId]?.source != waiting.request.source) {
@@ -457,37 +397,13 @@ fun ChatMessageList(
             markdown.prepare(waiting.request) { it == waiting.request.rowId }
             return@LaunchedEffect
         }
-        list.restoreReadingPosition(index + historyOffset, item.key,
+        list.restoreReadingPosition(restoreIndex + historyOffset, item.key,
             if (item.key == restore.key) restore.offsetFraction else 0f)
         reading.pending = null
     }
-    LaunchedEffect(list, following, focusRowId, dragging, sentMessage) {
-        if (following && !dragging && focusRowId == null && sentMessage == null) {
-            snapshotFlow { list.followOffset() to latestReplyMark }.conflate().collect { (offset, reply) ->
-                // Wait for an actual measured change. Some token updates fit on the same line.
-                if (offset != 0) {
-                    withFrameNanos { }
-                    if (!list.isScrollInProgress && list.followOffset() != 0) list.moveToEnd()
-                }
-                seenReply = reply
-                if (offset != 0) delay(66)
-            }
-        }
-    }
-    LaunchedEffect(headerScroll, listItems.isEmpty()) {
-        if (headerScroll == 0 || listItems.isEmpty()) return@LaunchedEffect
-        jumpRequested = true
-        onHeaderScrollConsumed()
-    }
-    LaunchedEffect(jumpRequested) {
-        if (jumpRequested) {
-            reading.pending = null
-            heldSentMessage = null
-            sentMessage?.let { onSentMessageHandled(it.id) }
-            list.moveToEnd()
-            if (jumpRequested) following = true
-            jumpRequested = false
-        }
+    LaunchedEffect(list) {
+        snapshotFlow { (!list.canScrollForward && list.layoutInfo.visibleItemsInfo.isNotEmpty()) to latestReplyMark }
+            .collect { (atEnd, reply) -> if (atEnd) seenReply = reply }
     }
     LaunchedEffect(state.history.loading, pulledToRefresh) {
         if (!state.history.loading) pulledToRefresh = false
@@ -502,38 +418,9 @@ fun ChatMessageList(
             }
             val itemIndex = if (target != null) listItems.indexOfFirst { it.key == target.key } else -1
             if (itemIndex >= 0) {
-                following = false
                 focusedActivity = if (target is ConversationEntry.Group) focusRowId else null
                 list.scrollToItem(itemIndex + historyOffset)
                 onFocusConsumed()
-            }
-        }
-    }
-    val sentAnchorId = sentMessage?.id ?: heldSentMessage
-    LaunchedEffect(sentMessage, sentAnchorId, listItems, historyOffset, focusRowId, dragging) {
-        val id = sentAnchorId ?: return@LaunchedEffect
-        if (dragging || focusRowId != null) {
-            heldSentMessage = null
-            if (sentMessage != null) onSentMessageHandled(id)
-            return@LaunchedEffect
-        }
-        val key = replyAnchor(id)
-        if (sentMessage == null && list.layoutInfo.visibleItemsInfo.any { it.key == key }) return@LaunchedEffect
-        val index = listItems.indexOfFirst { it.key == key }
-        if (index >= 0) {
-            if (sentMessage != null) {
-                // A steer can move when the desktop replaces streaming items with the completed turn.
-                heldSentMessage = id.takeIf { sentMessage.keepInView }
-                if (sentMessage.keepInView) {
-                    following = false
-                    hasDragged = false
-                }
-                // Following views resume at the tail when the receipt is consumed. The reply may
-                // have filled the viewport already, so revealing the prompt would jump backward.
-                if (!following) list.scrollToItem(index + historyOffset)
-                onSentMessageHandled(id)
-            } else {
-                list.scrollToItem(index + historyOffset)
             }
         }
     }
@@ -546,15 +433,16 @@ fun ChatMessageList(
         PullToRefreshBox(isRefreshing = pulledToRefresh && state.history.loading && state.history.loaded,
             onRefresh = {
                 pulledToRefresh = true
-                if (state.history.canLoadEarlier) loadEarlier() else actions.onRetryHistory()
+                if (state.history.canLoadEarlier) actions.onLoadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
-            val restoring = restore != null && restore.findIndex(listItems) >= 0
-            LazyColumn(state = list, modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f).nestedScroll(userScroll),
+            val restoring = restoreIndex >= 0 && focusRowId == null
+            LazyColumn(state = list, userScrollEnabled = !restoring,
+                modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
                     top = CodexSpacing.small, bottom = 84.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 if (historyOffset != 0) item(key = "chat-history") {
-                    EarlierMessages(state.history, actions.copy(onLoadEarlier = ::loadEarlier))
+                    EarlierMessages(state.history, actions)
                 }
                 items(listItems, key = { it.key }, contentType = { it.contentType }) { item ->
                     when (item) {
@@ -589,8 +477,23 @@ fun ChatMessageList(
                             }
                         }
                         is ConversationListItem.Original -> when (val entry = item.entry) {
-                            is ConversationEntry.Group -> TimelineActivityGroup(entry.rows, state.activeTurn, actions, focusedActivity,
-                                state.responseStartedAt, state.completedThinking)
+                            is ConversationEntry.Group -> ProcessMessages(entry, state.activeTurn, focusedActivity) { row ->
+                                val cleanText = remember(row.text()) { stripInternalDirectives(row.text()) }
+                                val parsed = documents[row.id()]?.takeIf { it.blocks.isNotEmpty() && cleanText.startsWith(it.source) }
+                                val streaming = row.isStreamingReply(state.activeTurn)
+                                if (!streaming && cleanText.isNotBlank() && parsed?.source != cleanText) {
+                                    LaunchedEffect(markdown, row.id(), cleanText) {
+                                        prepareReply(MarkdownRequest(row.id(), cleanText))
+                                    }
+                                }
+                                if (parsed != null) {
+                                    SelectableMarkdownReply(parsed.blocks, streaming || parsed.source != cleanText)
+                                }
+                                val remaining = cleanText.substring(parsed?.source?.length ?: 0)
+                                if (remaining.isNotBlank()) {
+                                    Text(remaining, style = CodexTypography.bodyChat, color = colors.textPrimary)
+                                }
+                            }
                             is ConversationEntry.Message -> {
                                 val row = entry.row
                                 if (row.type() == "userMessage") UserBubble(row, thumbnails, actions)
@@ -609,9 +512,7 @@ fun ChatMessageList(
                         }
                     }
                 }
-                val hasOngoingGroup = state.activeTurn.isNotEmpty() && entries.any {
-                    it is ConversationEntry.Group && it.rows.any { r -> r.turnId() == state.activeTurn && !r.settled() }
-                }
+                val hasOngoingGroup = entries.any { it is ConversationEntry.Group && it.isRunning(state.activeTurn) }
                 if (thinking && !hasOngoingGroup) item("chat-thinking") {
                     ThinkingStatus(checkNotNull(state.responseStartedAt), "")
                 }
@@ -655,7 +556,7 @@ fun ChatMessageList(
             entries.asSequence().filterIsInstance<ConversationEntry.Message>()
                 .filter { it.row.type() == "userMessage" }.take(3).count() == 3
         }
-        if (!following && !nearEnd && entries.isNotEmpty()) {
+        if (!nearEnd && entries.isNotEmpty()) {
             val hasUnreadReply = seenReply != replyMark
             Row(
                 modifier = Modifier.align(Alignment.BottomEnd)
@@ -683,7 +584,10 @@ fun ChatMessageList(
                     }
                 }
                 Surface(
-                    onClick = { jumpRequested = true },
+                    onClick = {
+                        reading.pending = null
+                        scrollScope.launch { list.moveToEnd() }
+                    },
                     color = if (hasUnreadReply) colors.accentSoftBg else colors.surfaceBase,
                     contentColor = colors.accentPrimary,
                     shape = CodexShapes.pill,
@@ -724,10 +628,7 @@ fun ChatMessageList(
                                     showOutline = false
                                     val position = listItems.indexOfFirst { it.key == item.messageKey }
                                     if (position >= 0) {
-                                        following = false
                                         reading.pending = null
-                                        heldSentMessage = null
-                                        sentMessage?.let { onSentMessageHandled(it.id) }
                                         list.requestScrollToItem(position + historyOffset)
                                     }
                                 },
@@ -759,16 +660,6 @@ fun ChatMessageList(
 private fun LazyListState.nearEnd(threshold: Int): Boolean {
     val visible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return true
     return visible.index == layoutInfo.totalItemsCount - 1 && visible.offset + visible.size <= layoutInfo.viewportEndOffset + threshold
-}
-
-/** Zero means the measured content already fits. A negative value identifies an offscreen tail. */
-private fun LazyListState.followOffset(): Int {
-    if (!canScrollForward) return 0
-    val viewport = layoutInfo
-    val tail = viewport.visibleItemsInfo.lastOrNull() ?: return 0
-    val finalIndex = viewport.totalItemsCount - 1
-    if (tail.index < finalIndex) return -viewport.totalItemsCount
-    return (tail.offset + tail.size + viewport.afterContentPadding - viewport.viewportEndOffset).coerceAtLeast(0)
 }
 
 private suspend fun LazyListState.moveToEnd() {

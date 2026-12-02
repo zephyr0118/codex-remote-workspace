@@ -487,8 +487,7 @@ class WorkspaceUiTest {
         }
     }
 
-    @Test fun steeringWhileReadingOlderOutputRevealsTheAcceptedMessage() = withRenderingFixture {
-        val baseline = InstrumentationRegistry.getArguments().getString("steerScrollBaseline") == "true"
+    @Test fun steeringWhileReadingOlderOutputKeepsTheReadingPosition() = withRenderingFixture {
         fun awayFromLatest() = awaitNode("正在阅读较早的输出") {
             it.isVisibleToUser && (matches(it, "回到最新", true) || matches(it, "有新回复", true))
         }
@@ -510,29 +509,19 @@ class WorkspaceUiTest {
         val steer = "preview-format-steer"
         enter(steer)
         val button = awaitNode("插队入口", timeoutMs = 10_000L) { it.isVisibleToUser && matches(it, "插队", true) }
-        val sentAt = SystemClock.elapsedRealtime()
         tapNode(button)
         awaitNode("插队回执已清空输入框", timeoutMs = 8_000L) {
             it.isEditable && it.isVisibleToUser && !matches(it, steer, exact = false)
         }
-        if (baseline) {
-            awayFromLatest()
-            assertTrue(findNow(steer) == null)
-            capture("steer-accepted-offscreen")
-            tap("会话操作")
-            tap("查找会话内容")
-            val search = awaitNode("关键词输入框") { it.isEditable && it.isVisibleToUser }
-            replaceEditorText(search, steer)
-            await("找到 1 条消息")
-            capture("steer-found-in-search")
-            return@withRenderingFixture
-        }
-        awaitNode("已确认的插队消息在当前视野", timeoutMs = 12_000L) {
-            it.isVisibleToUser && !it.isEditable && matches(it, steer, exact = true)
-        }
-        if (!baseline) android.util.Log.i("CodexSteerQa",
-            "submit-to-visible-ms=${SystemClock.elapsedRealtime() - sentAt}")
-        capture("steer-accepted-visible")
+        awayFromLatest()
+        assertTrue(findNow(steer) == null)
+        capture("steer-accepted-offscreen")
+        tap("会话操作")
+        tap("查找会话内容")
+        val search = awaitNode("关键词输入框") { it.isEditable && it.isVisibleToUser }
+        replaceEditorText(search, steer)
+        await("找到 1 条消息")
+        capture("steer-found-in-search")
     }
 
     @Test fun queueMutationsRecoverTheirLostReceipts() = withRenderingFixture {

@@ -154,8 +154,6 @@ internal fun ChatScreen(
         }
     }
     var focusComposer by remember { mutableStateOf(false) }
-    var headerScroll by remember { mutableStateOf(0) }
-    var immersiveReading by remember { mutableStateOf(false) }
     val openThread by rememberUpdatedState(onOpenThread)
     val handleComposerFocus = remember { { focusComposer = false } }
     val changedFiles = state.diffDocument.files.size
@@ -260,12 +258,10 @@ internal fun ChatScreen(
             onRevert = onRevert,
             onAnswer = viewModel::answerMessage,
             onLoadEarlier = viewModel::loadEarlier,
-            onOpenActivity = { viewModel.selectTab(SessionTab.ACTIVITY) },
             onOpenOutput = { viewModel.loadOutput(it.id()) },
             onOpenImage = { viewModel.previewDesktopImage(it.id()) },
             onOpenAttachedImage = viewModel::previewAttachedImage,
             onRetryHistory = viewModel::refresh,
-            onOpenFailedActivity = { row -> revealRow = row; viewModel.selectTab(SessionTab.ACTIVITY) },
             onOpenDiffFile = { path -> revealFile = path; viewModel.selectTab(SessionTab.DIFF) },
             onStarterPrompt = { prompt -> viewModel.editDraft(prompt); focusComposer = true },
         )
@@ -329,24 +325,16 @@ internal fun ChatScreen(
             .navigationBarsPadding().imePadding(),
     ) {
         ChatTopBar(state.title, state.projectName, connection, readyToSend && "thread/start" in state.methods,
-            onBack, onNewThread, showBack, onTitle = {
-            immersiveReading = false
-            viewModel.selectTab(SessionTab.CONVERSATION)
-            headerScroll++
-        }) { openSheet(ChatOverlay.More) }
-        androidx.compose.animation.AnimatedVisibility(!immersiveReading || state.tab != SessionTab.CONVERSATION) {
-            ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
-        }
+            onBack, onNewThread, showBack, onTitle = { viewModel.selectTab(SessionTab.CONVERSATION) }) { openSheet(ChatOverlay.More) }
+        ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
         androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             tabs.SaveableStateProvider(state.tab.name) {
                 when (state.tab) {
                     SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
                         ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
-                            headerScroll = headerScroll, onHeaderScrollConsumed = { headerScroll = 0 },
-                            onImmersiveChange = { immersiveReading = it },
                             unreadTurn = unreadTurn.takeIf { sheet == null && state.output == null && state.mediaPreview == null },
-                            onResultSeen = onResultSeen, onSentMessageHandled = viewModel::consumeSentMessage)
+                            onResultSeen = onResultSeen)
                     }
                     SessionTab.ACTIVITY -> ChatActivityList(
                         state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },

@@ -14,7 +14,6 @@ import local.codex.remote.data.model.PatchLine
 import local.codex.remote.ui.chat.PreparedReply
 import local.codex.remote.ui.chat.ReplyMarkdownCache
 import local.codex.remote.ui.chat.ReadingPosition
-import local.codex.remote.ui.chat.activitySummary
 import local.codex.remote.ui.chat.chatConnectionStatus
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
@@ -206,13 +205,42 @@ class ChatPresentationTest {
         timeline.accept("item/completed", item("after", "agentMessage", "text", "后到的进度", "phase", "partial_answer"))
         val activeEntries = conversationEntries(timeline.view().rows(), activeTurn = "turn-one")
         assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), activeEntries.map { it.key })
+        val activeGroup = activeEntries[1] as ConversationEntry.Group
+        assertTrue(activeGroup.rows.all { it.settled() })
+        assertTrue(activeGroup.isRunning("turn-one"))
 
         val settledEntries = conversationEntries(timeline.view().rows())
         assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), settledEntries.map { it.key })
         val group = settledEntries[1] as ConversationEntry.Group
         assertEquals(listOf("first", "after"), group.rows.map { it.id() })
-        assertEquals("过程消息（2）", activitySummary(group.rows))
+        assertEquals(activeGroup.key, group.key)
+        assertFalse(group.isRunning(""))
         assertEquals(3, timeline.renderedItem("run").exitCode())
+    }
+
+    @Test fun `process text grows under the same key until the turn finishes`() {
+        val timeline = Timeline()
+        val projector = ConversationEntryProjector()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "running")))
+        timeline.accept("item/started", Json.of("turnId", "running", "item",
+            Json.of("type", "agentMessage", "phase", "commentary", "id", "progress", "text", "先检查")))
+        fun progress(): ConversationEntry.Group {
+            val view = timeline.view()
+            return projector.update(view.rows(), view.activeTurn()).filterIsInstance<ConversationEntry.Group>().single()
+        }
+        val before = progress()
+        assertTrue(timeline.acceptDelta("item/agentMessage/delta", "running", "progress", "读取记录", 0))
+        val during = progress()
+        assertEquals(before.key, during.key)
+        assertEquals("先检查读取记录", during.rows.single().text())
+        assertTrue(during.isRunning("running"))
+        timeline.accept("item/completed", Json.of("turnId", "running", "item",
+            Json.of("type", "agentMessage", "phase", "commentary", "id", "progress", "text", "先检查读取记录")))
+        assertTrue(progress().isRunning("running"))
+        timeline.accept("turn/completed", Json.of("turn", Json.of("id", "running", "status", "completed")))
+        val after = progress()
+        assertEquals(before.key, after.key)
+        assertFalse(after.isRunning(timeline.activeTurn()))
     }
 
     @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
