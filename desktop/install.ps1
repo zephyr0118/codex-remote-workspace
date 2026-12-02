@@ -28,6 +28,27 @@ if ($UpdateOnly) {
     if ($targets.Count -eq 0) {
         throw 'The existing Windows bridge pairing could not be found.'
     }
+    $queue = if ($env:CODEX_REMOTE_COCKPIT_QUEUE) { $env:CODEX_REMOTE_COCKPIT_QUEUE }
+        else { Join-Path $env:USERPROFILE '.codex-remote-workspace\cockpit-switch' }
+    if ([IO.Path]::IsPathRooted($queue)) {
+        $workerHome = $queue + '-worker'
+        if (Test-Path -LiteralPath (Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1') -PathType Leaf) {
+            # The running worker reads this script on each activation. No worker restart is needed.
+            $script = 'Start-InstalledCodex.ps1'
+            $target = Join-Path $workerHome $script
+            $staged = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+            $backup = $staged + '.previous'
+            try {
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $staged
+                if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
+                else { [IO.File]::Move($staged, $target) }
+            } finally {
+                foreach ($file in $staged, $backup) {
+                    if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+                }
+            }
+        }
+    }
     $modules = $bundle | Where-Object { $_ -like '*.mjs' }
     foreach ($name in $modules) {
         if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
