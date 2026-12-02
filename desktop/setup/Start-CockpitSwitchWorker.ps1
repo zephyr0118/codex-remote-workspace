@@ -1,7 +1,14 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$QueueDirectory,
+    [Parameter(Mandatory)][string]$NodePath
+)
+
 $ErrorActionPreference = 'Stop'
-$bridgeHome = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
+$bridgeHome = $PSScriptRoot
 $worker = Join-Path $bridgeHome 'cockpit-switch-worker.mjs'
 if (!(Test-Path -LiteralPath $worker -PathType Leaf)) { throw 'The Windows switch worker is missing.' }
+if (![IO.Path]::IsPathRooted($QueueDirectory)) { throw 'Specify the absolute Cockpit switch queue directory.' }
 
 # The supervisor must survive a Cockpit operation that closes the official Codex desktop.
 $ancestor = $PID
@@ -15,13 +22,10 @@ for ($depth=0; $depth -lt 32 -and $ancestor; $depth++) {
     $ancestor = $process.ParentProcessId
 }
 
-$runtime = Join-Path $bridgeHome 'runtime.json'
-$node = if (Test-Path -LiteralPath $runtime -PathType Leaf) {
-    (Get-Content -LiteralPath $runtime -Raw | ConvertFrom-Json).nodePath
+if (!(Test-Path -LiteralPath $NodePath -PathType Leaf)) {
+    $NodePath = (Get-Command node.exe -CommandType Application).Source
 }
-if (!$node -or !(Test-Path -LiteralPath $node -PathType Leaf)) {
-    $node = (Get-Command node.exe -CommandType Application).Source
-}
-$child = Start-Process -FilePath $node -ArgumentList ('"{0}" --supervise' -f $worker) `
+$env:CODEX_REMOTE_COCKPIT_QUEUE = $QueueDirectory
+$child = Start-Process -FilePath $NodePath -ArgumentList ('"{0}" --supervise' -f $worker) `
     -WorkingDirectory $bridgeHome -WindowStyle Hidden -PassThru -Wait
 exit $child.ExitCode

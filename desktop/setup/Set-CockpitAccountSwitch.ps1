@@ -22,7 +22,10 @@ if (!$targets) { throw 'Update the existing Windows bridge before enabling accou
 $marker = 'account-switch.enabled'
 $startup = [Environment]::GetFolderPath('Startup')
 $workerLink = Join-Path $startup 'Codex Remote Cockpit Worker.lnk'
-$heartbeat = Join-Path $env:USERPROFILE '.codex-remote-workspace\cockpit-switch\worker.json'
+$queueDirectory = if ($env:CODEX_REMOTE_COCKPIT_QUEUE) { $env:CODEX_REMOTE_COCKPIT_QUEUE }
+    else { Join-Path $env:USERPROFILE '.codex-remote-workspace\cockpit-switch' }
+if (![IO.Path]::IsPathRooted($queueDirectory)) { throw 'Specify the absolute Cockpit switch queue directory.' }
+$heartbeat = Join-Path $queueDirectory 'worker.json'
 
 if ($Action -eq 'Disable') {
     foreach ($target in $targets) {
@@ -37,13 +40,24 @@ if ($Action -eq 'Disable') {
             !(Test-Path -LiteralPath $CockpitCliPath -PathType Leaf)) {
             throw 'Specify the absolute path to the official cockpit-cli.exe.'
         }
-        $worker = Join-Path $bridgeHome 'cockpit-switch-worker.mjs'
-        if (!(Test-Path -LiteralPath $worker -PathType Leaf)) { throw 'The Windows switch worker is missing.' }
         if (!(Test-Path -LiteralPath $startup -PathType Container)) { throw 'The Windows user Startup folder is missing.' }
-        $bootstrap = Join-Path $bridgeHome 'Start-CockpitSwitchWorker.ps1'
+        # MSIX redirects writes under LocalAppData. Explorer needs the same files outside that redirect.
+        $workerHome = $queueDirectory + '-worker'
+        [void][IO.Directory]::CreateDirectory($workerHome)
+        $bootstrap = Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-CockpitSwitchWorker.ps1') -Destination $bootstrap -Force
+        foreach ($name in 'cockpit-switch-worker.mjs','cockpit-adapter.mjs') {
+            Copy-Item -LiteralPath (Join-Path $bridgeHome $name) -Destination $workerHome -Force
+        }
+        $runtime = Join-Path $bridgeHome 'runtime.json'
+        $node = if (Test-Path -LiteralPath $runtime -PathType Leaf) {
+            (Get-Content -LiteralPath $runtime -Raw | ConvertFrom-Json).nodePath
+        }
+        if (!$node -or !(Test-Path -LiteralPath $node -PathType Leaf)) {
+            $node = (Get-Command node.exe -CommandType Application).Source
+        }
         $sourceHash = (Get-FileHash -LiteralPath $CockpitCliPath).Hash
-        foreach ($directory in (@($bridgeHome) + $targets | Select-Object -Unique)) {
+        foreach ($directory in (@($bridgeHome, $workerHome) + $targets | Select-Object -Unique)) {
             $cli = Join-Path $directory 'cockpit-cli.exe'
             if (!(Test-Path -LiteralPath $cli -PathType Leaf) -or (Get-FileHash -LiteralPath $cli).Hash -ne $sourceHash) {
                 Copy-Item -LiteralPath $CockpitCliPath -Destination $cli -Force
@@ -52,13 +66,18 @@ if ($Action -eq 'Disable') {
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut($workerLink)
         $shortcut.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $shortcut.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $bootstrap
-        $shortcut.WorkingDirectory = $bridgeHome
+        $shortcut.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -QueueDirectory "{1}" -NodePath "{2}"' -f $bootstrap, $queueDirectory, $node
+        $shortcut.WorkingDirectory = $workerHome
         $shortcut.Description = 'Starts the independent Codex Remote Cockpit switch worker.'
         $shortcut.Save()
-        # Startup remains available if Explorer cannot launch the shortcut in this session.
-        $explorer = Join-Path $env:WINDIR 'explorer.exe'
-        Start-Process -FilePath $explorer -ArgumentList ('"{0}"' -f $workerLink) -WindowStyle Hidden
+        try {
+            # Launch in the interactive Explorer process so closing Codex cannot stop the worker.
+            $explorer = New-Object -ComObject Shell.Application
+            $desktop = $explorer.Windows().FindWindowSW(0, 0, 8, 0, 1)
+            $desktop.Document.Application.ShellExecute($shortcut.TargetPath, $shortcut.Arguments, $workerHome, 'open', 0)
+        } catch {
+            Write-Verbose 'The Cockpit worker will start at the next Windows sign-in.'
+        }
     }
     foreach ($target in $targets) {
         [IO.File]::WriteAllText((Join-Path $target $marker), "enabled`n")

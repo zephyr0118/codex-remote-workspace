@@ -38,6 +38,8 @@ powershell.exe -NoProfile -File .\Set-CockpitAccountSwitch.ps1 -Action Enable
 
 手机的账号选择器显示所选电脑的账号。Codex 已保存并可核实身份的登录可由 Codex 原生切换。若要通过 Cockpit 1.5.5 添加额外可切换的账号，需要与已安装 Cockpit 兼容的官方 `cockpit-cli.exe` Windows 构建。启用时可用 `-CockpitCliPath` 指定本机路径，切号组件随后随当前 Windows 用户登录启动。Cockpit 的桌面账号自动化须处于可用状态。只有能核实目标身份的账号可用于远程切换。用 `-Action Status` 查看组件就绪状态。用 `-Action Disable` 取消后续远程切号授权，下次打开 Codex 时生效。
 
+Windows 如果没有所需的 CLI 构建，可以从 Cockpit 的相应发布标签用 Rust MSVC 工具链和 Visual Studio C++ Build Tools 编译，例如在 Cockpit v1.5.5 源码根目录执行 `cargo build --locked --release --package cockpit-cli`。在每台电脑上启用时，用 `-CockpitCliPath` 指向与该电脑架构兼容的 `target\release\cockpit-cli.exe`。安装脚本按当前 Windows 用户定位桥接和启动目录，电脑继续使用自己的配对。 [Cockpit Tools v1.5.5](https://github.com/jlcodes99/cockpit-tools/tree/v1.5.5)
+
 电脑有正在运行的任务或未处理的审批时，手机会提示等它们结束后再切换。手机在重连后会查回同一次切换结果，由 Codex 核实已生效的账号和工作区。能访问原会话时，可返回该会话继续发送，否则可在同一项目新建会话。切换后需确认再发送草稿。账号凭据始终由本机的 Codex 或 Cockpit 管理。
 
 ## 还原设置
