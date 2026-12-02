@@ -94,6 +94,11 @@ internal sealed interface ConversationListItem {
         override val contentType = "markdown-block"
     }
 
+    data class StreamingTail(val rowId: String, val text: String) : ConversationListItem {
+        override val key = "${replyAnchor(rowId)}/streaming"
+        override val contentType = "streaming-tail"
+    }
+
     data class ReplyFooter(val row: Timeline.RenderRow) : ConversationListItem {
         override val key = "${replyAnchor(row.id())}/footer"
         override val contentType = "reply-footer"
@@ -209,17 +214,25 @@ private fun MutableList<ConversationListItem>.appendConversationItems(
             return@forEach
         }
 
-        if (prepared == null) {
+        if (prepared == null || prepared.blocks.isEmpty() || !cleanText.startsWith(prepared.source)) {
             add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), cleanText)))
-        } else if (prepared.blocks.isEmpty()) {
-            // Keep the first key even when a stream consists only of Markdown whitespace.
-            add(ConversationListItem.AwaitingReply(MarkdownRequest(row.id(), prepared.source)))
-        } else if (sharedMarkdownSelection(prepared)) {
-            add(ConversationListItem.ReplyContent(row.id(), prepared.blocks, streaming || prepared.source != cleanText))
         } else {
-            prepared.blocks.forEachIndexed { index, block ->
-                add(ConversationListItem.Block(row.id(), index, block,
-                    index == prepared.blocks.lastIndex && (streaming || prepared.source != cleanText)))
+            val partial = streaming || prepared.source != cleanText
+            if (sharedMarkdownSelection(prepared)) {
+                add(ConversationListItem.ReplyContent(row.id(), prepared.blocks, partial))
+            } else {
+                prepared.blocks.forEachIndexed { index, block ->
+                    add(ConversationListItem.Block(row.id(), index, block, index == prepared.blocks.lastIndex && partial))
+                }
+            }
+            // Show newly arrived text while the incremental Markdown parser catches up.
+            if (partial && cleanText.length > prepared.source.length) {
+                val start = maxOf(prepared.source.length, cleanText.length - 800)
+                val tail = cleanText.substring(start).dropWhile { it.isLowSurrogate() }
+                if (tail.isNotBlank()) {
+                    val prefix = if (start > prepared.source.length) "…" else ""
+                    add(ConversationListItem.StreamingTail(row.id(), prefix + tail))
+                }
             }
         }
         if (row.hasReplyFooter(cleanText)) add(ConversationListItem.ReplyFooter(row))

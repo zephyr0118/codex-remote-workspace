@@ -716,6 +716,9 @@ class ChatViewModel(
                 responseStartedAt = state.responseStartedAt.takeUnless {
                     state.activeTurn.isNotEmpty() && view.activeTurn().isEmpty() && !state.composer.sending
                 },
+                output = state.output?.let { output ->
+                    timeline.renderedItem(output.itemId)?.let { output.copy(text = it.outputText()) } ?: output
+                },
                 latestStatus = view.latestStatus(), diff = view.diff(), latestRequestTokens = view.latestRequestTokens(),
                 contextWindow = view.contextWindow(), history = state.history.copy(loaded = loaded ?: state.history.loaded,
                     canLoadEarlier = history.canLoadEarlier, hasGap = history.hasGap, error = error ?: state.history.error))
@@ -1114,10 +1117,9 @@ class ChatViewModel(
     fun loadOutput(itemId: String) {
         val item = timeline.renderedItem(itemId) ?: return
         outputJob?.cancel()
-        val truncated = if (item.clipped()) "\n\n… 单项内容达到手机显示上限" else ""
         val canFetch = supports("thread/items/read") && item.turnId().isNotEmpty() && repository.synchronization.value.ready
         val fetch = canFetch && (item.outputDeferred() || (item.clipped() && item.fromHistory()))
-        mutableState.update { it.copy(output = OutputUiState(itemId, item.title(), item.text() + truncated, loading = fetch, markdown = item.type() == "agentMessage")) }
+        mutableState.update { it.copy(output = OutputUiState(itemId, item.title(), item.outputText(), loading = fetch, markdown = item.type() == "agentMessage")) }
         if (!fetch) return
         val requestGeneration = generation
         outputJob = viewModelScope.launch {
@@ -1133,14 +1135,16 @@ class ChatViewModel(
                     cacheChanged()
                 }
                 val loaded = timeline.renderedItem(itemId) ?: return@launch
-                val suffix = if (loaded.clipped()) "\n\n… 单项内容达到手机显示上限" else ""
-                mutableState.update { it.copy(output = OutputUiState(itemId, loaded.title(), loaded.text() + suffix, markdown = loaded.type() == "agentMessage")) }
+                mutableState.update { it.copy(output = OutputUiState(itemId, loaded.title(), loaded.outputText(), markdown = loaded.type() == "agentMessage")) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (requestGeneration == generation) mutableState.update { it.copy(output = it.output?.copy(loading = false, error = failure.message.orEmpty())) }
             }
         }
     }
+
+    private fun Timeline.RenderRow.outputText(): String =
+        if (clipped()) text() + "\n\n… 单项内容达到手机显示上限" else text()
 
     fun dismissOutput() {
         outputJob?.cancel()

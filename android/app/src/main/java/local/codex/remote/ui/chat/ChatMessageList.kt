@@ -260,22 +260,24 @@ fun ChatMessageList(
     val entryProjector = remember(state.threadId, profile) { ConversationEntryProjector() }
     val listProjector = remember(state.threadId, profile) { ConversationListProjector() }
     val projectionWorker = remember(entryProjector) { Dispatchers.Default.limitedParallelism(1) }
-    var projectedEntries by remember(entryProjector) {
-        mutableStateOf<List<ConversationEntry>?>(null, referentialEqualityPolicy())
-    }
-    LaunchedEffect(entryProjector, state.rows, state.activeTurn) {
-        projectedEntries = withContext(projectionWorker) { entryProjector.update(state.rows, state.activeTurn) }
-    }
-    val entries = projectedEntries.orEmpty()
     val markdown = remember(state.threadId, profile) { ReplyMarkdownCache() }
     val thumbnails = remember(state.threadId, profile) { MessageThumbnails() }
     val documents = markdown.documents
-    var listItems by remember(listProjector) {
-        mutableStateOf<List<ConversationListItem>>(emptyList(), referentialEqualityPolicy())
+    val projectionInput by rememberUpdatedState(Triple(state.rows, state.activeTurn, documents))
+    var projection by remember(entryProjector) {
+        mutableStateOf<Pair<List<ConversationEntry>, List<ConversationListItem>>?>(null, referentialEqualityPolicy())
     }
-    LaunchedEffect(listProjector, entries, state.activeTurn, documents) {
-        listItems = withContext(projectionWorker) { listProjector.update(entries, state.activeTurn, documents) }
+    LaunchedEffect(entryProjector, listProjector) {
+        // A newer frame can replace a queued frame but must let the current projection finish.
+        snapshotFlow { projectionInput }.conflate().collect { (rows, activeTurn, parsedReplies) ->
+            projection = withContext(projectionWorker) {
+                val entries = entryProjector.update(rows, activeTurn)
+                entries to listProjector.update(entries, activeTurn, parsedReplies)
+            }
+        }
     }
+    val entries = projection?.first.orEmpty()
+    val listItems = projection?.second.orEmpty()
     val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
         state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
     })
@@ -553,6 +555,13 @@ fun ChatMessageList(
                         is ConversationListItem.DateMarker -> ConversationDate(item.epochMs)
                         is ConversationListItem.Block -> SelectableMarkdownBlock(item.value, item.partial)
                         is ConversationListItem.ReplyContent -> SelectableMarkdownReply(item.value, item.partial)
+                        is ConversationListItem.StreamingTail -> Text(
+                            item.text,
+                            color = colors.textPrimary,
+                            style = CodexTypography.bodyChat,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         is ConversationListItem.AwaitingReply -> {
                             if (item.request.rowId !in runningReplies) {
                                 LaunchedEffect(markdown, item.request) { prepareReply(item.request) }
@@ -609,7 +618,7 @@ fun ChatMessageList(
                 }
             }
         }
-        if (projectedEntries?.isEmpty() == true && !thinking &&
+        if (projection?.first?.isEmpty() == true && !thinking &&
             state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
             Column(
                 modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),

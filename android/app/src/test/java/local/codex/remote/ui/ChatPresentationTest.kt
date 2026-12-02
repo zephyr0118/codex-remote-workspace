@@ -242,6 +242,43 @@ class ChatPresentationTest {
         assertEquals(complete, (finished.last() as ConversationListItem.ReplyFooter).row.text())
     }
 
+    @Test fun `new reply and command output are present before the turn completes`() {
+        val timeline = Timeline()
+        val entries = ConversationEntryProjector()
+        val list = ConversationListProjector()
+        val parser = StreamingMarkdownDocument()
+        val parsed = "已经格式化的 **回复**"
+        val more = "，刚收到的新文字"
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "running")))
+        timeline.accept("item/started", Json.of("turnId", "running",
+            "item", Json.of("type", "commandExecution", "id", "command", "command", "test")))
+        assertTrue(timeline.acceptDelta("item/commandExecution/outputDelta", "running", "command", "执行中收到的输出", 0))
+        assertTrue(timeline.acceptDelta("item/agentMessage/delta", "running", "reply", parsed, 0))
+        val prepared = PreparedReply(parsed, parser.update(parsed))
+        fun project(document: PreparedReply): List<ConversationListItem> {
+            val view = timeline.view()
+            return list.update(entries.update(view.rows(), view.activeTurn()), view.activeTurn(), mapOf("reply" to document))
+        }
+        val initial = project(prepared)
+        assertTrue(timeline.acceptDelta("item/agentMessage/delta", "running", "reply", more, 0))
+        val intermediate = project(prepared)
+        val activity = intermediate.filterIsInstance<ConversationListItem.Original>().map { it.entry }
+            .filterIsInstance<ConversationEntry.Group>().single()
+        assertEquals("running", timeline.activeTurn())
+        assertEquals("执行中收到的输出", activity.rows.single().text())
+        assertSame(initial.filterIsInstance<ConversationListItem.ReplyContent>().single().value,
+            intermediate.filterIsInstance<ConversationListItem.ReplyContent>().single().value)
+        val tail = intermediate.filterIsInstance<ConversationListItem.StreamingTail>().single()
+        assertEquals(more, tail.text)
+        assertEquals("message/reply/streaming", tail.key)
+
+        val completeSource = parsed + more
+        val caughtUp = project(PreparedReply(completeSource, parser.update(completeSource)))
+        assertTrue(caughtUp.none { it is ConversationListItem.StreamingTail })
+        assertEquals(listOf(MarkdownBlock.Paragraph(completeSource)),
+            caughtUp.filterIsInstance<ConversationListItem.ReplyContent>().single().value)
+    }
+
     @Test fun `streaming projections keep the settled prefix and match full rebuilds after history changes`() {
         val timeline = Timeline()
         val entries = ConversationEntryProjector()

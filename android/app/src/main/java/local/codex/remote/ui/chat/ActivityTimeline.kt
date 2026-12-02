@@ -40,6 +40,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -298,8 +299,12 @@ private fun LiveCommandOutput(output: String) {
     val colors = CodexTheme.colors
     val scroll = rememberScrollState()
     var follow by remember { mutableStateOf(true) }
-    LaunchedEffect(output) {
-        if (follow) scroll.scrollTo(scroll.maxValue)
+    LaunchedEffect(scroll, follow) {
+        if (follow) {
+            snapshotFlow { scroll.maxValue }.collect { end ->
+                if (end != Int.MAX_VALUE) scroll.scrollTo(end)
+            }
+        }
     }
     SelectionContainer {
         Box(Modifier.fillMaxWidth().heightIn(max = 135.dp).background(colors.codeBg, CodexShapes.field)

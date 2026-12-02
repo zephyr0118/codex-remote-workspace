@@ -445,6 +445,9 @@ class WorkspaceUiTest {
     @Test fun deterministicStreamingTurnCanBeStopped() = withRenderingFixture {
         enterFixturePrompt("preview-format-stop")
         await("停止当前执行")
+        awaitNode("任务运行中显示流式回复", freshTree = true) {
+            it.isVisibleToUser && matches(it, "STOP-QA-START", false)
+        }
         tap("停止当前执行")
         await("停止这一轮")
         tap("停止")

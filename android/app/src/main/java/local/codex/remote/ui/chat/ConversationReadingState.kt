@@ -38,6 +38,7 @@ internal fun LazyListState.captureReadingPosition(
     val item = items.getOrNull(first.index - leadingItems)?.takeIf { it.key == first.key } ?: return null
     val messageKey = when (item) {
         is ConversationListItem.Block -> replyAnchor(item.rowId)
+        is ConversationListItem.StreamingTail -> replyAnchor(item.rowId)
         is ConversationListItem.ReplyFooter -> replyAnchor(item.row.id())
         is ConversationListItem.DateMarker -> item.before
         else -> item.key
