@@ -76,12 +76,21 @@ internal class SessionHistory(
 
     suspend fun refresh() {
         val priorActive = timeline.activeTurn()
+        if (legacy && supports(CONVERSATION)) {
+            // Cached turn cursors cannot be used with the conversation item endpoint.
+            legacy = false
+            older = null
+            gap = null
+            forward = ""
+            needOlder = false
+            reachedStart = false
+        }
         try {
             try { synchronizeLatest() }
             catch (failure: RemoteException) {
-                if (!supports(ITEMS) || legacy || failure.isUnmaterialized()) throw failure
+                if (!supportsItemPages() || failure.isUnmaterialized()) throw failure
             }
-            if (supports(ITEMS) && !legacy) {
+            if (supportsItemPages() && !legacy) {
                 try {
                     if (!loadForward()) loadDescending(null, catchUp = timeline.hasNativeItems())
                 } catch (failure: RemoteException) {
@@ -100,7 +109,7 @@ internal class SessionHistory(
     }
 
     suspend fun refreshLiveTail(turn: String): Boolean {
-        if (turn.isEmpty() || turn != timeline.activeTurn() || !supports(ITEMS)) return false
+        if (turn.isEmpty() || turn != timeline.activeTurn() || !supportsItemPages()) return false
         val revision = timeline.revision()
         val page = itemPage("", "desc", 24, turn)
         // Let the bridge's queued live deltas arrive before applying a quiet-stream snapshot.
@@ -112,7 +121,7 @@ internal class SessionHistory(
         if (needOlder) {
             needOlder = false
             try {
-                if (legacy || !supports(ITEMS)) loadLegacy(null)
+                if (legacy || !supportsItemPages()) loadLegacy(null)
                 else loadDescending(null, catchUp = false)
             }
             catch (failure: Exception) { needOlder = true; throw failure }
@@ -120,7 +129,7 @@ internal class SessionHistory(
         }
         val missing = gap
         if (missing != null) loadDescending(missing, catchUp = true)
-        else older?.let { if (legacy || !supports(ITEMS)) loadLegacy(it) else loadDescending(it, catchUp = false) }
+        else older?.let { if (legacy || !supportsItemPages()) loadLegacy(it) else loadDescending(it, catchUp = false) }
     }
 
     suspend fun loadAllEarlier(onBatch: () -> Unit = {}) {
@@ -222,7 +231,7 @@ internal class SessionHistory(
 
     private suspend fun loadLegacy(start: Cursor?) {
         var limit = 8
-        var view = "full"
+        var view = if (supportsItemPages()) "notLoaded" else "full"
         val revision = timeline.revision()
         val token = start?.token.orEmpty()
         while (true) {
@@ -258,12 +267,14 @@ internal class SessionHistory(
                 when {
                     !failure.tooLarge() -> throw failure
                     limit > 1 -> limit = (limit / 4).coerceAtLeast(1)
-                    view == "full" && supports(ITEMS) -> view = "notLoaded"
+                    view == "full" && supportsItemPages() -> view = "notLoaded"
                     else -> throw failure
                 }
             }
         }
     }
+
+    private fun supportsItemPages(): Boolean = supports(CONVERSATION) || supports(ITEMS)
 
     private suspend fun itemPage(cursor: String, direction: String,
         initialLimit: Int = if (supports(CONVERSATION)) 80 else 24, turn: String = ""): JSONObject {

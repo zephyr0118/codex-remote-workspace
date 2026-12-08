@@ -56,7 +56,7 @@ class ConversationProjectionBenchmark {
                 if (index >= 10) samples.add(elapsed)
                 return projected
             }
-            val full = { measure(baseline) { conversationListItems(conversationEntries(rows, turn), turn, docs) } }
+            val full = { measure(baseline) { conversationListItems(conversationEntries(rows), turn, docs) } }
             val reuse = { measure(candidate) { items.update(entries.update(rows, turn), turn, docs) } }
             if (index % 2 == 0) assertEquals(full(), reuse()) else assertEquals(reuse(), full())
         }

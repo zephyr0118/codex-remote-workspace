@@ -121,7 +121,9 @@ internal fun ProcessMessages(
             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.statusRunning)
+            if (running && group.rows.any { !it.settled() }) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.statusRunning)
+            }
             Text("过程消息（${group.rows.size}）", Modifier.weight(1f),
                 style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
             Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,

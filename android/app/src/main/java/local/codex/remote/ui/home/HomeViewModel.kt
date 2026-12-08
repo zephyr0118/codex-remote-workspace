@@ -218,12 +218,13 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     val memory = repository.getMemoryThreadCache(scope, thread.id)
                     val previous = memory ?: disk
                     val header = previous?.header()
-                    if (header?.optLong("catalogUpdatedAt", -1L) == thread.updatedAt) {
+                    val methods = repository.capabilities.value.methods
+                    val legacyCanUpgrade = header?.optBoolean("legacyHistory") == true && SessionHistory.CONVERSATION in methods
+                    if (header?.optLong("catalogUpdatedAt", -1L) == thread.updatedAt && !legacyCanUpgrade) {
                         if (memory == null && disk != null) repository.putMemoryThreadCache(scope, thread.id, disk)
                         prefetchedAt[thread.id] = thread.updatedAt
                         continue
                     }
-                    val methods = repository.capabilities.value.methods
                     val record = withContext(Dispatchers.Default) {
                         val timeline = Timeline()
                         if (previous != null) timeline.restore(previous.snapshot.conversationOnly())

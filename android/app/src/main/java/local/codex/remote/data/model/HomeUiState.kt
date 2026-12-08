@@ -65,13 +65,15 @@ data class HomeUiState(
     val lastVerifiedAt: Long = 0L,
     val actionError: String = "",
 ) {
+    fun hasUnreadResult(thread: ThreadUiState): Boolean = !thread.running && thread.id in unreadResultIds
+
     val visibleThreads: List<ThreadUiState>
         get() {
             val source = if (filter == HomeFilter.ARCHIVED) archivedThreads else threads
             val term = query.trim()
             return source.filter { thread ->
                 (filter != HomeFilter.RUNNING || thread.running) &&
-                    (filter != HomeFilter.UNREAD || thread.id in unreadResultIds) &&
+                    (filter != HomeFilter.UNREAD || hasUnreadResult(thread)) &&
                     (selectedProject.isEmpty() || thread.projectId == selectedProject) &&
                     (term.isEmpty() || thread.title.contains(term, ignoreCase = true) ||
                         thread.projectName.contains(term, ignoreCase = true) ||

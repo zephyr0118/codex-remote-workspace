@@ -159,7 +159,7 @@ class V5UxHelpersTest {
             Json.of("turnId", "t1", "item", Json.of("id", "m2", "type", "agentMessage", "text", "总览图二的 Excel 已重新下载。"), "completedAtMs", 2L),
             Json.of("turnId", "t1", "item", Json.of("id", "m1", "type", "agentMessage", "text", "::browser-complete{title=\"Checked available browser sessions\"}"), "completedAtMs", 1L),
         ), "", timeline.revision())
-        val entries = conversationEntries(timeline.view().rows(), activeTurn = "")
+        val entries = conversationEntries(timeline.view().rows())
         assertEquals(1, entries.size)
         assertTrue(entries.single() is ConversationEntry.Message)
         assertEquals("m2", (entries.single() as ConversationEntry.Message).row.id())

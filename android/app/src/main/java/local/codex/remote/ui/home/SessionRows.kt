@@ -102,7 +102,7 @@ internal fun HomeSessionRow(
 ) {
     val colors = CodexTheme.colors
     val pendingKind = remember(state.pending, thread.id) { state.pending.firstOrNull { it.threadId == thread.id }?.kind }
-    val unread = thread.id in state.unreadResultIds
+    val unread = state.hasUnreadResult(thread)
     val open = { actions.onThread(thread.id) }
     val available = buildList {
         if (unread) {

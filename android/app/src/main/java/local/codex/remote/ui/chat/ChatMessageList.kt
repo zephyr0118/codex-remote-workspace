@@ -167,50 +167,31 @@ private fun hiddenInternalReply(row: Timeline.RenderRow): Boolean =
 
 private val processPhases = setOf("commentary", "partial_answer", "partialAnswer")
 
-internal fun conversationEntries(rows: List<Timeline.RenderRow>, activeTurn: String = ""): List<ConversationEntry> {
-    fun groupKey(row: Timeline.RenderRow) = row.turnId().let { if (it.isEmpty()) "activity/${row.id()}" else "turn/$it" }
-    val visibleRows = rows.filter { it.isChatMessage() && !hiddenInternalReply(it) }
-    val finalReplyByTurn = hashMapOf<String, String>()
-    val explicitFinalTurns = hashSetOf<String>()
-    for (row in visibleRows) {
-        val turn = row.turnId()
-        if (turn.isNotEmpty() && turn != activeTurn && row.type() == "agentMessage" &&
-            row.phase() !in processPhases && !row.questionFallback() && row.questions().isEmpty()) {
-            if (row.phase() == "final_answer") explicitFinalTurns.add(turn)
-            else if (turn in explicitFinalTurns) continue
-            finalReplyByTurn[turn] = row.id()
-        }
-    }
-    fun isFoldedProcess(row: Timeline.RenderRow): Boolean {
-        if (row.type() != "agentMessage") return false
-        if (row.questionFallback() || row.questions().isNotEmpty()) return false
-        if (row.phase() in processPhases) return true
-        if (row.phase() == "final_answer") return false
-        val turn = row.turnId()
-        if (turn.isEmpty() || turn == activeTurn) return false
-        val finalId = finalReplyByTurn[turn] ?: return false
-        return row.id() != finalId
-    }
-    val activities = visibleRows.asSequence().filter(::isFoldedProcess).groupBy(::groupKey)
-    val emitted = mutableSetOf<String>()
+internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<ConversationEntry> {
     val result = mutableListOf<ConversationEntry>()
-    for (row in visibleRows) {
-        val key = groupKey(row)
-        if (isFoldedProcess(row)) {
-            val turn = row.turnId()
-            // For settled turns that have a final reply, defer emitting the group until right before the final reply
-            // so late reasoning/tool items never appear after the final answer (aligned with official Codex).
-            if (turn.isEmpty() || turn == activeTurn || finalReplyByTurn[turn] == null) {
-                if (emitted.add(key)) result += ConversationEntry.Group(key, activities.getValue(key))
-            }
+    val groupKeys = mutableSetOf<String>()
+    var pending = mutableListOf<Timeline.RenderRow>()
+    fun flushProcess() {
+        val first = pending.firstOrNull() ?: return
+        val turn = first.turnId()
+        val base = if (turn.isEmpty()) "activity/${first.id()}" else "turn/$turn"
+        val key = if (groupKeys.add(base)) base else "$base/${first.id()}"
+        result += ConversationEntry.Group(key, pending)
+        pending = mutableListOf()
+    }
+    for (row in rows) {
+        if (!row.isChatMessage() || hiddenInternalReply(row)) continue
+        val process = row.type() == "agentMessage" && row.phase() in processPhases &&
+            !row.questionFallback() && row.questions().isEmpty()
+        if (process) {
+            if (pending.isNotEmpty() && (row.turnId().isEmpty() || pending.first().turnId() != row.turnId())) flushProcess()
+            pending += row
         } else {
-            val turn = row.turnId()
-            if (turn.isNotEmpty() && finalReplyByTurn[turn] == row.id() && activities.containsKey(key) && emitted.add(key)) {
-                result += ConversationEntry.Group(key, activities.getValue(key))
-            }
+            flushProcess()
             result += ConversationEntry.Message(row)
         }
     }
+    flushProcess()
     return result
 }
 
@@ -238,7 +219,7 @@ internal class ConversationEntryProjector {
                 previousEntry.copy(rows = JoinedChatList(previousEntry.rows.withoutTail(), listOf(tail)))
             } else ConversationEntry.Message(tail)
             JoinedChatList(published.withoutTail(), listOf(entry))
-        } else conversationEntries(rows, activeTurn)
+        } else conversationEntries(rows)
         publishedRows = rows
         publishedTurn = activeTurn
         published = next

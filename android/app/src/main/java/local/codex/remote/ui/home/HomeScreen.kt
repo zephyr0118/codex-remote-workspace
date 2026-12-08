@@ -394,7 +394,7 @@ private fun CompactPillChip(
 @Composable
 private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
     val resultCount = remember(state.threads, state.unreadResultIds) {
-        state.threads.count { it.id in state.unreadResultIds }
+        state.threads.count(state::hasUnreadResult)
     }
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())

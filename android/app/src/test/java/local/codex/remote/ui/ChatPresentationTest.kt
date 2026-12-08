@@ -220,18 +220,23 @@ class ChatPresentationTest {
         timeline.accept("item/completed", item("reason", "reasoning", "summary", JSONArray().put("分析已完成")))
         timeline.accept("item/completed", item("first", "agentMessage", "text", "普通进度", "phase", "commentary"))
         timeline.accept("item/completed", item("run", "commandExecution", "exitCode", 3, "command", "npm test"))
+        timeline.accept("item/completed", item("steer", "userMessage", "content",
+            JSONArray().put(Json.of("type", "text", "text", "补充要求"))))
+        timeline.accept("item/completed", item("next", "agentMessage", "text", "根据补充继续", "phase", "commentary"))
         timeline.accept("item/completed", item("last", "agentMessage", "text", "最终说明", "phase", "final_answer"))
         timeline.accept("item/completed", item("after", "agentMessage", "text", "后到的进度", "phase", "partial_answer"))
-        val activeEntries = conversationEntries(timeline.view().rows(), activeTurn = "turn-one")
-        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), activeEntries.map { it.key })
+        val activeEntries = conversationEntries(timeline.view().rows())
+        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/steer", "turn/turn-one/next",
+            "message/last", "turn/turn-one/after"), activeEntries.map { it.key })
         val activeGroup = activeEntries[1] as ConversationEntry.Group
         assertTrue(activeGroup.rows.all { it.settled() })
         assertTrue(activeGroup.isRunning("turn-one"))
 
         val settledEntries = conversationEntries(timeline.view().rows())
-        assertEquals(listOf("message/visible-user", "turn/turn-one", "message/last"), settledEntries.map { it.key })
+        assertEquals(activeEntries.map { it.key }, settledEntries.map { it.key })
         val group = settledEntries[1] as ConversationEntry.Group
-        assertEquals(listOf("first", "after"), group.rows.map { it.id() })
+        assertEquals(listOf("first"), group.rows.map { it.id() })
+        assertEquals(listOf("next"), (settledEntries[3] as ConversationEntry.Group).rows.map { it.id() })
         assertEquals(activeGroup.key, group.key)
         assertFalse(group.isRunning(""))
         assertEquals(3, timeline.renderedItem("run").exitCode())
@@ -390,7 +395,7 @@ class ChatPresentationTest {
         fun check(activeTurn: String, documents: Map<String, PreparedReply>): List<ConversationListItem> {
             val rows = timeline.view().rows()
             val currentEntries = entries.update(rows, activeTurn)
-            val reference = conversationEntries(rows, activeTurn)
+            val reference = conversationEntries(rows)
             assertEquals(reference, currentEntries)
             return list.update(currentEntries, activeTurn, documents).also {
                 assertEquals(conversationListItems(reference, activeTurn, documents), it)

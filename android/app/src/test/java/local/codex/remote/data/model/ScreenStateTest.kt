@@ -19,6 +19,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScreenStateTest {
+    @Test fun `next active turn leaves the pending results filter and count during execution`() {
+        val active = ThreadUiState("working", "正在执行", status = "active")
+        val finished = ThreadUiState("finished", "已完成", status = "idle")
+        val home = HomeUiState(ConnectionState(), SynchronizationState(), filter = HomeFilter.UNREAD,
+            threads = listOf(active, finished), unreadResultIds = setOf(active.id, finished.id))
+        assertFalse(home.hasUnreadResult(active))
+        assertEquals(listOf(finished.id), home.visibleThreads.map { it.id })
+        assertEquals(1, home.threads.count(home::hasUnreadResult))
+        assertEquals(listOf(active.id), home.copy(filter = HomeFilter.RUNNING).visibleThreads.map { it.id })
+        val after = home.copy(threads = listOf(active.copy(status = "idle"), finished))
+        assertEquals(listOf(active.id, finished.id), after.visibleThreads.map { it.id })
+    }
+
     @Test fun `live reconciliation requests only the active turn and defers to new streaming text`() = runTest {
         val timeline = Timeline()
         timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
@@ -178,6 +191,27 @@ class ScreenStateTest {
         history.refresh()
         assertEquals(listOf(24, 6, 1), attempts)
         assertEquals("resumed", timeline.view().rows().single().id())
+    }
+
+    @Test fun `an oversized turn cannot keep a modern text history on its legacy cursor`() = runTest {
+        val timeline = Timeline()
+        timeline.mergeEntries(listOf(entry("saved")), "", timeline.revision())
+        val requests = mutableListOf<String>()
+        val history = SessionHistory("chat", timeline, { it in setOf("thread/turns/list", SessionHistory.CONVERSATION) }) { method, args ->
+            requests += method
+            if (method == "thread/turns/list") {
+                assertEquals("notLoaded", args.getString("itemsView"))
+                throw RemoteException("结果过大，请缩小页面大小后重试")
+            }
+            assertEquals("", Json.string(args, "cursor"))
+            page("", entry("latest"), entry("saved"))
+        }
+        history.restoreCheckpoint(Json.of("legacyHistory", true, "olderCursor", "old-turn-cursor", "olderAnchor", "saved"))
+        history.refresh()
+        history.loadAllEarlier()
+        assertEquals(listOf("thread/turns/list", SessionHistory.CONVERSATION), requests)
+        assertEquals(listOf("saved", "latest"), timeline.view().rows().map { it.id() })
+        assertFalse(history.checkpoint(timeline.conversationSnapshot()).optBoolean("legacyHistory"))
     }
 
     @Test fun `transfer progress is safe for empty exact and clamped byte counts`() {
