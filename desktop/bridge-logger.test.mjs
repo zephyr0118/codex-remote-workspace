@@ -124,11 +124,17 @@ test("Windows diagnostics validate an isolated pairing and redact the log tail",
 
   const script = fileURLToPath(new URL("../scripts/Check-Status.ps1", import.meta.url));
   const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // Exercise the diagnostic output without waiting for the runner's installed-app inventory.
   const { stdout } = await promisify(execFile)(powershell, ["-NoProfile", "-NonInteractive", "-File", script,
-    "-ConfigPath", config, "-LogDirectory", logs], { windowsHide: true, timeout: 12_000 });
+    "-ConfigPath", config, "-LogDirectory", logs], {
+    env: { ...process.env, CODEX_REMOTE_OFFICIAL_PATH: join(folder, "missing-codex.exe") },
+    windowsHide: true,
+    timeout: 30_000,
+  });
   assert.match(stdout, /Pairing file\s+valid/u);
   assert.match(stdout, /Relay \/healthz\s+healthy/u);
   assert.match(stdout, /Bridge owner\s+running \(Node PID /u);
+  assert.match(stdout, /Codex executable\s+configured executable invalid/u);
   assert.match(stdout, /"method":"unknown"/u);
   assert.match(stdout, /"event":"relay_online","reconnects":1/u);
   for (const sample of [key, token, secret, "SensitiveMethod"]) assert.ok(!stdout.includes(sample));
