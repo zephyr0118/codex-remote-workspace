@@ -649,15 +649,16 @@ class WorkspaceUiTest {
         try {
             val first = ResultInbox(settings)
             first.select("computer-a")
-            first.finish("computer-a", "shared-thread-id", "turn-a")
+            first.finish("computer-a", "shared-thread-id", "turn-a", epoch = "epoch-a", sequence = 12)
             first.select("computer-b")
-            first.finish("computer-b", "shared-thread-id", "turn-b")
+            first.finish("computer-b", "shared-thread-id", "turn-b", epoch = "epoch-b", sequence = 24)
             first.markSeen("computer-a", "shared-thread-id", "turn-a")
 
             val restored = ResultInbox(settings)
             restored.select("computer-a")
             assertEquals(mapOf("shared-thread-id" to "turn-a"), restored.unread.value.turns)
             restored.markSeen("computer-a", "shared-thread-id", "turn-a")
+            restored.finish("computer-a", "shared-thread-id", "older-turn-a", epoch = "epoch-a", sequence = 11)
             restored.select("computer-b")
             assertEquals(mapOf("shared-thread-id" to "turn-b"), restored.unread.value.turns)
             restored.select("computer-a")
