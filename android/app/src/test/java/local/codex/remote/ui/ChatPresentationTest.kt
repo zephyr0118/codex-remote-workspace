@@ -262,6 +262,21 @@ class ChatPresentationTest {
         assertFalse(after.isRunning(timeline.activeTurn()))
     }
 
+    @Test fun `each process message keeps the paragraphs from its own native item`() {
+        val timeline = Timeline()
+        val first = "先检查这段\n\n同一条消息的第二段。"
+        val next = "另一条独立进度。"
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+            Json.of("type", "agentMessage", "phase", "commentary", "id", "first", "text", first)))
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+            Json.of("type", "agentMessage", "phase", "commentary", "id", "next", "text", next)))
+        val group = conversationEntries(timeline.view().rows()).single() as ConversationEntry.Group
+        assertEquals(listOf("first", "next"), group.rows.map { it.id() })
+        assertEquals(listOf(first, next), group.rows.map { it.text() })
+        assertEquals(listOf(MarkdownBlock.Paragraph("先检查这段"), MarkdownBlock.Paragraph("同一条消息的第二段。")),
+            StreamingMarkdownDocument().update(group.rows.first().text()))
+    }
+
     @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
         val timeline = Timeline()
         val parser = StreamingMarkdownDocument()

@@ -481,19 +481,18 @@ fun ChatMessageList(
                         is ConversationListItem.Original -> when (val entry = item.entry) {
                             is ConversationEntry.Group -> ProcessMessages(entry, state.activeTurn, focusedActivity) { row ->
                                 val cleanText = remember(row.text()) { stripInternalDirectives(row.text()) }
-                                val parsed = documents[row.id()]?.takeIf { it.blocks.isNotEmpty() && cleanText.startsWith(it.source) }
+                                val parsed = documents[row.id()]?.takeIf { it.blocks.isNotEmpty() && it.source == cleanText }
                                 val streaming = row.isStreamingReply(state.activeTurn)
-                                if (!streaming && cleanText.isNotBlank() && parsed?.source != cleanText) {
+                                if (!streaming && cleanText.isNotBlank() && parsed == null) {
                                     LaunchedEffect(markdown, row.id(), cleanText) {
                                         prepareReply(MarkdownRequest(row.id(), cleanText))
                                     }
                                 }
                                 if (parsed != null) {
-                                    SelectableMarkdownReply(parsed.blocks, streaming || parsed.source != cleanText)
-                                }
-                                val remaining = cleanText.substring(parsed?.source?.length ?: 0)
-                                if (remaining.isNotBlank()) {
-                                    Text(remaining, style = CodexTypography.bodyChat, color = colors.textPrimary)
+                                    SelectableMarkdownReply(parsed.blocks, streaming)
+                                } else if (cleanText.isNotBlank()) {
+                                    // Keep the message together while its latest Markdown is prepared.
+                                    Text(cleanText, style = CodexTypography.bodyChat, color = colors.textPrimary)
                                 }
                             }
                             is ConversationEntry.Message -> {

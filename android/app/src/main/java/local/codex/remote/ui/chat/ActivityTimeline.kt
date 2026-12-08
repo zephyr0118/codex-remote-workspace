@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -126,8 +127,13 @@ internal fun ProcessMessages(
         }
         if (expanded) {
             Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.grid, vertical = CodexSpacing.small),
-                verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                for (row in group.rows) key(row.id()) { message(row) }
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+                group.rows.forEachIndexed { index, row ->
+                    key(row.id()) {
+                        if (index > 0) HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderStrong)
+                        message(row)
+                    }
+                }
             }
         }
     }
