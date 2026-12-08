@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Unarchive
@@ -104,6 +105,11 @@ internal fun HomeSessionRow(
     val unread = thread.id in state.unreadResultIds
     val open = { actions.onThread(thread.id) }
     val available = buildList {
+        if (unread) {
+            add(SessionAction("标为已读", Icons.Rounded.Check, colors.accentPrimary, colors.accentSoftBg) {
+                actions.onMarkRead(state.connection.profileId, thread.id)
+            })
+        }
         if (!thread.archived && state.supportsAction("remote/thread/pin")) {
             add(SessionAction(if (thread.pinned) "取消置顶" else "置顶", Icons.Rounded.PushPin, colors.accentPrimary, colors.accentSoftBg) {
                 actions.onPin(thread.id, !thread.pinned)

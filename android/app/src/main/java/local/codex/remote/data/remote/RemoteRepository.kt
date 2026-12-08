@@ -316,13 +316,13 @@ class RemoteRepository internal constructor(private val application: Context) : 
         if (sequence > current.sequence) syncState.value = current.copy(sequence = sequence)
         val params = frame.optJSONObject("params") ?: JSONObject()
         val origin = peerScope()
-        if (method == "item/completed" || method == "turn/completed") observeCompletion(method, origin, params)
+        if (method == "item/completed" || method == "turn/completed") observeCompletion(method, origin, sequence, params)
         if (acceptedEvents.subscriptionCount.value > 0) {
             if (!acceptedEvents.tryEmit(remoteEvent(method, epoch, sequence, params, origin))) eventLoss.value++
         }
     }
 
-    private fun observeCompletion(method: String, scope: PeerScope, params: JSONObject) {
+    private fun observeCompletion(method: String, scope: PeerScope, sequence: Long, params: JSONObject) {
         val thread = params.optString("threadId")
         if (thread.isEmpty() || scope.profileId.isEmpty() || scope.epoch.isEmpty()) return
         if (method == "item/completed") {
@@ -342,7 +342,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         val entry = RemoteCompletion(scope, thread, id, status == "failed", summary)
         if (finishedTurns.value.none { it.scope == scope && it.thread == thread && it.turn == id }) {
             finishedTurns.value = (finishedTurns.value + entry).takeLast(64)
-            resultInbox.finish(scope.profileId, thread, id)
+            resultInbox.finish(scope.profileId, thread, id, scope.epoch, sequence)
         }
     }
 

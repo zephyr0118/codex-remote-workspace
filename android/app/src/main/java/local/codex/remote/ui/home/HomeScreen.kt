@@ -104,6 +104,7 @@ data class HomeActions(
     val onThread: (String) -> Unit,
     val onPin: (String, Boolean) -> Unit,
     val onArchive: (String, Boolean) -> Unit,
+    val onMarkRead: (profile: String, thread: String) -> Unit,
     val onPending: (String) -> Unit,
     val onLoadOlderArchive: () -> Unit,
     val onDrawerQuery: (String) -> Unit,

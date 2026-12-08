@@ -409,7 +409,8 @@ internal fun ChatScreen(
                 return ChatAction(kind, label, run, enabled)
             }
             val archived = operations.archived
-            val available = listOf(
+            val available = listOfNotNull(
+                unreadTurn?.let { turn -> action(ChatActionKind.MARK_READ, "标为已读") { onResultSeen(turn) } },
                 action(ChatActionKind.REFRESH, "刷新会话") { closeSheet(); viewModel.refresh() },
                 action(ChatActionKind.SEARCH, "查找会话内容") { openSheet(ChatOverlay.Search) },
                 ChatAction(ChatActionKind.EXPORT, "导出为 Markdown", { openSheet(ChatOverlay.Export) },

@@ -644,6 +644,12 @@ internal class DashboardHost(
         onThread = { showThread(it) },
         onPin = { id, pinned -> home.setThreadPinned(id, pinned) },
         onArchive = { id, archived -> home.setThreadArchived(id, archived) },
+        onMarkRead = { profile, thread ->
+            val inbox = repository.unreadResults.value
+            if (inbox.profileId == profile) {
+                inbox.turns[thread]?.let { turn -> repository.markResultSeen(profile, thread, turn) }
+            }
+        },
         onPending = { showThread(it, pending = true) },
         onLoadOlderArchive = { home.loadArchive(earlier = true) },
         onDrawerQuery = home::editQuery,

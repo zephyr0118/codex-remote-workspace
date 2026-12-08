@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CallSplit
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -49,7 +50,7 @@ import local.codex.remote.ui.theme.CodexTypography
 enum class ChatActionKind {
     REFRESH, SEARCH, QUEUE, REVIEW, LOAD_EARLIER, MODEL, STOP, COPY_DIFF,
     RENAME, PIN, MOVE_PROJECT, MOVE_SECTION, GOAL, FORK,
-    COMPACT, ARCHIVE, RESTORE, REVERT, WORKSPACE, EXPORT, ACCOUNT,
+    COMPACT, ARCHIVE, RESTORE, REVERT, WORKSPACE, EXPORT, ACCOUNT, MARK_READ,
 }
 
 data class ChatAction(
@@ -121,6 +122,7 @@ private val ChatActionKind.destructive: Boolean
 private val ChatActionKind.icon: ImageVector
     get() = when (this) {
         ChatActionKind.ACCOUNT -> Icons.Rounded.Person
+        ChatActionKind.MARK_READ -> Icons.Rounded.Check
         ChatActionKind.WORKSPACE -> Icons.Rounded.FolderOpen
         ChatActionKind.EXPORT -> Icons.Rounded.ContentCopy
         ChatActionKind.REFRESH -> Icons.Rounded.Refresh

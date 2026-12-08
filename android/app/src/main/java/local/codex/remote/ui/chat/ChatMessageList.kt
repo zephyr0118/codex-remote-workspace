@@ -322,28 +322,30 @@ fun ChatMessageList(
     val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" && it.phase() !in processPhases && !hiddenInternalReply(it) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val markResultSeen by rememberUpdatedState(onResultSeen)
-    val readableResult = unreadTurn?.takeIf {
-        state.ready && state.history.loaded && !state.history.loading && state.latestTurn == it &&
-            state.activeTurn.isEmpty() && (state.latestStatus == "completed" || state.latestStatus == "failed")
+    val readableResult = unreadTurn?.takeIf { it != state.activeTurn }
+    val resultReply = remember(state.rows, readableResult) {
+        state.rows.lastOrNull { it.turnId() == readableResult && it.type() == "agentMessage" &&
+            it.phase() !in processPhases && !it.questionFallback() && stripInternalDirectives(it.text()).isNotBlank() }
     }
-    val resultReply = latestReply?.takeIf { it.turnId() == readableResult && !it.questionFallback() }
-    val preparedResult = resultReply?.let { documents[it.id()] }
-    val replyReady = remember(listItems, resultReply, preparedResult) {
-        if (resultReply == null) true else {
-            val text = stripInternalDirectives(resultReply.text())
-            text.isBlank() || preparedResult?.source == text && listItems.asReversed().any {
-                it is ConversationListItem.ReplyFooter && it.row.id() == resultReply.id() &&
-                    it.row.revision() == resultReply.revision()
-            }
-        }
-    }
-    LaunchedEffect(lifecycle, list, readableResult, replyReady) {
-        if (readableResult == null || !replyReady) return@LaunchedEffect
+    val resultKeys = remember(listItems, resultReply) { resultReply?.let { resultContentKeys(listItems, it) }.orEmpty() }
+    val atTextlessResult = readableResult != null && resultReply == null && readableResult == state.latestTurn &&
+        state.history.loaded && !state.history.loading && state.latestStatus in setOf("completed", "failed", "systemError")
+    val minimumVisible = with(LocalDensity.current) { 24.dp.roundToPx() }
+    LaunchedEffect(lifecycle, list, readableResult, resultKeys, atTextlessResult, minimumVisible) {
+        if (readableResult == null || (resultKeys.isEmpty() && !atTextlessResult)) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow {
-                list.layoutInfo.visibleItemsInfo.isNotEmpty() && list.nearEnd(0) && !list.isScrollInProgress
-            }.collectLatest { atEnd ->
-                if (atEnd) {
+                val viewport = list.layoutInfo
+                reading.pending == null && !list.isScrollInProgress && viewport.visibleItemsInfo.any { item ->
+                    val key = item.key as? String ?: return@any false
+                    val replyVisible = key in resultKeys && resultContentVisible(item.offset, item.size,
+                        viewport.viewportStartOffset, viewport.viewportEndOffset, minimumVisible)
+                    val outcomeVisible = atTextlessResult && (key == "chat-turn-outcome" ||
+                        item.index == viewport.totalItemsCount - 1 && list.nearEnd(0))
+                    replyVisible || outcomeVisible
+                }
+            }.collectLatest { visible ->
+                if (visible) {
                     delay(250)
                     markResultSeen(readableResult)
                 }
@@ -656,6 +658,22 @@ fun ChatMessageList(
             onReply = { actions.onAnswer(target.item, target.question.index(), it) })
     }
 }
+
+internal fun resultContentKeys(items: List<ConversationListItem>, reply: Timeline.RenderRow): Set<String> {
+    val text = stripInternalDirectives(reply.text())
+    return items.mapNotNullTo(mutableSetOf()) { item ->
+        val sameReply = when (item) {
+            is ConversationListItem.ReplyContent -> item.rowId == reply.id()
+            is ConversationListItem.Block -> item.rowId == reply.id()
+            is ConversationListItem.AwaitingReply -> item.request.rowId == reply.id() && item.request.source == text
+            else -> false
+        }
+        item.key.takeIf { sameReply }
+    }
+}
+
+internal fun resultContentVisible(offset: Int, size: Int, start: Int, end: Int, minimumVisible: Int): Boolean =
+    size > 0 && minOf(offset + size, end) - maxOf(offset, start) >= minOf(size, minimumVisible)
 
 private fun LazyListState.nearEnd(threshold: Int): Boolean {
     val visible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return true

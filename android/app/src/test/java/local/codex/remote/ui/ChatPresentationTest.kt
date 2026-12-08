@@ -18,6 +18,8 @@ import local.codex.remote.ui.chat.chatConnectionStatus
 import local.codex.remote.ui.chat.conversationEntries
 import local.codex.remote.ui.chat.conversationListItems
 import local.codex.remote.ui.chat.findChatHistory
+import local.codex.remote.ui.chat.resultContentKeys
+import local.codex.remote.ui.chat.resultContentVisible
 import local.codex.remote.ui.chat.shouldDisplayDateMarker
 import local.codex.remote.data.model.parseDiff
 import local.codex.remote.data.model.changedWords
@@ -42,6 +44,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatPresentationTest {
+    @Test fun `a visible reply can be read above its footer before Markdown preparation`() {
+        val timeline = Timeline()
+        timeline.accept("item/completed", Json.of("turnId", "pending", "item", Json.of(
+            "type", "agentMessage", "phase", "final_answer", "id", "reply", "text", "完整答复",
+        )))
+        val reply = timeline.view().rows().single()
+        val placeholder = ConversationListItem.AwaitingReply(MarkdownRequest("reply", "完整答复"))
+        val footer = ConversationListItem.ReplyFooter(reply)
+        val firstBlock = ConversationListItem.Block("reply", 1, MarkdownBlock.Paragraph("正文"), false)
+        val unrelated = ConversationListItem.AwaitingReply(MarkdownRequest("old", "早期答复"))
+        assertEquals(setOf(placeholder.key), resultContentKeys(listOf(unrelated, placeholder, footer), reply))
+        assertEquals(setOf(firstBlock.key), resultContentKeys(listOf(unrelated, firstBlock, footer), reply))
+        assertTrue(resultContentKeys(listOf(footer), reply).isEmpty())
+        assertTrue(resultContentVisible(offset = 300, size = 400, start = 0, end = 600, minimumVisible = 24))
+        assertFalse(resultContentVisible(offset = 590, size = 400, start = 0, end = 600, minimumVisible = 24))
+    }
+
     @Test fun `reading position follows the same Markdown block when earlier rows are prepended`() {
         val request = MarkdownRequest("reply-193", "答复正文")
         val first = ConversationListItem.AwaitingReply(request)

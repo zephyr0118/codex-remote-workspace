@@ -11,7 +11,7 @@ internal data class UnreadResults(val profileId: String = "", val turns: Map<Str
 
 /** Stores only thread and turn identifiers. A seen turn remains recorded to deduplicate replay. */
 internal class ResultMarks(encoded: String = "[]") {
-    private data class Mark(val turn: String, val unread: Boolean)
+    private data class Mark(val turn: String, val unread: Boolean, val epoch: String, val sequence: Long)
     private val marks = LinkedHashMap<String, Mark>()
 
     init {
@@ -19,28 +19,40 @@ internal class ResultMarks(encoded: String = "[]") {
         for (row in rows.takeLast(MAX_THREADS)) {
             val thread = Json.string(row, "thread")
             val turn = Json.string(row, "turn")
-            if (thread.isNotEmpty() && turn.isNotEmpty()) marks[thread] = Mark(turn, row.optBoolean("unread"))
+            if (thread.isNotEmpty() && turn.isNotEmpty()) marks[thread] =
+                Mark(turn, row.optBoolean("unread"), Json.string(row, "epoch"), row.optLong("sequence"))
         }
     }
 
-    fun finish(thread: String, turn: String): Boolean {
-        if (thread.isEmpty() || turn.isEmpty() || marks[thread]?.turn == turn) return false
+    fun finish(thread: String, turn: String, epoch: String = "", sequence: Long = 0): Boolean {
+        if (thread.isEmpty() || turn.isEmpty()) return false
+        val previous = marks[thread]
+        val ordered = epoch.isNotEmpty() && sequence > 0
+        if (ordered && previous?.epoch == epoch && previous.sequence >= sequence) return false
+        if (previous?.turn == turn) {
+            if (!ordered) return false
+            marks[thread] = previous.copy(epoch = epoch, sequence = sequence)
+            return true
+        }
         marks.remove(thread)
-        marks[thread] = Mark(turn, true)
+        marks[thread] = Mark(turn, true, epoch, sequence)
         if (marks.size > MAX_THREADS) marks.remove(marks.keys.first())
         return true
     }
 
     fun markSeen(thread: String, turn: String): Boolean {
-        if (marks[thread] != Mark(turn, true)) return false
-        marks[thread] = Mark(turn, false)
+        val mark = marks[thread] ?: return false
+        if (mark.turn != turn || !mark.unread) return false
+        marks[thread] = mark.copy(unread = false)
         return true
     }
 
     fun unread(): Map<String, String> = marks.filterValues { it.unread }.mapValues { it.value.turn }
 
     fun encode(): String = JSONArray().apply {
-        marks.forEach { (thread, mark) -> put(Json.of("thread", thread, "turn", mark.turn, "unread", mark.unread)) }
+        marks.forEach { (thread, mark) ->
+            put(Json.of("thread", thread, "turn", mark.turn, "unread", mark.unread, "epoch", mark.epoch, "sequence", mark.sequence))
+        }
     }.toString()
 
     private companion object { const val MAX_THREADS = 400 }
@@ -62,8 +74,8 @@ internal class ResultInbox(private val settings: SharedPreferences) {
         publish()
     }
 
-    fun finish(profile: String, thread: String, turn: String) {
-        if (profile.isNotEmpty() && profile == profileId && marks.finish(thread, turn)) save()
+    fun finish(profile: String, thread: String, turn: String, epoch: String, sequence: Long) {
+        if (profile.isNotEmpty() && profile == profileId && marks.finish(thread, turn, epoch, sequence)) save()
     }
 
     fun markSeen(profile: String, thread: String, turn: String) {
