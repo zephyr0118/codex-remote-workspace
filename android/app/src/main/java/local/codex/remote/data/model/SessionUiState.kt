@@ -204,4 +204,5 @@ data class SessionUiState(
     val quotaExhausted: Boolean = false,
     val uncertainOperationId: String? = null,
     val draftNotice: String = "",
+    val threadSyncError: String = "",
 )

@@ -110,6 +110,8 @@ class ChatViewModel(
     private var seenSequence = 0L
     private var generation = 0
     private var historyJob: Job? = null
+    private var verificationJob: Job? = null
+    private var lastLiveUpdate = 0L
     private var renderJob: Job? = null
     private var firstTextTurn = ""
     private val firstTextItems = mutableSetOf<String>()
@@ -144,7 +146,7 @@ class ChatViewModel(
     private var composerWritingRevision: Long? = null
     private val saveComposer = Runnable { writeComposerDraft(force = false) }
     private var observedReady = false
-    private var verifiedHistoryScope: PeerScope? = null
+    private var verifiedConversationScope: PeerScope? = null
     private val duringCache = ArrayDeque<RemoteEvent>()
     private var cacheEventGap = false
 
@@ -163,11 +165,7 @@ class ChatViewModel(
             repository.eventGaps.drop(1).collect {
                 if (!ownsPeer(repository.peerScope())) return@collect
                 if (!cacheReady) cacheEventGap = true
-                else {
-                    verifiedHistoryScope = null
-                    mutableState.update { state -> state.copy(ready = false) }
-                    refresh()
-                }
+                else refresh()
             }
         }
         viewModelScope.launch {
@@ -179,7 +177,11 @@ class ChatViewModel(
                 if (!ownsPeer(current)) return@collect
                 val resuming = status.ready && (!observedReady || openedEpoch != status.epoch)
                 observedReady = status.ready
-                if (resuming || !status.ready) verifiedHistoryScope = null
+                if (resuming || !status.ready) {
+                    verificationJob?.cancel()
+                    verificationJob = null
+                    verifiedConversationScope = null
+                }
                 // The bridge epoch can be empty while cached history is being shown during connection.
                 if (status.epoch.isNotEmpty() && epoch != status.epoch) {
                     epoch = status.epoch
@@ -188,7 +190,8 @@ class ChatViewModel(
                 val methods = capabilities.methods
                 val features = capabilities.features?.toJson()
                 mutableState.update { state -> state.copy(connection = connection,
-                    ready = status.ready && verifiedHistoryScope == current, methods = methods,
+                    ready = status.ready && verifiedConversationScope == current, methods = methods,
+                    threadSyncError = if (resuming || !status.ready) "" else state.threadSyncError,
                     attachmentLimits = attachmentLimits(features, methods),
                     speedControl = features?.optBoolean("serviceTiers") == true,
                     composer = state.composer.copy(canQueue = canQueue(state.composer.attachments, methods))) }
@@ -196,7 +199,28 @@ class ChatViewModel(
                     openedEpoch = status.epoch
                     refresh()
                     refreshQueue()
+                } else if (status.ready && verifiedConversationScope != current) verifyConversation()
+            }
+        }
+        viewModelScope.launch {
+            while (!closed) {
+                delay(2_500)
+                val scope = repository.peerScope()
+                if (scope != verifiedConversationScope || !repository.synchronization.value.ready ||
+                    SystemClock.elapsedRealtime() - lastLiveUpdate < 2_000) continue
+                val turn = timeline.activeTurn()
+                if (turn.isEmpty()) {
+                    if (Timeline.isRunningStatus(threadStatus) && historyJob?.isActive != true) refresh()
+                    continue
                 }
+                historyScope = scope
+                try {
+                    if (history.refreshLiveTail(turn) && scope == repository.peerScope()) {
+                        flushTimeline()
+                        cacheChanged(HistoryChange.STREAM)
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: RemoteException) { /* Keep receiving events and retry while this turn is active. */ }
             }
         }
         viewModelScope.launch {
@@ -335,7 +359,10 @@ class ChatViewModel(
         refreshQueue()
     }
 
-    fun refresh() { loadHistory(earlier = false) }
+    fun refresh() {
+        verifyConversation()
+        loadHistory(earlier = false)
+    }
     fun loadEarlier() { loadHistory(earlier = true) }
     fun loadEarlierForSearch() = loadEarlier()
 
@@ -576,8 +603,7 @@ class ChatViewModel(
                 if (!earlier) {
                     history.refresh()
                     if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
-                    verifiedHistoryScope = requestScope
-                    mutableState.update { it.copy(ready = true) }
+                    if (!supports("thread/read")) setConversationReady(requestScope)
                     publishTimeline(loaded = true)
                 }
                 history.loadAllEarlier {
@@ -605,6 +631,39 @@ class ChatViewModel(
         }
     }
 
+    private fun verifyConversation() {
+        val scope = repository.peerScope()
+        if (closed || !cacheReady || !ownsPeer(scope) || scope == verifiedConversationScope || verificationJob?.isActive == true ||
+            !repository.synchronization.value.ready || !supports("thread/read")) return
+        val revision = timeline.revision()
+        verificationJob = viewModelScope.launch {
+            mutableState.update { it.copy(threadSyncError = "") }
+            try {
+                val result = repository.readForPeer(scope, "thread/read", Json.of("threadId", threadId))
+                val thread = result.optJSONObject("thread")
+                val status = Json.string(thread?.optJSONObject("status"), "type")
+                if (Json.string(thread, "id") != threadId ||
+                    (!Timeline.isRunningStatus(status) && status !in setOf("idle", "notLoaded", "systemError"))) {
+                    throw RemoteException("电脑未返回当前会话状态。")
+                }
+                if (scope != repository.peerScope() || closed) return@launch
+                if (timeline.confirmThreadStatus(status, revision)) threadStatus = status
+                setConversationReady(scope)
+                publishTimeline()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
+                if (scope == repository.peerScope() && !closed) mutableState.update {
+                    it.copy(threadSyncError = failure.message.orEmpty().ifBlank { "暂时无法核对当前会话。" })
+                }
+            }
+        }
+    }
+
+    private fun setConversationReady(scope: PeerScope) {
+        verifiedConversationScope = scope
+        mutableState.update { it.copy(ready = true, threadSyncError = "") }
+    }
+
     private fun accept(event: RemoteEvent) {
         val current = repository.peerScope()
         if (closed || !ownsPeer(current) || event.origin != null && event.origin != current) return
@@ -626,6 +685,7 @@ class ChatViewModel(
         }
         if (event is DeltaEvent) {
             if (event.threadId == threadId && timeline.acceptDelta(event.method, event.turnId, event.itemId, event.delta, event.summaryIndex)) {
+                if (event.method == "item/agentMessage/delta") lastLiveUpdate = SystemClock.elapsedRealtime()
                 if (event.method == "item/agentMessage/delta" && event.delta.isNotBlank() &&
                     firstText(event.turnId, event.itemId)) {
                     mutableState.update { state ->
@@ -660,6 +720,7 @@ class ChatViewModel(
                 }
             }
             "turn/started" -> {
+                lastLiveUpdate = SystemClock.elapsedRealtime()
                 threadStatus = "active"
                 mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime(),
                     quotaExhausted = false) }
@@ -775,6 +836,8 @@ class ChatViewModel(
             cacheEventGap = false
         }
         historyJob?.cancel()
+        verificationJob?.cancel()
+        verificationJob = null
         historyJob = null
         renderJob?.cancel()
         firstTextItems.clear()
@@ -1051,6 +1114,7 @@ class ChatViewModel(
                 if (serviceTier != null) args.put("serviceTier", serviceTier)
                 setUploadProgress(null)
                 val revision = timeline.revision()
+                val precedingItem = if (mode == SendMode.STEER) timeline.lastChatItemInTurn(active) else ""
                 if (mode == SendMode.START) mutableState.update { it.copy(responseStartedAt = SystemClock.elapsedRealtime()) }
                 val receipt = repository.recordedCall(method, args, clientId)
                 val response = receipt.result
@@ -1058,9 +1122,11 @@ class ChatViewModel(
                 if (requestGeneration != generation) return@launch
                 mutableState.update { it.copy(uncertainOperationId = null) }
                 if (mode == SendMode.QUEUE) refreshQueue() else {
-                    response.optJSONObject("turn")?.let { timeline.syncLatestTurn(it, revision) }
-                    if (selected.isEmpty()) timeline.sent(receipt.operationId, text)
-                    else timeline.sent(receipt.operationId, text, selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) })
+                    val receivedTurn = response.optJSONObject("turn")
+                    receivedTurn?.let { timeline.syncLatestTurn(it, revision) }
+                    val turnId = if (mode == SendMode.STEER) active else Json.string(receivedTurn, "id")
+                    val media = selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) }
+                    timeline.sent(receipt.operationId, turnId, text, media, mode == SendMode.START, precedingItem)
                     publishTimeline(loaded = true)
                     cacheChanged()
                 }

@@ -146,26 +146,32 @@ internal class ConversationListProjector {
         activeTurn: String,
         documents: Map<String, PreparedReply>,
     ): List<ConversationListItem> {
-        val last = entries.lastOrNull() as? ConversationEntry.Message
-        if (last == null || last.row.questionFallback() || !last.row.isStreamingReply(activeTurn)) {
+        val last = entries.lastOrNull()
+        val liveDocumentIds = when (last) {
+            is ConversationEntry.Message -> if (!last.row.questionFallback() && last.row.isStreamingReply(activeTurn)) {
+                setOf(last.row.id())
+            } else null
+            is ConversationEntry.Group -> if (last.isRunning(activeTurn)) last.rows.mapTo(HashSet()) { it.id() } else null
+            null -> null
+        }
+        if (last == null || liveDocumentIds == null) {
             prefix = null
             return conversationListItems(entries, activeTurn, documents)
         }
         val earlier = entries.withoutTail()
         val timezone = ZoneId.systemDefault()
-        val id = last.row.id()
         val previous = prefix
-        val historyDocumentCount = documents.size - if (id in documents) 1 else 0
-        val history = if (previous != null && previous.tailId == id && previous.turnId == activeTurn &&
+        val historyDocumentCount = documents.count { (id, _) -> id !in liveDocumentIds }
+        val history = if (previous != null && previous.tailId == last.key && previous.turnId == activeTurn &&
             previous.timezone == timezone && previous.entries.size == earlier.size &&
             samePrefixByIdentity(earlier, previous.entries, earlier.size) &&
             previous.historicalDocuments.size == historyDocumentCount
-        ) previous.takeIf { cached -> documents.all { (key, reply) -> key == id || cached.historicalDocuments[key] === reply } }
+        ) previous.takeIf { cached -> documents.all { (key, reply) -> key in liveDocumentIds || cached.historicalDocuments[key] === reply } }
         else null
         val stable = history ?: run {
             val items = mutableListOf<ConversationListItem>()
             val timestamp = items.appendConversationItems(earlier, activeTurn, documents, timezone, 0)
-            Prefix(earlier, documents.filterKeys { it != id }, items, timestamp, timezone, id, activeTurn).also { prefix = it }
+            Prefix(earlier, documents.filterKeys { it !in liveDocumentIds }, items, timestamp, timezone, last.key, activeTurn).also { prefix = it }
         }
         val suffix = buildList {
             appendConversationItems(listOf(last), activeTurn, documents, timezone, stable.endingTimestamp)

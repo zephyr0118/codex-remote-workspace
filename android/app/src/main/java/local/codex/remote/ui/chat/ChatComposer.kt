@@ -136,6 +136,7 @@ internal fun ChatComposer(
     onSlash: (SlashCommand) -> Unit = {},
     onUseTemplate: (PromptTemplate) -> Unit = {},
     error: String = "",
+    onRetrySynchronization: (() -> Unit)? = null,
 ) {
     val colors = CodexTheme.colors
     val busy = composer.sending || composer.preparing || composer.upload != null
@@ -151,7 +152,8 @@ internal fun ChatComposer(
             if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
         !ready -> connection.draftHint
         running && !canSteer && steerSupported &&
-            (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) -> "正在同步当前轮，插队将在同步后可用。"
+            (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) ->
+            if (canQueue) "正在核对当前轮，可以先排队。" else "正在核对当前轮。"
         running && !canQueue && !canSteer -> "当前会话暂时不能插队或排队。"
         !running && "turn/start" !in methods -> "当前电脑不支持发送。"
         else -> ""
@@ -259,7 +261,14 @@ internal fun ChatComposer(
             ComposerTransfer(composer, transferStatus, actions.onCancelUpload)
             val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
             val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
-            if (feedback.isNotBlank()) Text(feedback,
+            if (onRetrySynchronization != null) Row(
+                Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.grid),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("暂时无法核对会话，草稿已保留。", Modifier.weight(1f),
+                    style = CodexTypography.captionMeta, color = colors.textSecondary)
+                TextButton(onClick = onRetrySynchronization) { Text("重试同步") }
+            } else if (feedback.isNotBlank()) Text(feedback,
                 Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
                     .semantics { liveRegion = LiveRegionMode.Polite },
                 style = CodexTypography.captionMeta,

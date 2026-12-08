@@ -398,6 +398,8 @@ internal fun ChatScreen(
                 availableCommands = slashActions, promptTemplates = customPrompts + builtInPrompts,
                 onSlash = ::runSlash, onUseTemplate = ::useTemplate,
                 error = state.actionError.takeIf { sheet !is ChatOverlay.Approval }.orEmpty(),
+                onRetrySynchronization = if (connection == ChatConnectionStatus.SYNCING &&
+                    (state.threadSyncError.isNotBlank() || state.history.error.isNotBlank())) viewModel::refresh else null,
             )
         }
     }

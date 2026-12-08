@@ -24,7 +24,6 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,6 +38,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
@@ -128,10 +130,18 @@ internal fun ProcessMessages(
         if (expanded) {
             Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.grid, vertical = CodexSpacing.small),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
-                group.rows.forEachIndexed { index, row ->
+                group.rows.forEach { row ->
                     key(row.id()) {
-                        if (index > 0) HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderStrong)
-                        message(row)
+                        val marker = if (running && !row.settled()) colors.accentPrimary.copy(alpha = .60f)
+                            else colors.borderStrong.copy(alpha = .75f)
+                        Column(Modifier.fillMaxWidth().drawBehind {
+                            val stroke = 2.dp.toPx()
+                            val inset = minOf(5.dp.toPx(), size.height / 4)
+                            drawLine(marker, Offset(stroke / 2, inset), Offset(stroke / 2, size.height - inset),
+                                strokeWidth = stroke, cap = StrokeCap.Round)
+                        }.padding(start = 14.dp, top = 2.dp, bottom = 2.dp)) {
+                            message(row)
+                        }
                     }
                 }
             }

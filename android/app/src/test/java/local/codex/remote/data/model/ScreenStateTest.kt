@@ -19,6 +19,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScreenStateTest {
+    @Test fun `live reconciliation requests only the active turn and defers to new streaming text`() = runTest {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        timeline.acceptDelta("item/agentMessage/delta", "live", "progress", "先", 0)
+        var newDelta = true
+        val history = SessionHistory("thread", timeline, { it in setOf("thread/items/list", SessionHistory.CONVERSATION) }) { method, args ->
+            assertEquals(SessionHistory.CONVERSATION, method)
+            assertEquals("live", args.getString("turnId"))
+            assertEquals(24, args.getInt("limit"))
+            if (newDelta) timeline.acceptDelta("item/agentMessage/delta", "live", "progress", "查", 0)
+            Json.of("data", JSONArray().put(Json.of("turnId", "live", "item", Json.of(
+                "id", "progress", "type", "agentMessage", "phase", "commentary", "text", "先查工作区",
+            ))))
+        }
+        assertFalse(history.refreshLiveTail("live"))
+        assertEquals("先查", timeline.renderedItem("progress").text())
+        newDelta = false
+        assertTrue(history.refreshLiveTail("live"))
+        assertEquals("先查工作区", timeline.renderedItem("progress").text())
+    }
+
     @Test fun `switching computers sharing an origin resets home even if connecting state was coalesced`() {
         val original = ConnectionState(endpoint = "wss://relay.example.test", profileId = "desktop-a")
         val originalSync = SynchronizationState(epoch = "epoch-a", ready = true)

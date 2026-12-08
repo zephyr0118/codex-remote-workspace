@@ -223,13 +223,21 @@ internal class ConversationEntryProjector {
     fun update(rows: List<Timeline.RenderRow>, activeTurn: String): List<ConversationEntry> {
         if (publishedRows === rows && publishedTurn == activeTurn) return published
         val tail = rows.lastOrNull()
-        val oldTail = (published.lastOrNull() as? ConversationEntry.Message)?.row
+        val previousEntry = published.lastOrNull()
+        val oldTail = when (previousEntry) {
+            is ConversationEntry.Message -> previousEntry.row
+            is ConversationEntry.Group -> previousEntry.rows.lastOrNull().takeIf { previousEntry.isRunning(activeTurn) }
+            null -> null
+        }
         val canReuse = activeTurn == publishedTurn && tail != null && oldTail != null &&
-            tail.id() == oldTail.id() && tail.isStreamingReply(activeTurn) && oldTail.isStreamingReply(activeTurn) &&
+            tail.id() == oldTail.id() && tail.phase() == oldTail.phase() && tail.isStreamingReply(activeTurn) && oldTail.isStreamingReply(activeTurn) &&
             oldTail === publishedRows.lastOrNull() && rows.size == publishedRows.size &&
             samePrefixByIdentity(rows, publishedRows, rows.lastIndex) && !hiddenInternalReply(tail)
         val next = if (canReuse) {
-            JoinedChatList(published.withoutTail(), listOf(ConversationEntry.Message(tail)))
+            val entry = if (previousEntry is ConversationEntry.Group) {
+                previousEntry.copy(rows = JoinedChatList(previousEntry.rows.withoutTail(), listOf(tail)))
+            } else ConversationEntry.Message(tail)
+            JoinedChatList(published.withoutTail(), listOf(entry))
         } else conversationEntries(rows, activeTurn)
         publishedRows = rows
         publishedTurn = activeTurn

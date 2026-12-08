@@ -277,6 +277,38 @@ class ChatPresentationTest {
             StreamingMarkdownDocument().update(group.rows.first().text()))
     }
 
+    @Test fun `a streamed reply joins the process group as soon as its phase arrives`() {
+        val timeline = Timeline()
+        val projector = ConversationEntryProjector()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        timeline.acceptDelta("item/agentMessage/delta", "live", "reply", "已开始", 0)
+        assertTrue(projector.update(timeline.view().rows(), "live").single() is ConversationEntry.Message)
+        timeline.accept("item/started", Json.of("turnId", "live", "item",
+            Json.of("type", "agentMessage", "id", "reply", "phase", "commentary")))
+        val current = projector.update(timeline.view().rows(), "live").single() as ConversationEntry.Group
+        assertEquals("已开始", current.rows.single().text())
+        timeline.acceptDelta("item/agentMessage/delta", "live", "reply", "处理", 0)
+        val next = projector.update(timeline.view().rows(), "live").single() as ConversationEntry.Group
+        assertEquals(current.key, next.key)
+        assertEquals("已开始处理", next.rows.single().text())
+    }
+
+    @Test fun `process text updates keep the historical list prefix in place`() {
+        val timeline = Timeline()
+        val entries = ConversationEntryProjector()
+        val list = ConversationListProjector()
+        timeline.sent("older", "历史消息")
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        timeline.accept("item/started", Json.of("turnId", "live", "item",
+            Json.of("type", "agentMessage", "id", "progress", "phase", "commentary", "text", "先检查")))
+        val before = list.update(entries.update(timeline.view().rows(), "live"), "live", emptyMap())
+        timeline.acceptDelta("item/agentMessage/delta", "live", "progress", "路径", 0)
+        val markdown = PreparedReply("先检查路径", listOf(MarkdownBlock.Paragraph("先检查路径")))
+        val after = list.update(entries.update(timeline.view().rows(), "live"), "live", mapOf("progress" to markdown))
+        assertSame(before.first(), after.first())
+        assertEquals(before.last().key, after.last().key)
+    }
+
     @Test fun `streaming Markdown keeps the message anchor and whole reply actions as blocks grow`() {
         val timeline = Timeline()
         val parser = StreamingMarkdownDocument()

@@ -1,6 +1,7 @@
 package local.codex.remote.data.model
 
 import kotlinx.coroutines.yield
+import kotlinx.coroutines.delay
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.remote.RemoteException
@@ -96,6 +97,15 @@ internal class SessionHistory(
         } catch (failure: RemoteException) {
             if (!failure.isUnmaterialized()) throw failure
         }
+    }
+
+    suspend fun refreshLiveTail(turn: String): Boolean {
+        if (turn.isEmpty() || turn != timeline.activeTurn() || !supports(ITEMS)) return false
+        val revision = timeline.revision()
+        val page = itemPage("", "desc", 24, turn)
+        // Let the bridge's queued live deltas arrive before applying a quiet-stream snapshot.
+        delay(80)
+        return turn == timeline.activeTurn() && revision == timeline.revision() && timeline.mergeLiveTail(rows(page), revision)
     }
 
     suspend fun loadEarlier() {

@@ -118,6 +118,7 @@ public final class Timeline {
     private long turnChanged;
     String activeTurn = "";
     private String latestTurn = "";
+    private String awaitingInitialUser = "";
     String diff = "";
     String latestStatus = "";
     long totalTokens;
@@ -424,7 +425,7 @@ public final class Timeline {
     public void clear() {
         items.clear();
         changedOrder = true;
-        activeTurn = latestTurn = latestStatus = diff = "";
+        activeTurn = latestTurn = latestStatus = diff = awaitingInitialUser = "";
         totalTokens = latestRequestTokens = contextWindow = 0;
         turnChanged = ++revision;
     }
@@ -481,7 +482,24 @@ public final class Timeline {
         activeTurn = isRunningStatus(latestStatus) ? id : "";
     }
 
+    public boolean confirmThreadStatus(String status, long requested) {
+        if (turnChanged > requested) return false;
+        if (!isRunningStatus(status)) {
+            activeTurn = "";
+            if (isRunningStatus(latestStatus)) latestStatus = status;
+        }
+        return true;
+    }
+
     public Merge mergeEntries(List<JSONObject> descendingEntries, String before, long requested) {
+        return mergeEntries(descendingEntries, before, requested, true);
+    }
+
+    public boolean mergeLiveTail(List<JSONObject> descendingEntries, long requested) {
+        return mergeEntries(descendingEntries, "", requested, false).changed();
+    }
+
+    private Merge mergeEntries(List<JSONObject> descendingEntries, String before, long requested, boolean anchorToHistory) {
         List<JSONObject> chronological = new ArrayList<>(descendingEntries);
         Collections.reverse(chronological);
         LinkedHashMap<String, Item> fetched = new LinkedHashMap<>();
@@ -498,7 +516,7 @@ public final class Timeline {
         }
         if (fetched.isEmpty()) return new Merge("", overlap, 0, changed);
         String anchor = before;
-        if (anchor.isEmpty()) {
+        if (anchor.isEmpty() && anchorToHistory) {
             for (Item previous : items.values()) {
                 if (fetched.containsKey(previous.id) || !previous.nativeSeen) {
                     anchor = previous.id;
@@ -644,6 +662,18 @@ public final class Timeline {
     }
 
     public void sent(String userId, String body, List<MessageMedia> media) {
+        sent(userId, activeTurn, body, media, false, "");
+    }
+
+    public String lastChatItemInTurn(String turn) {
+        String result = "";
+        for (Item item : items.values()) {
+            if (item.turn.equals(turn) && item.chat()) result = item.id;
+        }
+        return result;
+    }
+
+    public void sent(String userId, String turn, String body, List<MessageMedia> media, boolean startsTurn, String after) {
         Item existing = items.get(userId);
         if (existing != null) {
             if (existing.type.equals("userMessage") && !media.isEmpty()) {
@@ -652,9 +682,10 @@ public final class Timeline {
                 markItem(existing);
                 boundRetainedImageData();
             }
+            if (existing.type.equals("userMessage") && existing.turn.equals(turn)) placeSentItem(existing, startsTurn, after);
             return;
         }
-        Item item = new Item(userId, activeTurn, "userMessage", "你");
+        Item item = new Item(userId, turn, "userMessage", "你");
         item.startedAtMs = System.currentTimeMillis();
         item.put(body);
         item.bridgeAttachmentOffsets = Collections.emptyList();
@@ -663,7 +694,24 @@ public final class Timeline {
             item.body = body;
         }
         putItem(item);
+        placeSentItem(item, startsTurn, after);
         if (!media.isEmpty()) boundRetainedImageData();
+    }
+
+    private void placeSentItem(Item message, boolean startsTurn, String after) {
+        if (message.turn.isEmpty() || !startsTurn && after.isEmpty()) return;
+        if (startsTurn && message.turn.equals(awaitingInitialUser)) awaitingInitialUser = "";
+        LinkedHashMap<String, Item> ordered = new LinkedHashMap<>();
+        for (Item item : items.values()) {
+            if (item.id.equals(message.id)) continue;
+            if (startsTurn && item.turn.equals(message.turn)) ordered.putIfAbsent(message.id, message);
+            ordered.put(item.id, item);
+            if (!startsTurn && item.id.equals(after) && item.turn.equals(message.turn)) ordered.put(message.id, message);
+        }
+        if (!ordered.containsKey(message.id)) return;
+        items.clear();
+        items.putAll(ordered);
+        changedOrder = true;
     }
 
     Item apply(String method, JSONObject params) {
@@ -673,6 +721,15 @@ public final class Timeline {
             JSONObject turn = params.optJSONObject("turn");
             turnId = Json.first(Json.string(turn, "id"), turnId);
             if (method.equals("turn/started")) {
+                if (!turnId.equals(latestTurn)) {
+                    awaitingInitialUser = turnId;
+                    for (Item item : items.values()) {
+                        if (item.turn.equals(turnId) && item.type.equals("userMessage")) {
+                            awaitingInitialUser = "";
+                            break;
+                        }
+                    }
+                }
                 activeTurn = turnId;
                 latestTurn = turnId;
                 latestStatus = "inProgress";
@@ -714,6 +771,9 @@ public final class Timeline {
             }
             markItem(read);
             putItem(read);
+            if (read.type.equals("userMessage") && !read.turn.isEmpty() && read.turn.equals(awaitingInitialUser)) {
+                placeSentItem(read, true, "");
+            }
             if (!read.media.isEmpty()) boundRetainedImageData();
             return read;
         }
