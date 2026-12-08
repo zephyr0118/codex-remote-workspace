@@ -3,7 +3,7 @@ import { relative } from "node:path";
 import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
-import { getSidebar, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
+import { getSidebar, isDesktopConversation, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
 import { createWorkspaceBrowser, inspectProject, projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
 
 const eventsAllowed = new Set([
@@ -499,14 +499,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   async function checkThreadAccess(threadId, scopedRpc) {
     if (!accountSwitch || allowedThreads.has(threadId)) return;
-    if (!uuid.test(threadId)) throw operationError("无法验证此会话的账号权限", "INVALID_PARAMS");
+    if (!uuid.test(threadId)) throw operationError("无法识别此会话", "INVALID_PARAMS");
     let check = checkingThreads.get(threadId);
     if (!check) {
       check = Promise.all([false, true].map((archived) => scopedRpc("thread/list", {
-        includedThreadIds: [threadId], currentAccountOnly: true, archived, limit: 1,
+        includedThreadIds: [threadId], currentAccountOnly: false, archived, limit: 1,
       }))).then((pages) => {
-        if (!pages.some((page) => page?.data?.some((thread) => thread.id === threadId))) {
-          throw operationError("当前账号无法访问原会话，可在同一项目新建会话", "ACCOUNT_THREAD_UNAVAILABLE");
+        if (!pages.some((page) => page?.data?.some((thread) => thread.id === threadId && isDesktopConversation(thread)))) {
+          throw operationError("桌面目录中找不到此会话，请刷新后重试", "ACCOUNT_THREAD_UNAVAILABLE");
         }
         if (allowedThreads.size >= 10_000) allowedThreads.clear();
         allowedThreads.add(threadId);

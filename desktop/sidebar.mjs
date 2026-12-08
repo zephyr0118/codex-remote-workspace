@@ -254,7 +254,7 @@ export function projectSidebar(catalog, metadata) {
   const pinned = [];
   const seen = new Set();
   for (const thread of catalog.threads) {
-    if (!uuid.test(thread.id ?? "") || seen.has(thread.id) || thread.ephemeral || thread.attachedToThreadId || thread.parentThreadId) continue;
+    if (!isDesktopConversation(thread) || seen.has(thread.id)) continue;
     seen.add(thread.id);
     const local = remembered.get(thread.id) ?? {};
     const assigned = canonical(thread.projectId ?? local.project_id ?? record(assignments[thread.id]).projectId);
@@ -410,10 +410,14 @@ export async function readNativeSidebarCatalog(rpc) {
   return { projects, sections };
 }
 
+export function isDesktopConversation(thread) {
+  return uuid.test(thread?.id ?? "") && !thread.ephemeral && !thread.attachedToThreadId && !thread.parentThreadId;
+}
+
 export async function getSidebar(home, rpc, readMetadata = readDesktopMetadata, rendererFile, readCatalog = () => readNativeSidebarCatalog(rpc)) {
   const [metadata, threads, { projects, sections }, renderer] = await Promise.all([
     readMetadata(home),
-    listNativePages(rpc, "thread/list", { archived: false, currentAccountOnly: true, useStateDbOnly: true }),
+    listNativePages(rpc, "thread/list", { archived: false, currentAccountOnly: false, useStateDbOnly: true }),
     readCatalog(),
     readRendererSnapshot(rendererFile),
   ]);

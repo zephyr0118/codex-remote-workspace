@@ -1202,7 +1202,7 @@ test("sidebar projects retain actual identities, pins, sections, multiple worksp
   assert(!JSON.stringify(layout).includes(ids.attached));
 });
 
-test("sidebar pages only current-account native chats and reports fallback metadata", async () => {
+test("sidebar pages the paired desktop's native chats and reports fallback metadata", async () => {
   const ids = [randomUUID(), randomUUID()];
   const calls = [];
   const readMetadata = async () => ({ preferences: { complete: false, global: {}, owner: {}, expanded: {} }, placement: { complete: false, threads: [], projects: [], sections: [] } });
@@ -1216,7 +1216,7 @@ test("sidebar pages only current-account native chats and reports fallback metad
   assert.equal(result.source, "native-fallback");
   assert(result.warning);
   assert.equal(calls.length, 2);
-  assert(calls.every((call) => call.currentAccountOnly && call.archived === false));
+  assert(calls.every((call) => call.currentAccountOnly === false && call.archived === false));
   assert.deepEqual(result.roots[0].children.map((node) => node.threadId), ids);
 });
 

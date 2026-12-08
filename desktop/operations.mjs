@@ -602,7 +602,7 @@ export async function execute(method, raw, commandId, rpc, uploads) {
     if (mapped === "thread/items/list" && object(params.cursor) && !params.turnId) throw invalid("turnId");
     if (mapped === "thread/read") params.includeTurns = false;
     if (mapped === "thread/resume" || mapped === "thread/fork") params.excludeTurns = true;
-    if (mapped === "thread/list" || mapped === "thread/search") params.currentAccountOnly = true;
+    if (mapped === "thread/list" || mapped === "thread/search") params.currentAccountOnly = false;
     return rpc(mapped, params, method);
   }
 

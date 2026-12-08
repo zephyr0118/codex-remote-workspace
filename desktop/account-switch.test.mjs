@@ -15,6 +15,7 @@ const accounts = {
 
 const threadA = randomUUID();
 const threadB = randomUUID();
+const attachedThread = randomUUID();
 const cockpitId = (account) => "codex_" + createHash("md5").update(account.email + "|" + account.workspaceId).digest("hex");
 
 function directory(t) {
@@ -44,6 +45,7 @@ function fixture(t, dir, { initial = "a", active = false, holdSwitch, cockpit, q
   const controller = createController({
     accountSwitchEnabled: true,
     accountStateDir: dir,
+    sidebarHome: dir,
     experimental: true,
     accountProvider: cockpit,
     accountSwitchQueue: queue,
@@ -66,10 +68,11 @@ function fixture(t, dir, { initial = "a", active = false, holdSwitch, cockpit, q
         };
         else if (frame.method === "thread/loaded/list") result = { data: active ? [threadA] : [], nextCursor: null };
         else if (frame.method === "thread/read") result = { thread: { status: { type: active ? "active" : "idle" } } };
-        else if (frame.method === "thread/list") {
-          const permitted = current === "a" ? threadA : threadB;
-          result = { data: frame.params.archived ? [] : [permitted, sharedThread].filter((id) =>
-            id && frame.params.includedThreadIds?.includes(id)).map((id) => ({ id })) };
+        else if (frame.method === "thread/list" || frame.method === "thread/search") {
+          const visible = frame.params.currentAccountOnly ? [current === "a" ? threadA : threadB] : [threadA, threadB];
+          result = { data: frame.params.archived ? [] : [...new Set([...visible, sharedThread, attachedThread])].filter((id) =>
+            id && (!frame.params.includedThreadIds || frame.params.includedThreadIds.includes(id))).map((id) => ({ id,
+              ...(id === attachedThread ? { attachedToThreadId: threadA } : {}) })) };
         } else if (frame.method === "accountSession/switch") {
           if (holdSwitch) await holdSwitch;
           assert.equal(frame.params.allowBrowserLogin, false);
@@ -280,7 +283,7 @@ test("native active turn blocks switch even when bridge missed its initial live 
   assert.equal(bridge.calls.some((frame) => frame.method === "accountSession/switch"), false);
 });
 
-test("a verified switch runs once, fences desktop writes, retains receipts and isolates account threads", async (t) => {
+test("a verified switch fences writes and retains the paired desktop's conversation history", async (t) => {
   const dir = directory(t);
   let release;
   const holdSwitch = new Promise((resolve) => { release = resolve; });
@@ -307,11 +310,21 @@ test("a verified switch runs once, fences desktop writes, retains receipts and i
   const updated = (await bridge.call("remote/status")).result;
   assert.notEqual(updated.epoch, epoch);
   assert.notEqual(updated.accountScope, accountScope);
-  assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, updated.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, epoch)).code, "OPERATION_SCOPE_CHANGED");
+  assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, updated.epoch)).ok, true);
   assert.equal((await bridge.call("thread/items/list", { threadId: threadB }, updated.epoch)).ok, true);
-  bridge.controller.desktopOutput({ method: "item/agentMessage/delta", params: { threadId: threadB,
-    turnId: randomUUID(), itemId: "stream", delta: "新账号实时内容" } });
-  await waitFor(() => bridge.deliveries.find((frame) => frame.method === "item/agentMessage/delta"));
+  assert.equal((await bridge.call("thread/items/list", { threadId: attachedThread }, updated.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  const sidebar = JSON.stringify((await bridge.call("remote/sidebar/get", {}, updated.epoch)).result);
+  assert(sidebar.includes(threadA));
+  assert(sidebar.includes(threadB));
+  assert(!sidebar.includes(attachedThread));
+  const search = await bridge.call("thread/search", { searchTerm: "原会话" }, updated.epoch);
+  assert(search.result.data.some((thread) => thread.id === threadA));
+  bridge.controller.desktopOutput({ method: "item/agentMessage/delta", params: { threadId: threadA,
+    turnId: randomUUID(), itemId: "stream", delta: "原会话实时内容" } });
+  const received = await waitFor(() => bridge.deliveries.find((frame) => frame.method === "item/agentMessage/delta"));
+  assert.equal(received.params.threadId, threadA);
+  assert.equal(received.epoch, updated.epoch);
 
   bridge.controller.close();
   const restarted = fixture(t, dir, { initial: "b" });
