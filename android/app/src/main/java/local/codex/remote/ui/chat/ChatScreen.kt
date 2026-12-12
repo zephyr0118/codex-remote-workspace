@@ -6,32 +6,25 @@ import android.content.Intent
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -56,12 +49,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -77,9 +68,10 @@ import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.local.builtInPrompts
 import local.codex.remote.data.model.SessionTab
-import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.components.LocalMarkdownFileLink
 import local.codex.remote.ui.components.MarkdownFileLinks
+import local.codex.remote.ui.components.WorkspaceTab
+import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -320,7 +312,7 @@ internal fun ChatScreen(
     }
 
     Column(
-        Modifier.fillMaxSize().background(colors.bgCanvas)
+        Modifier.fillMaxSize().background(colors.surfaceBase)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .navigationBarsPadding().imePadding(),
     ) {
@@ -556,9 +548,9 @@ private fun ChatTopBar(
         ChatConnectionStatus.REJECTED -> colors.statusDanger
         else -> colors.statusPending
     }
-    Surface(color = colors.bgCanvas) {
+    Surface(color = colors.surfaceBase) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = CodexSpacing.small),
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = CodexSpacing.small),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (showBack) IconButton(onClick = onBack) {
@@ -570,7 +562,7 @@ private fun ChatTopBar(
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 5.dp)
+                    StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 7.dp)
                     Text(status.label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
                     if (projectName.isNotBlank()) {
@@ -590,36 +582,27 @@ private fun ChatTopBar(
 @Composable
 private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit) {
     val colors = CodexTheme.colors
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(
-        horizontal = CodexSpacing.pageHorizontal, vertical = 6.dp,
-    ).clip(CodexShapes.pill).background(colors.surfaceElevated).padding(3.dp)) {
-        val segmentWidth = maxWidth / SessionTab.entries.size
-        val offset by animateDpAsState(segmentWidth * active.ordinal, label = "当前会话视图")
-        Box(Modifier.matchParentSize()) {
-            Box(Modifier.offset(x = offset).width(segmentWidth).fillMaxHeight()
-                .shadow(1.dp, CodexShapes.pill).clip(CodexShapes.pill).background(colors.surfaceBase))
-        }
-        Row(Modifier.selectableGroup().fillMaxWidth()) {
-            SessionTab.entries.forEach { tab ->
-                Row(Modifier.weight(1f).heightIn(min = 36.dp).clip(CodexShapes.pill)
-                    .selectable(selected = tab == active, onClick = { onSelect(tab) }, role = Role.Tab)
-                    .padding(horizontal = CodexSpacing.grid),
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (tab == SessionTab.ACTIVITY && running) StatusDot(colors.statusRunning, true, 6.dp)
-                    val title = when (tab) {
-                        SessionTab.CONVERSATION -> "对话"
-                        SessionTab.ACTIVITY -> "执行过程"
-                        SessionTab.DIFF -> "文件变更"
-                    }
-                    Text(title, modifier = Modifier.weight(1f, fill = false), style = CodexTypography.captionMeta,
-                        color = if (tab == active) colors.accentPrimary else colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (tab == SessionTab.DIFF && files > 0 && segmentWidth >= 120.dp) {
-                        Text(files.toString(), Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp),
-                            style = CodexTypography.captionMeta, color = colors.accentPrimary)
-                    }
-                }
+    Row(Modifier.selectableGroup().fillMaxWidth().background(colors.surfaceBase)) {
+        SessionTab.entries.forEach { tab ->
+            val title = when (tab) {
+                SessionTab.CONVERSATION -> "对话"
+                SessionTab.ACTIVITY -> "执行过程"
+                SessionTab.DIFF -> "文件变更"
             }
+            WorkspaceTab(
+                label = title, selected = active == tab, onClick = { onSelect(tab) },
+                modifier = Modifier.weight(1f),
+                leading = {
+                    if (tab == SessionTab.ACTIVITY && running) StatusDot(colors.statusRunning, true, 6.dp)
+                },
+                trailing = {
+                    if (tab == SessionTab.DIFF && files > 0 && LocalDensity.current.fontScale <= 1.15f) {
+                        Text(if (files > 99) "99+" else files.toString(),
+                            Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp, vertical = 1.dp),
+                            style = CodexTypography.captionMeta, color = colors.accentPrimary, maxLines = 1)
+                    }
+                },
+            )
         }
     }
 }

@@ -86,8 +86,8 @@ fun DiffScreen(
         }
         return
     }
-    Column(modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
+    Column(modifier.fillMaxSize().background(colors.bgCanvas)) {
+        Column(Modifier.fillMaxWidth().background(colors.surfaceBase).padding(horizontal = CodexSpacing.pageHorizontal)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                 Text("本轮 · ${data.files.size} 个文件", Modifier.weight(1f),
@@ -103,7 +103,7 @@ fun DiffScreen(
                 if (data.added > 0) Box(Modifier.weight(data.added.toFloat()).fillMaxHeight().background(colors.diffAddText))
                 if (data.removed > 0) Box(Modifier.weight(data.removed.toFloat()).fillMaxHeight().background(colors.diffDelText))
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (data.files.size > 1) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = { expansion = hashMapOf(); expandAll = true }) { Text("全部展开") }
                 TextButton(onClick = { expansion = hashMapOf(); expandAll = false }) { Text("全部收起") }
             }
@@ -141,12 +141,12 @@ internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onAskAboutFile: ((S
                         .padding(horizontal = 7.dp, vertical = 3.dp), style = CodexTypography.captionMeta, color = statusColor)
                     Column(Modifier.weight(1f)) {
                         val folder = file.path.substringBeforeLast('/', "")
+                        Text(file.path.substringAfterLast('/'), style = CodexTypography.tabLabel.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                         if (folder.isNotEmpty()) Text(folder, style = CodexTypography.captionMeta,
-                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(file.path.substringAfterLast('/'), style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                        DiffCounts(file.added, file.removed)
                     }
-                    DiffCounts(file.added, file.removed)
                     Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                         if (expanded) "收起文件差异" else "展开文件差异", Modifier.size(20.dp))
                 }

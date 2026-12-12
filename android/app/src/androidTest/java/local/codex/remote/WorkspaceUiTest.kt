@@ -1,39 +1,137 @@
 package local.codex.remote
 
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.graphics.Rect
-import android.graphics.Bitmap
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.io.FileInputStream
+import java.util.UUID
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ResultInbox
-import org.junit.Assert.assertTrue
+import local.codex.remote.data.model.ComposerUiState
+import local.codex.remote.ui.chat.ChatComposer
+import local.codex.remote.ui.chat.ChatComposerActions
+import local.codex.remote.ui.chat.ChatConnectionStatus
+import local.codex.remote.ui.chat.ConversationEntry
+import local.codex.remote.ui.chat.ProcessMessages
+import local.codex.remote.ui.chat.SendMode
+import local.codex.remote.ui.chat.conversationEntries
+import local.codex.remote.ui.theme.CodexRemoteTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.io.FileInputStream
-import java.io.File
-import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class WorkspaceUiTest {
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val automation = runner.uiAutomation
+
+    @Test fun collapsingOneProcessMessageKeepsItsNeighborsAndFollowUpInOrder() {
+        val timeline = Timeline()
+        fun progress(id: String, text: String) {
+            timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+                Json.of("type", "agentMessage", "phase", "commentary", "id", id, "text", text)))
+        }
+        progress("first", "第一条进展")
+        progress("second", "第二条进展\n第二段内容")
+        progress("third", "第三条进展")
+        timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+            Json.of("type", "userMessage", "id", "follow", "content",
+                org.json.JSONArray().put(Json.of("type", "text", "text", "补充要求")))))
+        val entries = conversationEntries(timeline.view().rows())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        Column(Modifier.safeDrawingPadding()) {
+                            entries.forEach { entry ->
+                                when (entry) {
+                                    is ConversationEntry.Group -> ProcessMessages(entry, "", null) { Text(it.text()) }
+                                    is ConversationEntry.Message -> Text(entry.row.text())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tap("展开过程消息")
+            await("第二段内容", exact = false)
+            tap("收起第 2 条过程消息")
+            await("展开第 2 条过程消息")
+            assertNull(findNow("第二条进展\n第二段内容"))
+            fun top(text: String) = Rect().also(await(text)::getBoundsInScreen).top
+            assertTrue(top("第一条进展") < top("第三条进展"))
+            assertTrue(top("第三条进展") < top("补充要求"))
+            tap("展开第 2 条过程消息")
+            await("第二段内容", exact = false)
+            tap("收起过程消息")
+            await("展开过程消息")
+            assertNull(findNow("第三条进展"))
+        }
+    }
+
+    @Test fun runningComposerKeepsStopAndOffersQueueAndSteerOnlyForDrafts() {
+        val draft = mutableStateOf(ComposerUiState(canQueue = true))
+        val submissions = java.util.concurrent.LinkedBlockingQueue<SendMode>()
+        val actions = ChatComposerActions(
+            onTextChange = { draft.value = draft.value.copy(text = it) }, readDraft = { draft.value.text },
+            onClearQuote = {}, onAttachments = {}, onRemoveAttachment = {}, onPreviewAttachment = {},
+            onCancelUpload = {}, onChooseModel = {}, onQueue = {}, onStop = {},
+            onSend = { submissions.add(it); draft.value = draft.value.copy(text = "") },
+        )
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        Column(Modifier.safeDrawingPadding()) {
+                            ChatComposer("thread", draft.value, ready = true, connection = ChatConnectionStatus.RUNNING,
+                                running = true, activeTurn = "turn", methods = setOf("turn/interrupt", "turn/steer"),
+                                maxAttachments = 4, modelDisplayName = null, focusRequested = false,
+                                onFocusHandled = {}, actions = actions)
+                        }
+                    }
+                }
+            }
+            await("停止当前执行")
+            assertNull(findNow("排队"))
+            assertNull(findNow("插队"))
+            for ((label, mode) in listOf("排队" to SendMode.QUEUE, "插队" to SendMode.STEER)) {
+                runner.runOnMainSync { actions.onTextChange("继续检查") }
+                await("排队")
+                await("插队")
+                await("停止当前执行")
+                tap(label)
+                assertEquals(mode, submissions.poll(3, java.util.concurrent.TimeUnit.SECONDS))
+                awaitNode("发送后收起排队和插队", freshTree = true) {
+                    matches(it, "停止当前执行", true) && findNow("排队") == null && findNow("插队") == null
+                }
+            }
+        }
+    }
 
     @Test fun mainActivityShowsWorkspaceNavigation() {
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -458,10 +556,9 @@ class WorkspaceUiTest {
     @Test fun runningComposerCanSteerOrQueueDirectly() = withRenderingFixture {
         enterFixturePrompt("preview-format-stop")
         await("停止当前执行")
+        writeFixturePrompt("preview-format-queued")
         await("插队")
         await("排队")
-
-        writeFixturePrompt("preview-format-queued")
         tap("排队")
         tap("待发 1")
         await("待发送队列")

@@ -1,11 +1,5 @@
 package local.codex.remote.ui.home
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
@@ -18,7 +12,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -29,10 +22,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.MarkChatUnread
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Unarchive
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,7 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
@@ -56,25 +54,22 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.launch
-import local.codex.remote.data.model.HomeUiState
-import local.codex.remote.data.model.PendingRequestKind
-import local.codex.remote.data.model.ThreadUiState
-import local.codex.remote.ui.theme.CodexShapes
-import local.codex.remote.ui.theme.CodexSpacing
-import local.codex.remote.ui.theme.CodexTheme
-import local.codex.remote.ui.theme.CodexTypography
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import local.codex.remote.data.model.HomeUiState
+import local.codex.remote.data.model.PendingRequestKind
+import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.ui.theme.CodexSpacing
+import local.codex.remote.ui.theme.CodexTheme
+import local.codex.remote.ui.theme.CodexTypography
 
 private val sessionShape = RoundedCornerShape(16.dp)
 private val swipeActionWidth = 64.dp
@@ -219,86 +214,81 @@ private fun SessionCard(
 ) {
     val colors = CodexTheme.colors
     val time = remember(thread.updatedAt, now) { relativeTime(thread.updatedAt, now) }
+    val pending = pendingKind != null || thread.pendingCount > 0
+    val project = thread.projectName.ifEmpty {
+        thread.workingDirectory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+    }
+    val status = when {
+        pendingKind == PendingRequestKind.QUESTION -> "待回答"
+        pending -> "待审批"
+        thread.running -> "执行中"
+        unread -> "新结果"
+        else -> ""
+    }
+    val icon = when {
+        pending -> Icons.Rounded.HourglassTop
+        thread.running -> Icons.Rounded.PlayArrow
+        unread -> Icons.Rounded.MarkChatUnread
+        thread.pinned -> Icons.Rounded.PushPin
+        thread.archived -> Icons.Rounded.Archive
+        else -> Icons.Rounded.ChatBubbleOutline
+    }
+    val tint = when {
+        pending -> colors.statusPending
+        thread.running -> colors.statusRunning
+        unread || thread.pinned -> colors.accentPrimary
+        else -> colors.textSecondary
+    }
+    val tile = when {
+        pending -> colors.statusPendingBg
+        thread.running -> colors.statusRunning.copy(alpha = .10f)
+        unread || thread.pinned -> colors.accentSoftBg
+        else -> colors.surfaceElevated
+    }
     Surface(
         onClick = onOpen, modifier = modifier.fillMaxWidth().heightIn(min = 68.dp),
-        color = if (selected) colors.accentSoftBg else colors.surfaceBase, shape = sessionShape,
-        border = BorderStroke(CodexSpacing.hairline, if (selected) colors.accentPrimary.copy(alpha = .45f) else colors.borderSubtle),
+        color = if (selected) colors.accentSoftBg else colors.surfaceBase,
+        shape = if (selected) sessionShape else RectangleShape,
     ) {
-        Box {
-            if (thread.running) RunningStripe(Modifier.matchParentSize())
-            Column(
-                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-                ) {
-                    if (thread.pinned) Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
-                    Text(
-                        thread.title, Modifier.weight(1f), color = colors.textPrimary,
-                        style = CodexTypography.bodyDefault.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    if (time.isNotEmpty()) Text(time, color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1)
+        Column {
+            Row(Modifier.padding(vertical = 12.dp, horizontal = if (selected) 8.dp else 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.padding(top = 2.dp).size(36.dp).background(tile, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center) {
+                    Icon(icon, if (thread.pinned && status.isEmpty()) "已置顶" else null, Modifier.size(19.dp), tint = tint)
                 }
-                if (thread.preview.isNotBlank() && thread.preview != thread.title) {
-                    Text(thread.preview, color = colors.textSecondary, style = CodexTypography.captionMeta,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    val project = thread.projectName.ifEmpty {
-                        thread.workingDirectory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (thread.pinned && status.isNotEmpty()) {
+                            Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
+                        }
+                        Text(thread.title, Modifier.weight(1f), color = colors.textPrimary,
+                            style = CodexTypography.listTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (time.isNotEmpty()) Text(time, color = colors.textTertiary, style = CodexTypography.captionMeta, maxLines = 1)
                     }
-                    Box(Modifier.weight(1f)) {
-                        if (project.isNotBlank()) {
-                            Row(
-                                Modifier.background(colors.surfaceElevated, CodexShapes.pill).padding(horizontal = 7.dp, vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Folder, null, Modifier.size(13.dp), tint = colors.textSecondary)
-                                Text(project, color = colors.textSecondary, style = CodexTypography.captionMeta,
+                    if (thread.preview.isNotBlank() && thread.preview != thread.title) {
+                        Text(thread.preview, color = colors.textSecondary, style = CodexTypography.preview,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (project.isNotBlank() || status.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (project.isNotBlank()) {
+                                Icon(Icons.Rounded.Folder, null, Modifier.size(14.dp), tint = colors.textTertiary)
+                                Text(project, Modifier.weight(1f), color = colors.textTertiary, style = CodexTypography.captionMeta,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (status.isNotEmpty()) {
+                                StatusDot(tint, pulsating = thread.running && !pending, size = 6.dp)
+                                Text(status, style = CodexTypography.captionMeta, color = tint, maxLines = 1)
                             }
                         }
                     }
-                    if (pendingKind != null || thread.pendingCount > 0) {
-                        Spacer(Modifier.width(CodexSpacing.small))
-                        Text(
-                            if (pendingKind == PendingRequestKind.QUESTION) "待回答" else "待审批",
-                            Modifier.background(colors.statusPendingBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
-                            color = colors.statusPending, style = CodexTypography.captionMeta,
-                        )
-                    } else if (thread.running) {
-                        Spacer(Modifier.width(CodexSpacing.small))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
-                            Text("执行中", color = colors.statusRunning, style = CodexTypography.captionMeta)
-                        }
-                    } else if (unread) {
-                        Spacer(Modifier.width(CodexSpacing.small))
-                        Text(
-                            "新结果",
-                            Modifier.background(colors.accentSoftBg, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 2.dp),
-                            color = colors.accentPrimary, style = CodexTypography.captionMeta,
-                        )
-                    }
                 }
             }
+            HorizontalDivider(Modifier.padding(start = 48.dp), thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         }
-    }
-}
-
-@Composable
-private fun RunningStripe(modifier: Modifier) {
-    val color = CodexTheme.colors.statusRunning
-    val alpha by rememberInfiniteTransition(label = "运行中").animateFloat(.46f, 1f,
-        infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "会话状态")
-    Box(modifier) {
-        Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(3.dp)
-            .graphicsLayer { this.alpha = alpha }.background(color))
     }
 }
 

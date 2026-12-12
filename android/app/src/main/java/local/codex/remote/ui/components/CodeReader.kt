@@ -9,7 +9,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -70,16 +70,18 @@ fun CodeBlockCard(
         Column {
             Row(Modifier.fillMaxWidth().background(colors.codeHeaderBg).padding(start = CodexSpacing.compact),
                 verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(7.dp).background(colors.accentPrimary, CircleShape))
-                Column(Modifier.weight(1f).padding(start = CodexSpacing.small)) {
-                    Text(name, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${highlighted.size.coerceAtLeast(1)} 行", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                Icon(Icons.Rounded.Code, null, Modifier.size(18.dp), tint = colors.textSecondary)
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, Modifier.padding(start = 6.dp).weight(1f, fill = false), style = CodexTypography.tabLabel,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${highlighted.size.coerceAtLeast(1)} 行", Modifier.padding(start = 8.dp),
+                        style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
                 }
                 WrapCodeButton(wrap) { wrap = !wrap }
-                IconButton(onClick = { fullscreen = true }) { Icon(Icons.Rounded.Fullscreen, "全屏阅读代码") }
+                IconButton(onClick = { fullscreen = true }) { Icon(Icons.Rounded.Fullscreen, "全屏阅读代码", Modifier.size(21.dp), tint = colors.textSecondary) }
                 CopyCodeButton(code)
             }
-            CodeLines(shown, wrap, firstLine = firstLine, lastIsLive = streaming && !folded, modifier = Modifier.heightIn(min = 28.dp, max = 520.dp))
+            CodeLines(shown, wrap, firstLine = firstLine, lastIsLive = streaming && !folded, modifier = Modifier.padding(vertical = 10.dp).heightIn(min = 28.dp, max = 520.dp))
             if (highlighted.size > 28) {
                 TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().background(colors.codeHeaderBg)) {
                     Text(if (folded) "展开全部 ${highlighted.size} 行" else "收起代码")
@@ -95,7 +97,7 @@ private fun WrapCodeButton(wrap: Boolean, onClick: () -> Unit) {
     val colors = CodexTheme.colors
     IconButton(onClick = onClick, modifier = Modifier.semantics {
         stateDescription = if (wrap) "换行已开启" else "换行已关闭"
-    }) { Icon(Icons.AutoMirrored.Rounded.WrapText, "自动换行", tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
+    }) { Icon(Icons.AutoMirrored.Rounded.WrapText, "自动换行", Modifier.size(20.dp), tint = if (wrap) colors.accentPrimary else colors.textSecondary) }
 }
 
 @Suppress("DEPRECATION")

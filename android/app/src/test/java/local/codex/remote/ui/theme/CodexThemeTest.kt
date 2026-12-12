@@ -28,9 +28,9 @@ class CodexThemeTest {
         )
         assertEquals(
             listOf(
-                0xF7F8FA, 0xFFFFFF, 0xF0F2F6, 0xE5E9F0, 0xE5E8EF, 0xCBD2DF, 0x111827, 0x465060,
-                0x8892A2, 0x1A56DB, 0xEFF4FF, 0x15803D, 0x2563EB, 0xB45309, 0xFEF3C7, 0xDC2626,
-                0xFEE2E2, 0xF3F5F8, 0xE9EDF3, 0xDCFCE7, 0x166534, 0xFEE2E2, 0x991B1B,
+                0xF6F8FA, 0xFFFFFF, 0xEFF3F7, 0xE4EAF2, 0xE1E6ED, 0xBDC8D6, 0x162337, 0x526176,
+                0x627187, 0x2956C9, 0xE8EFFF, 0x087455, 0x165FBE, 0x914809, 0xFFF2D9, 0xC33442,
+                0xFFEAEC, 0xF5F7FA, 0xEBF0F6, 0xE2F7EF, 0x086443, 0xFFEAEC, 0x992738,
             ),
             rgb(WarmAlabaster),
         )
@@ -38,6 +38,8 @@ class CodexThemeTest {
 
     @Test
     fun activeTextAndItsSemanticSurfacesMeetAaContrast() {
+        assertTrue(contrast(WarmAlabaster.textTertiary, WarmAlabaster.surfaceBase) >= 4.5f)
+        assertTrue(contrast(WarmAlabaster.accentPrimary, WarmAlabaster.accentSoftBg) >= 4.5f)
         for ((dark, palette) in listOf(true to ObsidianDark, false to WarmAlabaster)) {
             val scheme = codexMaterialColors(dark)
             assertEquals(palette.accentPrimary, scheme.primary)
@@ -70,7 +72,7 @@ class CodexThemeTest {
             assertTypography(displayTitle, 22f, 28, FontWeight.SemiBold, -0.3f)
             assertTypography(screenTitle, 17f, 22, FontWeight.SemiBold, -0.2f)
             assertTypography(sectionLabel, 12f, 16, FontWeight.SemiBold, 0.4f)
-            assertTypography(baseChat, 15.5f, 24, FontWeight.Normal, 0f)
+            assertTypography(baseChat, 16f, 25, FontWeight.Normal, 0f)
             assertTypography(baseBody, 14.5f, 21, FontWeight.Normal, 0f)
             assertTypography(captionMeta, 12f, 16, FontWeight.Medium, 0.1f)
             assertTypography(baseCode, 12.5f, 19, FontWeight.Normal, 0f)

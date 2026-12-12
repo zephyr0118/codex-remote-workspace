@@ -16,8 +16,11 @@ internal val LocalReadingOptions = staticCompositionLocalOf { ReadingOptions() }
 object CodexTypography {
     val displayTitle = type(size = 22f, line = 28, weight = FontWeight.SemiBold, spacing = -0.3f)
     val screenTitle = type(size = 17f, line = 22, weight = FontWeight.SemiBold, spacing = -0.2f)
+    val listTitle = type(size = 16f, line = 22, weight = FontWeight.SemiBold, spacing = -0.1f)
+    val tabLabel = type(size = 14f, line = 20, weight = FontWeight.Medium)
+    val preview = type(size = 14f, line = 20)
     val sectionLabel = type(size = 12f, line = 16, weight = FontWeight.SemiBold, spacing = 0.4f)
-    internal val baseChat = type(size = 15.5f, line = 24)
+    internal val baseChat = type(size = 16f, line = 25)
     internal val baseBody = type(size = 14.5f, line = 21)
     val bodyChat: TextStyle
         @Composable get() = scaledReading(baseChat, LocalReadingOptions.current.scale)

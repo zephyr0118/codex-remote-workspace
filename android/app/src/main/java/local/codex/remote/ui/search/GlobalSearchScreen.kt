@@ -1,8 +1,6 @@
 package local.codex.remote.ui.search
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,8 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -29,7 +26,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -51,7 +48,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -61,6 +57,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
+import local.codex.remote.ui.components.WorkspaceTab
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -108,54 +105,53 @@ fun GlobalSearchScreen(
         actions.onLoadMore()
     }
 
-    Scaffold(modifier = modifier.fillMaxSize(), containerColor = colors.bgCanvas, contentWindowInsets = WindowInsets.safeDrawing) { padding ->
+    Scaffold(modifier = modifier.fillMaxSize(), containerColor = colors.surfaceBase, contentWindowInsets = WindowInsets.safeDrawing) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = leave) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
-                Text("搜索会话", style = CodexTypography.screenTitle, modifier = Modifier.semantics { heading() })
+                TextField(
+                    value = state.query,
+                    onValueChange = actions.onQueryChange,
+                    modifier = Modifier.weight(1f).focusRequester(focus),
+                    placeholder = { Text("搜索会话内容", style = CodexTypography.bodyDefault) },
+                    singleLine = true,
+                    shape = CodexShapes.field,
+                    textStyle = CodexTypography.bodyDefault,
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = if (state.query.isEmpty()) null else {
+                        {
+                            IconButton(onClick = {
+                                actions.onQueryChange("")
+                                focus.requestFocus()
+                                keyboard?.show()
+                            }) { Icon(Icons.Rounded.Close, "清空搜索") }
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        if (state.query.isNotBlank()) {
+                            actions.onSearch()
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                        }
+                    }),
+                    colors = TextFieldDefaults.colors(focusedContainerColor = colors.surfaceElevated,
+                        unfocusedContainerColor = colors.surfaceElevated, focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent),
+                )
             }
-            TextField(
-                value = state.query,
-                onValueChange = actions.onQueryChange,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal).focusRequester(focus),
-                placeholder = { Text("搜索桌面会话内容") },
-                singleLine = true,
-                shape = CodexShapes.field,
-                textStyle = CodexTypography.bodyDefault,
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                trailingIcon = if (state.query.isEmpty()) null else {
-                    {
-                        IconButton(onClick = {
-                            actions.onQueryChange("")
-                            focus.requestFocus()
-                            keyboard?.show()
-                        }) { Icon(Icons.Rounded.Close, "清空搜索") }
-                    }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
-                    if (state.query.isNotBlank()) {
-                        actions.onSearch()
-                        focusManager.clearFocus()
-                        keyboard?.hide()
-                    }
-                }),
-                colors = TextFieldDefaults.colors(focusedContainerColor = colors.surfaceBase,
-                    unfocusedContainerColor = colors.surfaceBase, focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent),
-            )
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = CodexSpacing.pageHorizontal),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                FilterChip(selected = state.filter == SearchFilter.ALL, onClick = { actions.onFilterChange(SearchFilter.ALL) },
-                    label = { Text("全部") }, shape = CodexShapes.pill)
-                FilterChip(selected = state.filter == SearchFilter.ARCHIVED_ONLY,
-                    onClick = { actions.onFilterChange(SearchFilter.ARCHIVED_ONLY) }, label = { Text("仅已归档") }, shape = CodexShapes.pill)
+            Row(Modifier.fillMaxWidth().selectableGroup()) {
+                WorkspaceTab("全部", state.filter == SearchFilter.ALL, { actions.onFilterChange(SearchFilter.ALL) }, Modifier.weight(1f))
+                WorkspaceTab("仅已归档", state.filter == SearchFilter.ARCHIVED_ONLY,
+                    { actions.onFilterChange(SearchFilter.ARCHIVED_ONLY) }, Modifier.weight(1f))
             }
+            HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
             if (state.query.isBlank()) return@Column
             Text(
                 if (state.limitReached) "已显示前 160 条，请缩小搜索范围。"
                 else "${if (computer.isBlank()) "当前电脑" else computer} · 已找到 ${state.matches.size} 条",
-                Modifier.padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.grid),
+                Modifier.padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.compact),
                 color = colors.textSecondary, style = CodexTypography.captionMeta,
             )
             if (state.matches.isEmpty() && state.error == null) {
@@ -166,8 +162,7 @@ fun GlobalSearchScreen(
                 }
             } else {
                 LazyColumn(state = results, modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
-                    verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal)) {
                     items(state.matches, key = { it.id }) { result ->
                         val project = projectNames[result.projectId].orEmpty().ifBlank {
                             result.cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
@@ -219,11 +214,10 @@ private fun SearchRow(result: SearchMatch, query: String, project: String, showA
             matchedSearchRanges(result.snippet, query).forEach { addStyle(highlight, it.first, it.last + 1) }
         }
     }
-    Surface(onClick = onOpen, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBase, border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
-        Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.compact),
+    Surface(onClick = onOpen, modifier = Modifier.fillMaxWidth(), color = colors.surfaceBase) {
+        Column(Modifier.padding(vertical = CodexSpacing.compact),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-            Text(title, style = CodexTypography.bodyDefault.copy(fontWeight = FontWeight.SemiBold), maxLines = 2,
+            Text(title, style = CodexTypography.listTitle, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
             if (snippet.isNotBlank()) {
                 Text(snippet, color = colors.textSecondary, style = CodexTypography.bodyDefault,
@@ -232,7 +226,7 @@ private fun SearchRow(result: SearchMatch, query: String, project: String, showA
             if (project.isNotEmpty() || showArchive && result.archived) {
                 Row(horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
                     if (project.isNotEmpty()) {
-                        Surface(color = colors.surfaceElevated, contentColor = colors.textSecondary, shape = CodexShapes.badge) {
+                        Surface(Modifier.weight(1f, fill = false), color = colors.surfaceElevated, contentColor = colors.textSecondary, shape = CodexShapes.badge) {
                             Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Folder, null, Modifier.size(13.dp))
@@ -245,6 +239,7 @@ private fun SearchRow(result: SearchMatch, query: String, project: String, showA
             }
         }
     }
+    HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
 }
 
 internal fun matchedSearchRanges(text: String, query: String): List<IntRange> {

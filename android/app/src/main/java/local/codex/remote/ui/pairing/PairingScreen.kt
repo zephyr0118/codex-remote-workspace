@@ -3,8 +3,8 @@ package local.codex.remote.ui.pairing
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -57,27 +58,33 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import local.codex.remote.ConnectionConfig
 import local.codex.remote.ConnectionConfig.EndpointMode
 import local.codex.remote.RemoteLink.State
@@ -87,11 +94,6 @@ import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
 data class PairingValues @JvmOverloads constructor(
     val endpoint: String = "",
@@ -173,7 +175,7 @@ fun PairingScreen(
             )
         },
         bottomBar = {
-            Surface(color = palette.surfaceBase) {
+            if (expanded || paired) Surface(color = palette.surfaceBase) {
                 Column(Modifier.navigationBarsPadding()) {
                     HorizontalDivider(thickness = CodexSpacing.hairline, color = palette.borderSubtle)
                     Column(
@@ -227,8 +229,8 @@ fun PairingScreen(
                 ConnectionMap(connection, synchronization, actions.onReconnect)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                    Text("添加一台电脑", style = CodexTypography.screenTitle, color = palette.textPrimary)
-                    Text("在电脑上打开远程桥接的配对页面，然后扫描二维码或导入它生成的手机配对文件。",
+                    Text("添加一台电脑", style = CodexTypography.displayTitle, color = palette.textPrimary)
+                    Text("在电脑上打开远程桥接的配对页，用手机扫描二维码。也可以导入配对文件或粘贴配对信息。",
                         style = CodexTypography.bodyDefault, color = palette.textSecondary)
                 }
             }
@@ -261,7 +263,7 @@ fun PairingScreen(
                     ) {
                         Row(Modifier.padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.compact),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Text("手动配置", Modifier.weight(1f), style = CodexTypography.screenTitle, color = palette.textPrimary)
+                            Text("手动配置", Modifier.weight(1f), style = CodexTypography.bodyDefault, color = palette.textPrimary)
                             Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                                 contentDescription = if (expanded) "收起手动配置" else "展开手动配置", tint = palette.textSecondary)
                         }
@@ -303,39 +305,17 @@ fun PairingScreen(
                     }
                 }
             }
-            Surface(color = palette.surfaceBase, shape = CodexShapes.field,
-                border = BorderStroke(CodexSpacing.hairline, palette.borderSubtle)) {
-                Row(Modifier.fillMaxWidth().padding(CodexSpacing.pageHorizontal),
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("后台保持连接", style = CodexTypography.bodyDefault, color = palette.textPrimary)
-                        Text("桌面有运行中或待处理的任务时显示通知", style = CodexTypography.captionMeta, color = palette.textSecondary)
-                    }
-                    Switch(backgroundConnection, onBackgroundConnection,
-                        modifier = Modifier.semantics { contentDescription = "后台保持连接" })
+            Text("连接与通知", style = CodexTypography.tabLabel, color = palette.textSecondary)
+            Surface(color = palette.surfaceBase, shape = CodexShapes.field) {
+                Column {
+                    ConnectionSetting("后台保持连接", backgroundConnection, onBackgroundConnection,
+                        "桌面有运行中或待处理的任务时显示通知")
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), CodexSpacing.hairline, palette.borderSubtle)
+                    ConnectionSetting("锁屏隐藏通知敏感内容", privateNotifications, onPrivateNotifications)
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), CodexSpacing.hairline, palette.borderSubtle)
+                    ConnectionSetting("通知栏审批快捷操作", approvalShortcuts, onApprovalShortcuts,
+                        "可在通知栏拒绝请求或批准文件变更。执行命令和授予权限需打开详情。")
                 }
-            }
-            Surface(color = palette.surfaceBase, shape = CodexShapes.field,
-                border = BorderStroke(CodexSpacing.hairline, palette.borderSubtle)) {
-                Row(Modifier.fillMaxWidth().padding(CodexSpacing.pageHorizontal),
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
-                    Text("锁屏隐藏通知敏感内容", Modifier.weight(1f), style = CodexTypography.bodyDefault)
-                    Switch(privateNotifications, onPrivateNotifications, modifier = Modifier.semantics {
-                        contentDescription = "锁屏隐藏通知敏感内容"
-                    })
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("通知栏审批快捷操作", style = CodexTypography.bodyDefault)
-                    Text("开启后可拒绝请求或批准文件变更。执行命令和授予权限需打开详情。",
-                        style = CodexTypography.captionMeta, color = palette.textSecondary)
-                }
-                Switch(approvalShortcuts, onApprovalShortcuts, modifier = Modifier.semantics {
-                    contentDescription = "通知栏审批快捷操作"
-                })
             }
             ConnectionDiagnostics(connection, methods, compression)
         }
@@ -365,6 +345,19 @@ fun PairingScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectionSetting(label: String, checked: Boolean, onChange: (Boolean) -> Unit, detail: String = "") {
+    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange)
+        .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = CodexTypography.bodyDefault, color = CodexTheme.colors.textPrimary)
+            if (detail.isNotBlank()) Text(detail, style = CodexTypography.captionMeta, color = CodexTheme.colors.textSecondary)
+        }
+        Switch(checked, onCheckedChange = null)
     }
 }
 

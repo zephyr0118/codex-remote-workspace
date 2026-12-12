@@ -9,15 +9,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,22 +24,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Menu
@@ -48,9 +51,10 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -58,8 +62,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -69,10 +73,14 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +91,7 @@ import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.ui.components.DeviceLinkIllustration
 import local.codex.remote.ui.pairing.DesktopProfileSummary
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -155,19 +164,17 @@ fun HomeScreen(
         }
     }
 
-    Column(modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
-        HomeTopBar(state, actions, computer)
+    val unpaired = state.connection.state == RemoteLink.State.UNPAIRED && state.threads.isEmpty() && state.archivedThreads.isEmpty()
+    val showProjects = state.filter in setOf(HomeFilter.ALL, HomeFilter.RUNNING) && state.projects.isNotEmpty()
+    Column(modifier.fillMaxSize().background(colors.surfaceBase).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        HomeTopBar(state, actions, computer, accountLabel, onSwitchAccount)
         AppUpdateBanner(state.connection.endpoint)
         if (profiles.size > 1) {
             HostSwitcherStrip(profiles, activeProfileId, onSelectProfile, actions.onPairing)
         }
-        if (onSwitchAccount != null) {
+        if (accountSwitchPending && onSwitchAccount != null) {
             TextButton(onClick = onSwitchAccount, modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal)) {
-                Text(when {
-                    accountSwitchPending -> "核对账号切换"
-                    accountLabel.isNotEmpty() -> "Codex 账号 · $accountLabel"
-                    else -> "切换 Codex 账号"
-                }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("核对账号切换", color = colors.statusPending)
             }
         }
         AnimatedVisibility(state.pending.isNotEmpty()) {
@@ -176,10 +183,6 @@ fun HomeScreen(
                     PendingBanner(state, actions)
                 }
             }
-        }
-        HomeFilters(state, actions)
-        if (state.filter in setOf(HomeFilter.ALL, HomeFilter.RUNNING) && state.projects.isNotEmpty()) {
-            RecentProjects(state, actions)
         }
         PullToRefreshBox(
             isRefreshing = state.refreshing || (loading && (threads.isNotEmpty() || directoryRows.isNotEmpty())),
@@ -196,10 +199,13 @@ fun HomeScreen(
                     state = listState,
                     contentPadding = PaddingValues(
                         start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
-                        top = CodexSpacing.small, bottom = CodexSpacing.large,
+                        top = 4.dp, bottom = CodexSpacing.large,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                    verticalArrangement = Arrangement.spacedBy(if (directory) CodexSpacing.grid else 0.dp),
                 ) {
+                    if (showProjects) item("project-filters", contentType = "projects") {
+                        RecentProjects(state, actions)
+                    }
                     if (state.query.isNotBlank()) {
                         item("query", contentType = "banner") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -238,7 +244,10 @@ fun HomeScreen(
                         threads.isNotEmpty() -> items(threads, key = { "thread:" + it.id }, contentType = { "session" }) { thread ->
                             HomeSessionRow(thread, clock, state, actions, selected = thread.id == activeThread)
                         }
-                        else -> item("empty", contentType = "empty") { HomeEmpty(state, actions) }
+                        else -> item("empty", contentType = "empty") {
+                            if (unpaired) Spacer(Modifier.fillParentMaxHeight(.14f))
+                            HomeEmpty(state, actions)
+                        }
                     }
                     if (archived && (state.hasOlderArchive || state.loadingArchive && threads.isNotEmpty())) {
                         item("earlier", contentType = "pagination") {
@@ -251,6 +260,10 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+        if (!unpaired) {
+            HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
+            HomeFilters(state, actions)
         }
     }
 }
@@ -303,110 +316,129 @@ private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
         state.projects.sortedWith(compareByDescending<local.codex.remote.data.model.ProjectUiState> { it.id == state.selectedProject }
             .thenByDescending { recent[it.id] ?: 0L }).take(8)
     }
-    LazyRow(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
-        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
+    LazyRow(Modifier.fillMaxWidth().selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
         item("all-projects") {
-            CompactPillChip("全部项目", selected = state.selectedProject.isEmpty()) { actions.onProject("") }
+            ProjectChip("全部项目", all = true, selected = state.selectedProject.isEmpty()) { actions.onProject("") }
         }
         items(projects, key = { it.id }) { project ->
-            CompactPillChip(project.title, selected = state.selectedProject == project.id) { actions.onProject(project.id) }
+            ProjectChip(project.title, all = false, selected = state.selectedProject == project.id) { actions.onProject(project.id) }
         }
     }
 }
 
 @Composable
-private fun HomeTopBar(state: HomeUiState, actions: HomeActions, computer: String) {
-    val colors = CodexTheme.colors
-    val project = state.projects.firstOrNull { it.id == state.selectedProject }
-    val title = project?.title ?: if (state.filter == HomeFilter.ALL) "最近会话" else state.filter.label
-    val badge = connectionBadge(state)
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = { actions.onDrawerChange(true) }) {
-            Icon(Icons.Rounded.Menu, "打开导航", Modifier.size(22.dp), tint = colors.textPrimary)
-        }
-        Spacer(Modifier.size(CodexSpacing.grid))
-        val reconnect = state.connection.state == RemoteLink.State.RETRYING || state.connection.state == RemoteLink.State.PEER_OFFLINE
-        Column(
-            Modifier.weight(1f).heightIn(min = 48.dp).clickable(
-                onClickLabel = if (reconnect) "重新连接" else "连接设置",
-                onClick = if (reconnect) actions.onReconnect else actions.onPairing,
-            ),
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                title, Modifier.semantics { heading() },
-                color = colors.textPrimary, style = CodexTypography.screenTitle,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Row(
-                Modifier.background(colors.surfaceElevated, CodexShapes.pill).padding(horizontal = 8.dp, vertical = 1.dp),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(badge.color, badge.pulsating, size = 6.dp)
-                Text(listOf(badge.label, computer).filter(String::isNotBlank).joinToString(" · "),
-                    color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (project != null && state.supportsAction("remote/project/files")) {
-            IconButton(onClick = { actions.onInspector(project.id) }) {
-                Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
-            }
-        }
-        IconButton(onClick = actions.onSearch) {
-            Icon(Icons.Rounded.Search, "搜索会话", Modifier.size(22.dp), tint = colors.textPrimary)
-        }
-        FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.pill) {
-            Icon(Icons.Rounded.Add, "新建会话", Modifier.size(22.dp))
-        }
-    }
-}
-
-@Composable
-private fun CompactPillChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
+private fun HomeTopBar(
+    state: HomeUiState, actions: HomeActions, computer: String, accountLabel: String, onSwitchAccount: (() -> Unit)?,
 ) {
     val colors = CodexTheme.colors
-    Surface(
-        onClick = onClick,
-        shape = CodexShapes.pill,
-        color = if (selected) colors.accentSoftBg else colors.surfaceElevated,
-        contentColor = if (selected) colors.accentPrimary else colors.textSecondary,
-        border = if (selected) BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.25f)) else null,
-    ) {
-        Text(
-            label,
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-            style = CodexTypography.captionMeta.copy(
-                fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val project = state.projects.firstOrNull { it.id == state.selectedProject }
+    val unpaired = state.connection.state == RemoteLink.State.UNPAIRED
+    val title = project?.title ?: when {
+        unpaired -> "远程工作台"
+        state.filter == HomeFilter.ALL -> "最近会话"
+        else -> state.filter.label
+    }
+    val badge = connectionBadge(state)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val showAccountName = maxWidth >= 390.dp && LocalDensity.current.fontScale <= 1.1f
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { actions.onDrawerChange(true) }) {
+                Icon(Icons.Rounded.Menu, "打开导航", Modifier.size(22.dp), tint = colors.textPrimary)
+            }
+            Spacer(Modifier.size(CodexSpacing.grid))
+            val reconnect = state.connection.state == RemoteLink.State.RETRYING || state.connection.state == RemoteLink.State.PEER_OFFLINE
+            Column(
+                Modifier.weight(1f).heightIn(min = 48.dp).clickable(
+                    onClickLabel = if (reconnect) "重新连接" else "连接设置",
+                    onClick = if (reconnect) actions.onReconnect else actions.onPairing,
+                ),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    title, Modifier.semantics { heading() },
+                    color = colors.textPrimary, style = CodexTypography.displayTitle,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (!unpaired) Row(
+                    Modifier.padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(badge.color, badge.pulsating, size = 6.dp)
+                    Text(listOf(badge.label, computer).filter(String::isNotBlank).joinToString(" · "),
+                        color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onSwitchAccount != null) {
+                Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp, max = 104.dp).clip(CodexShapes.card)
+                    .clickable(onClick = onSwitchAccount, role = Role.Button).padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                    Icon(Icons.Rounded.AccountCircle, "切换 Codex 账号", Modifier.size(22.dp), tint = colors.textSecondary)
+                    if (accountLabel.isNotBlank() && project == null && showAccountName) {
+                        Text(accountLabel, Modifier.padding(start = 4.dp), color = colors.textSecondary, style = CodexTypography.captionMeta,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            if (project != null && state.supportsAction("remote/project/files")) {
+                IconButton(onClick = { actions.onInspector(project.id) }) {
+                    Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
+                }
+            }
+            IconButton(onClick = actions.onSearch) {
+                Icon(Icons.Rounded.Search, "搜索会话", Modifier.size(22.dp), tint = colors.textPrimary)
+            }
+            if (!unpaired) FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.pill) {
+                Icon(Icons.Rounded.Add, "新建会话", Modifier.size(22.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectChip(label: String, all: Boolean, selected: Boolean, onClick: () -> Unit) {
+    val colors = CodexTheme.colors
+    val tint = if (selected) colors.accentPrimary else colors.textSecondary
+    Box(Modifier.widthIn(max = 184.dp).heightIn(min = 48.dp).clip(CodexShapes.card)
+        .selectable(selected, role = Role.RadioButton, onClick = onClick), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.background(if (selected) colors.accentSoftBg else colors.surfaceElevated, CodexShapes.badge)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(if (all) Icons.Rounded.FolderCopy else Icons.Rounded.Folder, null, Modifier.size(15.dp), tint = tint)
+            Text(label, style = CodexTypography.captionMeta, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
 @Composable
 private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
-    val resultCount = remember(state.threads, state.unreadResultIds) {
-        state.threads.count(state::hasUnreadResult)
-    }
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-            .padding(horizontal = CodexSpacing.pageHorizontal, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-    ) {
+    val resultCount = remember(state.threads, state.unreadResultIds) { state.threads.count(state::hasUnreadResult) }
+    val colors = CodexTheme.colors
+    Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp, vertical = 4.dp)) {
         for (filter in HomeFilter.entries) {
-            CompactPillChip(
-                label = if (filter == HomeFilter.UNREAD && resultCount > 0) "${filter.label} $resultCount" else filter.label,
-                selected = filter == state.filter && state.selectedProject.isEmpty(),
-                onClick = { actions.onFilter(filter) },
-            )
+            val selected = filter == state.filter
+            val tint = if (selected) colors.accentPrimary else colors.textSecondary
+            val label = if (filter == HomeFilter.UNREAD && resultCount > 0) "${filter.label} $resultCount" else filter.label
+            Column(
+                Modifier.weight(1f).clip(CodexShapes.card)
+                    .selectable(selected, role = Role.Tab) { actions.onFilter(filter) }
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Box(Modifier.size(52.dp, 30.dp).background(
+                    if (selected) colors.accentSoftBg else colors.surfaceBase, CodexShapes.pill),
+                    contentAlignment = Alignment.Center) {
+                    Icon(filter.icon, null, Modifier.size(21.dp), tint = tint)
+                }
+                Text(label, color = tint, style = CodexTypography.captionMeta, maxLines = 2,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, textAlign = TextAlign.Center)
+            }
         }
     }
 }
@@ -490,7 +522,7 @@ private fun LoadingSessions() {
 private fun HomeEmpty(state: HomeUiState, actions: HomeActions) {
     val copy = when {
         state.connection.state == RemoteLink.State.UNPAIRED -> HomeEmptyContent(
-            Icons.Rounded.Computer, "连接电脑开始", "配对后即可查看电脑上的 Codex 项目与会话。", "连接电脑", actions.onPairing,
+            Icons.Rounded.Computer, "在手机上继续工作", "连接电脑，查看项目、发送消息，随时跟进执行结果。", "连接电脑", actions.onPairing,
         )
         state.connection.state == RemoteLink.State.NO_NETWORK -> HomeEmptyContent(
             Icons.Rounded.Computer, "手机网络已断开", "恢复网络后会自动连接并同步会话。",
@@ -511,17 +543,20 @@ private fun HomeEmpty(state: HomeUiState, actions: HomeActions) {
     }
     val colors = CodexTheme.colors
     Column(
-        Modifier.fillMaxWidth().padding(top = 52.dp, bottom = CodexSpacing.large),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
+        Modifier.fillMaxWidth().padding(top = 32.dp, bottom = CodexSpacing.large),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact, Alignment.CenterVertically),
     ) {
-        Box(Modifier.size(56.dp).background(colors.accentSoftBg, CodexShapes.field), contentAlignment = Alignment.Center) {
+        if (state.connection.state == RemoteLink.State.UNPAIRED) {
+            DeviceLinkIllustration()
+        } else Box(Modifier.size(56.dp).background(colors.accentSoftBg, CodexShapes.field), contentAlignment = Alignment.Center) {
             Icon(copy.icon, null, Modifier.size(27.dp), tint = colors.accentPrimary)
         }
         Text(copy.title, color = colors.textPrimary, style = CodexTypography.displayTitle, textAlign = TextAlign.Center)
         if (copy.detail.isNotEmpty()) Text(
-            copy.detail, color = colors.textSecondary, style = CodexTypography.bodyDefault, textAlign = TextAlign.Center,
+            copy.detail, Modifier.widthIn(max = 268.dp), color = colors.textSecondary, style = CodexTypography.bodyDefault, textAlign = TextAlign.Center,
         )
-        if (copy.action != null) Button(onClick = copy.action, shape = CodexShapes.pill) { Text(copy.actionLabel) }
+        if (copy.action != null) Button(onClick = copy.action, modifier = Modifier.padding(top = 8.dp).widthIn(min = 184.dp).heightIn(min = 48.dp), shape = CodexShapes.field) { Text(copy.actionLabel) }
     }
 }
 

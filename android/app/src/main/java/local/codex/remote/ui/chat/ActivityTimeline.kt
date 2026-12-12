@@ -1,8 +1,5 @@
 package local.codex.remote.ui.chat
 
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,10 +16,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Toc
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -34,24 +43,29 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.HistoryUiState
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
+import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -87,14 +101,14 @@ fun ChatActivityList(
         Box(modifier.fillMaxSize().padding(CodexSpacing.pageHorizontal), contentAlignment = Alignment.Center) {
             Text("当前会话暂无执行过程", style = CodexTypography.bodyDefault, color = CodexTheme.colors.textSecondary)
         }
-    } else LazyColumn(state = list, modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
-        verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+    } else LazyColumn(state = list, modifier = modifier.fillMaxSize().background(CodexTheme.colors.bgCanvas),
+        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.compact),
+        verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
         if (historyOffset != 0) item(key = "activity-history") { EarlierMessages(state.history, actions) }
         items(activities, key = { it.id() }, contentType = { it.type() }) { row ->
             Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = CodexTheme.colors.surfaceBase,
                 border = BorderStroke(CodexSpacing.hairline, CodexTheme.colors.borderSubtle)) {
-                ActivityItem(row, state.activeTurn, actions, expanded = true)
+                ActivityItem(row, state.activeTurn, actions)
             }
         }
     }
@@ -105,54 +119,106 @@ internal fun ProcessMessages(
     group: ConversationEntry.Group,
     activeTurn: String,
     focusedRow: String?,
+    onFocusHandled: () -> Unit = {},
     message: @Composable (Timeline.RenderRow) -> Unit,
 ) {
     val colors = CodexTheme.colors
     val running = group.isRunning(activeTurn)
-    var expanded by remember(running) { mutableStateOf(running) }
+    var expanded by rememberSaveable(group.key, running) { mutableStateOf(running) }
     LaunchedEffect(focusedRow) {
         if (focusedRow != null && group.rows.any { it.id() == focusedRow }) expanded = true
     }
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 40.dp)
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CodexShapes.card)
+                .background(if (expanded) colors.surfaceBase else colors.bgCanvas)
                 .clickable(role = Role.Button) { expanded = !expanded }
-                .padding(horizontal = CodexSpacing.grid),
-            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                .padding(horizontal = if (expanded) 4.dp else 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (running && group.rows.any { !it.settled() }) {
+            Icon(Icons.Rounded.ViewList, null, Modifier.size(20.dp), tint = colors.textSecondary)
+            Text("过程消息（${group.rows.size}）", Modifier.weight(1f),
+                style = CodexTypography.tabLabel, color = colors.textSecondary, maxLines = 1)
+            if (!expanded && running && group.rows.any { !it.settled() }) {
                 CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.statusRunning)
             }
-            Text("过程消息（${group.rows.size}）", Modifier.weight(1f),
-                style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
             Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                if (expanded) "收起过程消息" else "展开过程消息", Modifier.size(18.dp), tint = colors.textTertiary)
+                if (expanded) "收起过程消息" else "展开过程消息", Modifier.size(20.dp), tint = colors.textSecondary)
         }
-        if (expanded) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.grid, vertical = CodexSpacing.small),
-                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
-                group.rows.forEach { row ->
-                    key(row.id()) {
-                        val marker = if (running && !row.settled()) colors.accentPrimary.copy(alpha = .60f)
-                            else colors.borderStrong.copy(alpha = .75f)
-                        Column(Modifier.fillMaxWidth().drawBehind {
-                            val stroke = 2.dp.toPx()
-                            val inset = minOf(5.dp.toPx(), size.height / 4)
-                            drawLine(marker, Offset(stroke / 2, inset), Offset(stroke / 2, size.height - inset),
-                                strokeWidth = stroke, cap = StrokeCap.Round)
-                        }.padding(start = 14.dp, top = 2.dp, bottom = 2.dp)) {
-                            message(row)
-                        }
-                    }
+        if (expanded) group.rows.forEachIndexed { index, row ->
+            key(row.id()) {
+                ProcessMessageCard(row, index + 1, running && !row.settled(), focusedRow == row.id(), onFocusHandled, message)
+            }
+        }
+    }
+}
+
+private val processTime = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+@Composable
+private fun ProcessMessageCard(
+    row: Timeline.RenderRow,
+    number: Int,
+    streaming: Boolean,
+    focused: Boolean,
+    onFocusHandled: () -> Unit,
+    message: @Composable (Timeline.RenderRow) -> Unit,
+) {
+    val colors = CodexTheme.colors
+    val time = remember(row.startedAtMs()) {
+        row.startedAtMs().takeIf { it > 0 }?.let { processTime.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault())) }
+    }
+    var open by rememberSaveable(row.id()) { mutableStateOf(true) }
+    val header = remember { BringIntoViewRequester() }
+    LaunchedEffect(focused) {
+        if (focused) {
+            open = true
+            header.bringIntoView()
+            onFocusHandled()
+        }
+    }
+    val toggle = if (open) "收起第 ${number} 条过程消息" else "展开第 ${number} 条过程消息"
+    Surface(
+        modifier = Modifier.fillMaxWidth(), shape = CodexShapes.card,
+        color = if (streaming) colors.accentSoftBg.copy(alpha = .55f) else colors.bgCanvas,
+        border = if (streaming) BorderStroke(1.dp, colors.accentPrimary.copy(alpha = .28f)) else null,
+    ) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().bringIntoViewRequester(header).heightIn(min = 48.dp)
+                    .semantics { stateDescription = if (open) "已展开" else "已收起" }
+                    .clickable(role = Role.Button, onClickLabel = toggle) { open = !open }
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.size(28.dp).background(if (streaming) colors.accentPrimary else colors.surfaceHover, CodexShapes.badge),
+                    contentAlignment = Alignment.Center) {
+                    Text(number.toString().padStart(2, '0'), style = CodexTypography.captionMeta,
+                        color = if (streaming) androidx.compose.material3.MaterialTheme.colorScheme.onPrimary else colors.textSecondary)
                 }
+                val label = if (open) time.orEmpty() else remember(row.text(), time) {
+                    stripInternalDirectives(row.text()).trim().lineSequence().first().trimStart('#', ' ', '*', '`')
+                        .ifBlank { time.orEmpty() }
+                }
+                Text(label, Modifier.weight(1f), style = if (open) CodexTypography.captionMeta else CodexTypography.preview,
+                    color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (streaming) {
+                    StatusDot(colors.statusRunning, pulsating = true, size = 6.dp)
+                    Text("输出中", style = CodexTypography.captionMeta, color = colors.statusRunning)
+                }
+                Icon(if (open) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    toggle, Modifier.size(18.dp), tint = colors.textTertiary)
+            }
+            if (open) Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
+                message(row)
             }
         }
     }
 }
 
 @Composable
-private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: ChatMessageActions, expanded: Boolean) {
+private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: ChatMessageActions) {
     val colors = CodexTheme.colors
     val type = row.type()
     val active = activeTurn.isNotEmpty() && activeTurn == row.turnId() && !row.settled()
@@ -165,19 +231,28 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
             .clickable(role = Role.Button) {
                 if (openImage) actions.onOpenImage(row) else actions.onOpenOutput(row)
             }
-            .padding(horizontal = CodexSpacing.compact, vertical = 7.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     } else {
-        Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.compact, vertical = 7.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)
     }
-    Column(rowModifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    val symbol = when (type) {
+        "commandExecution" -> Icons.Rounded.Terminal
+        "fileChange" -> Icons.Rounded.Description
+        "imageView" -> Icons.Rounded.Image
+        "plan" -> Icons.AutoMirrored.Rounded.Toc
+        "reasoning" -> Icons.Rounded.AccountTree
+        else -> Icons.Rounded.Tune
+    }
+    Column(rowModifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
             verticalAlignment = Alignment.CenterVertically) {
-            Text(row.title(), style = CodexTypography.captionMeta.copy(fontWeight = FontWeight.SemiBold),
+            Icon(symbol, null, Modifier.size(20.dp), tint = if (active) colors.accentPrimary else colors.textSecondary)
+            Text(row.title(), style = CodexTypography.tabLabel.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.textPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (active) Text("执行中", style = CodexTypography.captionMeta, color = colors.accentPrimary)
             else if (subtitle.isNotEmpty()) Text(Json.mapStatus(subtitle), style = CodexTypography.captionMeta, color = colors.textSecondary)
             row.exitCode()?.let { result ->
-                Text(result.toString(), style = CodexTypography.captionMeta,
+                Text("退出码 $result", style = CodexTypography.captionMeta,
                     color = if (result == 0) colors.diffAddText else colors.diffDelText,
                     modifier = Modifier.background(if (result == 0) colors.diffAddBg else colors.diffDelBg, CodexShapes.badge)
                         .padding(horizontal = 6.dp, vertical = 1.dp))
@@ -189,14 +264,15 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
         }
         val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else row.detail()
         if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.captionMeta,
-            color = colors.textSecondary, maxLines = if (expanded) 4 else 1, overflow = TextOverflow.Ellipsis)
+            color = colors.textSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) {
             val cleaned = remember(row.text()) { stripInternalDirectives(row.text()) }
             if (cleaned.isNotBlank()) MarkdownRenderer(cleaned)
-        } else if (expanded && row.text().isNotBlank()) {
+        } else if (row.text().isNotBlank()) {
             val cleaned = remember(row.text()) { stripAnsiCodes(row.text()) }
             if (type == "commandExecution" && active) LiveCommandOutput(cleaned)
-            else Text(cleaned.take(600), color = colors.textSecondary, style = CodexTypography.codeBlock,
+            else Text(cleaned.take(600), Modifier.fillMaxWidth().background(colors.codeBg, CodexShapes.badge).padding(10.dp),
+                color = colors.textSecondary, style = CodexTypography.codeBlock,
                 maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
     }

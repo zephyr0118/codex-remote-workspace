@@ -38,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.NorthWest
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Check
@@ -420,7 +422,7 @@ fun ChatMessageList(
         if (target != null && target.key in answers) pendingQuestion = null
     }
 
-    Box(modifier.fillMaxSize()) {
+    Box(modifier.fillMaxSize().padding(bottom = 6.dp)) {
         PullToRefreshBox(isRefreshing = pulledToRefresh && state.history.loading && state.history.loaded,
             onRefresh = {
                 pulledToRefresh = true
@@ -430,7 +432,7 @@ fun ChatMessageList(
             LazyColumn(state = list, userScrollEnabled = !restoring,
                 modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
-                    top = CodexSpacing.small, bottom = 84.dp),
+                    top = CodexSpacing.pageHorizontal, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 if (historyOffset != 0) item(key = "chat-history") {
                     EarlierMessages(state.history, actions)
@@ -468,7 +470,8 @@ fun ChatMessageList(
                             }
                         }
                         is ConversationListItem.Original -> when (val entry = item.entry) {
-                            is ConversationEntry.Group -> ProcessMessages(entry, state.activeTurn, focusedActivity) { row ->
+                            is ConversationEntry.Group -> ProcessMessages(entry, state.activeTurn, focusedActivity,
+                                onFocusHandled = { focusedActivity = null }) { row ->
                                 val cleanText = remember(row.text()) { stripInternalDirectives(row.text()) }
                                 val parsed = documents[row.id()]?.takeIf { it.blocks.isNotEmpty() && it.source == cleanText }
                                 val streaming = row.isStreamingReply(state.activeTurn)
@@ -512,14 +515,14 @@ fun ChatMessageList(
             }
         }
         if (projection?.first?.isEmpty() == true && !thinking &&
-            state.history.loaded && !state.history.loading && state.history.error.isEmpty()) {
+            state.history.loaded && !state.history.loading && state.history.error.isEmpty() && state.composer.text.isBlank()) {
             Column(
-                modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                modifier = Modifier.align(Alignment.Center).fillMaxWidth().verticalScroll(rememberScrollState()).padding(CodexSpacing.pageHorizontal),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
             ) {
                 Text("开始和 Codex 对话", style = CodexTypography.screenTitle, color = colors.textPrimary)
-                Text("点击下方常用指令快速起步，或直接输入 / 语音提问", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                Text("选择一条指令填入草稿，或直接输入消息", style = CodexTypography.captionMeta, color = colors.textSecondary)
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(top = CodexSpacing.grid),
                     verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
@@ -532,9 +535,14 @@ fun ChatMessageList(
                             color = colors.surfaceBase,
                             border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                         ) {
-                            Column(Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small)) {
-                                Text(template.title, style = CodexTypography.bodyDefault, color = colors.textPrimary)
-                                Text(template.prompt, style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(Modifier.padding(CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(template.title, style = CodexTypography.bodyDefault, color = colors.textPrimary)
+                                    Text(template.prompt, style = CodexTypography.captionMeta, color = colors.textSecondary,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Icon(Icons.Rounded.NorthWest, null, Modifier.size(18.dp), tint = colors.accentPrimary)
                             }
                         }
                     }
@@ -761,10 +769,11 @@ private fun ConversationDate(epochMs: Long) {
             else -> time.format(java.time.format.DateTimeFormatter.ofPattern(if (time.year == today.year) "M月d日 HH:mm" else "yyyy年M月d日 HH:mm"))
         }
     }
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Text(label, Modifier.background(colors.surfaceElevated, CodexShapes.pill)
-            .padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid),
-            style = CodexTypography.captionMeta, color = colors.textSecondary)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+        HorizontalDivider(Modifier.weight(1f), thickness = CodexSpacing.hairline, color = colors.borderSubtle)
+        Text(label, style = CodexTypography.captionMeta, color = colors.textTertiary)
+        HorizontalDivider(Modifier.weight(1f), thickness = CodexSpacing.hairline, color = colors.borderSubtle)
     }
 }
 
@@ -786,12 +795,11 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
         detectTapGestures(onLongPress = { openMenu() })
     }.semantics { onLongClick(label = "消息快捷操作") { openMenu(); true } }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val maximum = maxWidth * .82f
+        val maximum = maxWidth * .88f
         Surface(Modifier.align(Alignment.CenterEnd).widthIn(max = maximum).then(options),
             shape = CodexShapes.userBubble, color = colors.accentSoftBg,
-            border = BorderStroke(CodexSpacing.hairline, colors.accentPrimary.copy(alpha = 0.16f)),
             contentColor = colors.textPrimary) {
-            Column(Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                 if (text.isNotEmpty()) {
                     if (text.startsWith("> ")) MarkdownRenderer(text)

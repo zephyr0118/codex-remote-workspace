@@ -10,6 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.MarkChatUnread
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -20,6 +27,14 @@ import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.ui.theme.CodexTheme
 import java.net.URI
+
+internal val HomeFilter.icon: ImageVector get() = when (this) {
+    HomeFilter.ALL -> Icons.Rounded.ChatBubbleOutline
+    HomeFilter.UNREAD -> Icons.Rounded.MarkChatUnread
+    HomeFilter.RUNNING -> Icons.Rounded.HourglassTop
+    HomeFilter.DESKTOP -> Icons.Rounded.Computer
+    HomeFilter.ARCHIVED -> Icons.Rounded.Archive
+}
 
 internal val HomeFilter.label: String
     get() = when (this) {

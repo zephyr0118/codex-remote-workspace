@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -36,19 +37,17 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Create
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.MarkChatUnread
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
-import kotlinx.coroutines.launch
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
@@ -60,18 +59,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -83,16 +83,17 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import local.codex.remote.R
 import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.ProjectUiState
+import local.codex.remote.ui.pairing.DesktopProfileSummary
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
-import local.codex.remote.ui.pairing.DesktopProfileSummary
 
 @Composable
 fun WorkspaceNavigationDrawer(
@@ -130,7 +131,7 @@ fun WorkspaceNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet(
-                modifier = Modifier.width(304.dp),
+                modifier = Modifier.widthIn(max = 392.dp).fillMaxWidth(.86f),
                 drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp),
                 drawerContainerColor = colors.surfaceBase,
                 drawerContentColor = colors.textPrimary,
@@ -151,6 +152,7 @@ private fun DrawerContent(
     val focus = LocalFocusManager.current
     val colors = CodexTheme.colors
     val search = state.query.trim()
+    val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val projects = remember(state.projects, search) {
         state.projects.filter { it.matches(search) }
     }
@@ -185,14 +187,14 @@ private fun DrawerContent(
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.accentPrimary, unfocusedBorderColor = colors.borderStrong,
+                focusedBorderColor = colors.accentPrimary, unfocusedBorderColor = Color.Transparent,
                 focusedContainerColor = colors.surfaceElevated, unfocusedContainerColor = colors.surfaceElevated,
             ),
         )
         Spacer(Modifier.height(CodexSpacing.small))
-        Button(
-            onClick = { navigate(actions.onNewThread) }, enabled = state.supportsAction("thread/start"),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CodexShapes.pill,
+        if (!typing && state.supportsAction("thread/start")) Button(
+            onClick = { navigate(actions.onNewThread) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CodexShapes.field,
         ) {
             Icon(Icons.Rounded.Create, null, Modifier.size(19.dp))
             Spacer(Modifier.width(CodexSpacing.small))
@@ -203,16 +205,7 @@ private fun DrawerContent(
             contentPadding = PaddingValues(vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
         ) {
-            if (search.isEmpty()) {
-                items(HomeFilter.entries, key = { it.name }) { filter ->
-                    DrawerNavRow(
-                        label = if (filter == HomeFilter.ALL) "最近会话" else filter.label,
-                        icon = drawerFilterIcon(filter),
-                        selected = filter == state.filter && state.selectedProject.isEmpty(),
-                        onClick = { navigate { actions.onFilter(filter) } },
-                    )
-                }
-            } else {
+            if (search.isNotEmpty()) {
                 items(matchingThreads, key = { "matching:" + it.id }) { thread ->
                     DrawerNavRow(thread.title, Icons.Rounded.ChatBubbleOutline, selected = false) {
                         navigate { actions.onThread(thread.id) }
@@ -238,6 +231,19 @@ private fun DrawerContent(
                     onManage = { navigate { actions.onManageProject(project.id) } },
                 )
             }
+            if (search.isEmpty()) {
+                item("nav-divider") {
+                    HorizontalDivider(Modifier.padding(vertical = 6.dp), CodexSpacing.hairline, colors.borderSubtle)
+                }
+                items(HomeFilter.entries, key = { it.name }) { filter ->
+                    DrawerNavRow(
+                        label = if (filter == HomeFilter.ALL) "最近会话" else filter.label,
+                        icon = filter.icon,
+                        selected = filter == state.filter && state.selectedProject.isEmpty(),
+                        onClick = { navigate { actions.onFilter(filter) } },
+                    )
+                }
+            }
             if (search.isNotEmpty() && projects.isEmpty() && matchingThreads.isEmpty()) {
                 item("no-matches") {
                     Text("没有匹配的项目或会话", Modifier.padding(CodexSpacing.small),
@@ -245,6 +251,8 @@ private fun DrawerContent(
                 }
             }
         }
+        if (typing) return@Column
+        HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         if (profiles.isNotEmpty()) {
             var chooser by remember { mutableStateOf(false) }
             val current = profiles.firstOrNull { it.id == state.connection.profileId }
@@ -328,14 +336,6 @@ private fun DrawerHeading(themeMode: ThemeMode, actions: HomeActions) {
             Icon(Icons.Rounded.Close, "关闭导航", Modifier.size(20.dp), tint = colors.textSecondary)
         }
     }
-}
-
-private fun drawerFilterIcon(filter: HomeFilter): ImageVector = when (filter) {
-    HomeFilter.ALL -> Icons.Rounded.ChatBubbleOutline
-    HomeFilter.UNREAD -> Icons.Rounded.MarkChatUnread
-    HomeFilter.RUNNING -> Icons.Rounded.HourglassTop
-    HomeFilter.DESKTOP -> Icons.Rounded.Computer
-    HomeFilter.ARCHIVED -> Icons.Rounded.Archive
 }
 
 @Composable
