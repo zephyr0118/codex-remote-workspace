@@ -74,7 +74,7 @@ internal class SessionHistory(
             "schemaVersion", CACHE_SCHEMA_VERSION)
     }
 
-    suspend fun refresh() {
+    suspend fun refresh(threadRunning: Boolean = false) {
         val priorActive = timeline.activeTurn()
         if (legacy && supports(CONVERSATION)) {
             // Cached turn cursors cannot be used with the conversation item endpoint.
@@ -86,7 +86,7 @@ internal class SessionHistory(
             reachedStart = false
         }
         try {
-            try { synchronizeLatest() }
+            try { synchronizeLatest(threadRunning || priorActive.isNotEmpty()) }
             catch (failure: RemoteException) {
                 if (!supportsItemPages() || failure.isUnmaterialized()) throw failure
             }
@@ -146,13 +146,14 @@ internal class SessionHistory(
         }
     }
 
-    private suspend fun synchronizeLatest() {
+    private suspend fun synchronizeLatest(protectRunningTurn: Boolean) {
         if (!supports(TURNS)) return
         var revision = timeline.revision()
         val response = call(TURNS, Json.of("threadId", threadId, "limit", 1, "itemsView", "notLoaded", "sortDirection", "desc"))
         val latest = Json.rows(response.optJSONArray("data")).firstOrNull()
         if (latest == null) {
-            if (response.optJSONArray("data") != null && timeline.revision() == revision && timeline.hasNativeItems()) {
+            if (!protectRunningTurn && response.optJSONArray("data") != null &&
+                timeline.revision() == revision && timeline.hasNativeItems()) {
                 timeline.clear()
                 reset()
             }
@@ -161,8 +162,14 @@ internal class SessionHistory(
         val id = Json.string(latest, "id")
         val started = latest.optLong("startedAt")
         val previous = timeline.latestTurn()
-        if (id.isNotEmpty() && previous.isNotEmpty() && id != previous && timeline.revision() == revision &&
+        // A live turn can precede its persisted history. A lagging page is not a revert.
+        // Explicit thread/reverted events reset the timeline before calling refresh.
+        if (id.isEmpty()) return
+        if (protectRunningTurn && previous.isNotEmpty() && id != previous &&
+            timeline.hasTurn(id) && !timeline.hasTurn(previous)) return
+        if (previous.isNotEmpty() && id != previous &&
             (timeline.isBeforeTurn(id, previous) || (started > 0 && latestStartedAt > started))) {
+            if (protectRunningTurn || timeline.revision() != revision) return
             if (timeline.hasTurn(id)) timeline.keepThroughTurn(id) else timeline.clear()
             reset()
             revision = timeline.revision()

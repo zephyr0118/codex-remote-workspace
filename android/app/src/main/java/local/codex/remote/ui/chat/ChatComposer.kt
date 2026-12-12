@@ -28,8 +28,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -203,66 +205,68 @@ internal fun ChatComposer(
         border = BorderStroke(1.dp, border), shadowElevation = 1.dp,
     ) {
         Column {
-            val slash = slashQuery(composer.text)
-            AnimatedVisibility(slash != null && !busy) {
-                if (slash != null) SlashPromptPanel(slash, availableCommands, promptTemplates, onSlash, onUseTemplate)
-            }
             val hasInputNow = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
-            AnimatedVisibility(composer.quote.isNotBlank()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp).clip(CodexShapes.card)
-                        .background(colors.accentSoftBg).padding(start = CodexSpacing.compact),
+            // Keep input and actions reachable when previews, errors and the IME compete for space.
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                val slash = slashQuery(composer.text)
+                AnimatedVisibility(slash != null && !busy) {
+                    if (slash != null) SlashPromptPanel(slash, availableCommands, promptTemplates, onSlash, onUseTemplate)
+                }
+                if (composer.attachments.isNotEmpty() || composer.quote.isNotBlank()) {
+                    val combined = keyboardVisible && composer.quote.isNotBlank() && composer.attachments.isNotEmpty()
+                    if (composer.quote.isNotBlank() && !combined) {
+                        QuotePreview(composer.quote, actions.onClearQuote, keyboardVisible,
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
+                    if (composer.attachments.isNotEmpty()) LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
+                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
+                    ) {
+                        if (combined) item("quote") {
+                            QuotePreview(composer.quote, actions.onClearQuote, true, Modifier.width(136.dp))
+                        }
+                        items(composer.attachments, key = { it.id }) { attachment ->
+                            ComposerAttachment(
+                                attachment, removable = !busy, compact = keyboardVisible,
+                                onPreview = { actions.onPreviewAttachment(attachment.id) },
+                                onRemove = { actions.onRemoveAttachment(attachment.id) },
+                            )
+                        }
+                    }
+                }
+                val transferStatus = when {
+                    connection == ChatConnectionStatus.PHONE_OFFLINE -> "等待网络恢复"
+                    !ready -> "等待电脑重连"
+                    else -> "正在上传"
+                }
+                ComposerTransfer(composer, transferStatus, actions.onCancelUpload)
+                val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
+                val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
+                if (onRetrySynchronization != null) Row(
+                    Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.grid),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(composer.quote, Modifier.weight(1f), style = CodexTypography.captionMeta,
-                        color = colors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    IconButton(onClick = actions.onClearQuote) {
-                        Icon(Icons.Rounded.Close, "移除引用", Modifier.size(18.dp), tint = colors.textSecondary)
-                    }
-                }
+                    Text("暂时无法核对会话，草稿已保留。", Modifier.weight(1f),
+                        style = CodexTypography.captionMeta, color = colors.textSecondary)
+                    TextButton(onClick = onRetrySynchronization) { Text("重试同步") }
+                } else if (feedback.isNotBlank()) Text(feedback,
+                    Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    style = CodexTypography.captionMeta,
+                    color = if (error.isNotBlank() || composer.validation.isNotBlank()) colors.statusDanger else colors.textSecondary)
             }
-            AnimatedVisibility(composer.attachments.isNotEmpty()) {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-                ) {
-                    items(composer.attachments, key = { it.id }) { attachment ->
-                        ComposerAttachment(
-                            attachment, removable = !busy,
-                            onPreview = { actions.onPreviewAttachment(attachment.id) },
-                            onRemove = { actions.onRemoveAttachment(attachment.id) },
-                        )
-                    }
-                }
-            }
-            val transferStatus = when {
-                connection == ChatConnectionStatus.PHONE_OFFLINE -> "等待网络恢复"
-                !ready -> "等待电脑重连"
-                else -> "正在上传"
-            }
-            ComposerTransfer(composer, transferStatus, actions.onCancelUpload)
-            val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
-            val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
-            if (onRetrySynchronization != null) Row(
-                Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.grid),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("暂时无法核对会话，草稿已保留。", Modifier.weight(1f),
-                    style = CodexTypography.captionMeta, color = colors.textSecondary)
-                TextButton(onClick = onRetrySynchronization) { Text("重试同步") }
-            } else if (feedback.isNotBlank()) Text(feedback,
-                Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
-                    .semantics { liveRegion = LiveRegionMode.Polite },
-                style = CodexTypography.captionMeta,
-                color = if (error.isNotBlank() || composer.validation.isNotBlank()) colors.statusDanger else colors.textSecondary)
             BasicTextField(
                 value = editor,
                 onValueChange = ::editField,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).focusRequester(editorFocus).semantics { contentDescription = "给 Codex 发消息" },
                 textStyle = CodexTypography.bodyChat.copy(color = colors.textPrimary),
                 cursorBrush = SolidColor(colors.accentPrimary),
-                minLines = 1, maxLines = if (keyboardVisible && running) 3 else 5,
+                minLines = 1, maxLines = when {
+                    !keyboardVisible -> 5
+                    running && (composer.quote.isNotBlank() || composer.attachments.isNotEmpty()) -> 2
+                    else -> 3
+                },
                 interactionSource = interaction,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                 decorationBox = { inner ->
@@ -490,14 +494,29 @@ private fun ComposerTransfer(composer: ComposerUiState, status: String, onCancel
 }
 
 @Composable
+private fun QuotePreview(text: String, onClear: () -> Unit, compact: Boolean, modifier: Modifier) {
+    val colors = CodexTheme.colors
+    Row(
+        modifier.clip(CodexShapes.card).background(colors.accentSoftBg).padding(start = CodexSpacing.compact),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, Modifier.weight(1f), style = CodexTypography.captionMeta, color = colors.textSecondary,
+            maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
+        IconButton(onClick = onClear) {
+            Icon(Icons.Rounded.Close, "移除引用", Modifier.size(18.dp), tint = colors.textSecondary)
+        }
+    }
+}
+
+@Composable
 private fun ComposerAttachment(
-    attachment: AttachmentUiState, removable: Boolean, onPreview: () -> Unit, onRemove: () -> Unit,
+    attachment: AttachmentUiState, removable: Boolean, compact: Boolean, onPreview: () -> Unit, onRemove: () -> Unit,
 ) {
     val colors = CodexTheme.colors
     if (attachment.image) {
         val bitmap = attachment.thumbnail
         Box(
-            Modifier.width(106.dp).height(76.dp).clip(CodexShapes.card).background(colors.surfaceElevated)
+            Modifier.width(106.dp).height(if (compact) 48.dp else 76.dp).clip(CodexShapes.card).background(colors.surfaceElevated)
                 .clickable(onClickLabel = "预览附件", onClick = onPreview),
         ) {
             if (bitmap != null && !bitmap.isRecycled) {
@@ -515,14 +534,14 @@ private fun ComposerAttachment(
             onClick = onPreview, modifier = Modifier.width(186.dp), shape = CodexShapes.card, color = colors.surfaceElevated,
         ) {
             Row(
-                Modifier.heightIn(min = 62.dp).padding(start = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically,
+                Modifier.heightIn(min = if (compact) 48.dp else 62.dp).padding(start = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
             ) {
                 Icon(Icons.Rounded.Description, null, Modifier.size(20.dp), tint = colors.accentPrimary)
                 Column(Modifier.weight(1f)) {
                     Text(attachment.name, style = CodexTypography.bodyDefault, color = colors.textPrimary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(attachment.details.ifBlank { chatAttachmentSize(attachment.bytes) }, style = CodexTypography.captionMeta,
+                    if (!compact) Text(attachment.details.ifBlank { chatAttachmentSize(attachment.bytes) }, style = CodexTypography.captionMeta,
                         color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 RemoveAttachmentButton(attachment.name, removable, onRemove)

@@ -591,7 +591,17 @@ public final class Timeline {
         boolean mutated = current.changed > requested;
         String prefix = fetched.text.toString();
         String rendered = current.text.toString();
-        if (fetched.outputDeferred && !rendered.isEmpty() && !current.outputDeferred) {
+        // Quiet-stream polls can trail the last delta even when no event raced the request.
+        boolean stalePartial = !fetched.settled && (current.settled ||
+            (rendered.length() > prefix.length() && rendered.startsWith(prefix)));
+        if (current.type.equals("agentMessage") && !rendered.isEmpty() && (prefix.isEmpty() || stalePartial)) {
+            fetched.put(rendered);
+            fetched.clipped = current.clipped;
+            if (current.settled) {
+                fetched.settled = true;
+                fetched.status = current.status;
+            }
+        } else if (fetched.outputDeferred && !rendered.isEmpty() && !current.outputDeferred) {
             fetched.put(rendered);
             fetched.outputDeferred = false;
             fetched.clipped = current.clipped;
@@ -766,6 +776,7 @@ public final class Timeline {
             if (read.startedAtMs <= 0 && method.equals("item/started")) read.startedAtMs = System.currentTimeMillis();
             if (old != null) {
                 read.nativeSeen = old.nativeSeen;
+                if (read.phase.isEmpty()) read.phase = old.phase;
                 if (read.text.length() == 0) read.append(old.text.toString());
                 inheritMedia(read, old);
             }

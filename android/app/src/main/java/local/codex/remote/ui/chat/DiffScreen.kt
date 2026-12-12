@@ -137,15 +137,24 @@ internal fun DiffFileCard(file: DiffFile, expanded: Boolean, onAskAboutFile: ((S
                 Row(Modifier.weight(1f).heightIn(min = 54.dp).clickable(role = Role.Button, onClick = onToggle)
                     .padding(vertical = CodexSpacing.small), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(file.status.label, Modifier.background(statusColor.copy(alpha = .13f), CodexShapes.badge)
-                        .padding(horizontal = 7.dp, vertical = 3.dp), style = CodexTypography.captionMeta, color = statusColor)
                     Column(Modifier.weight(1f)) {
                         val folder = file.path.substringBeforeLast('/', "")
                         Text(file.path.substringAfterLast('/'), style = CodexTypography.tabLabel.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                            maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
                         if (folder.isNotEmpty()) Text(folder, style = CodexTypography.captionMeta,
                             color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                        DiffCounts(file.added, file.removed)
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                            val change = when (file.status) {
+                                DiffStatus.ADDED -> "新增"
+                                DiffStatus.MODIFIED -> "修改"
+                                DiffStatus.DELETED -> "删除"
+                                DiffStatus.RENAMED -> "重命名"
+                            }
+                            Text(change, Modifier.background(statusColor.copy(alpha = .12f), CodexShapes.badge)
+                                .padding(horizontal = 5.dp, vertical = 1.dp), style = CodexTypography.captionMeta, color = statusColor)
+                            DiffCounts(file.added, file.removed)
+                        }
                     }
                     Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                         if (expanded) "收起文件差异" else "展开文件差异", Modifier.size(20.dp))

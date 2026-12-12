@@ -601,7 +601,7 @@ class ChatViewModel(
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
                 if (!earlier) {
-                    history.refresh()
+                    history.refresh(threadRunning = Timeline.isRunningStatus(threadStatus))
                     if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
                     if (!supports("thread/read")) setConversationReady(requestScope)
                     publishTimeline(loaded = true)
@@ -727,9 +727,10 @@ class ChatViewModel(
             }
             "turn/completed" -> {
                 val turn = params.optJSONObject("turn")
-                threadStatus = Json.string(turn, "status").ifEmpty { "completed" }
                 val finishedAt = SystemClock.elapsedRealtime()
                 val turnId = Json.string(turn, "id")
+                if (timeline.activeTurn().isNotEmpty() && timeline.activeTurn() != turnId) return
+                threadStatus = Json.string(turn, "status").ifEmpty { "completed" }
                 val error = turn?.optJSONObject("error")
                 val quotaFailure = isUsageLimitError(Json.string(error, "codexErrorInfo"), Json.string(error, "message"))
                 val retry = submittedDraft?.takeIf { it.first == turnId }?.second

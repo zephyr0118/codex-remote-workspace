@@ -158,7 +158,7 @@ internal class DashboardHost(
                 if (revision != navigation.revision || restoredDesktop.getString("account-scope") != scope) return@launch
                 val project = restoredDesktop.getString("selected-project").orEmpty()
                 val filter = HomeFilter.entries.firstOrNull { it.name == restoredDesktop.getString("home-filter") } ?: HomeFilter.ALL
-                if (project.isNotEmpty()) home.selectProject(project) else home.selectFilter(filter)
+                if (project.isNotEmpty()) home.selectProject(project, filter) else home.selectFilter(filter)
                 val restoredThread = restoredDesktop.getString("chat-thread").orEmpty()
                 if (restoredThread.isNotEmpty()) {
                     val seed = Json.of("id", restoredThread, "projectId", restoredDesktop.getString("chat-project").orEmpty())
@@ -637,6 +637,7 @@ internal class DashboardHost(
             showHome()
         },
         onProject = ::selectProject,
+        onProjectFilter = { home.selectProject(it, home.uiState.value.filter) },
         onRefresh = {
             if (home.uiState.value.filter == HomeFilter.ARCHIVED) home.loadArchive()
             else workspace.refresh()

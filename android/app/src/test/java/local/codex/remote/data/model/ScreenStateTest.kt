@@ -231,6 +231,66 @@ class ScreenStateTest {
     private fun leaf(id: String, label: String, project: String, status: String, updated: Long): JSONObject =
         Json.of("kind", "thread", "threadId", id, "label", label, "projectId", project, "status", Json.of("type", status), "updatedAt", updated)
 
+    @Test fun `late previous turn and empty pages cannot erase running commentary`() = runTest {
+        val timeline = Timeline()
+        val previous = entry("answer")
+        timeline.mergeEntries(listOf(previous), "", timeline.revision())
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        for (id in listOf("p1", "p2")) {
+            timeline.accept("item/completed", Json.of("turnId", "live", "item",
+                Json.of("type", "agentMessage", "id", id, "phase", "commentary", "text", id)))
+        }
+        var latest = page("", Json.of("id", "turn", "status", "completed"))
+        val history = SessionHistory("chat", timeline, { true }) { method, _ ->
+            if (method == "thread/turns/list") latest else page("", previous)
+        }
+        repeat(2) {
+            history.refresh()
+            assertEquals(listOf("answer", "p1", "p2"), timeline.view().rows().map { it.id() })
+            assertEquals("live", timeline.activeTurn())
+            latest = page("")
+        }
+        latest = page("", Json.of("id", "live", "status", "completed"))
+        history.refresh()
+        assertEquals("", timeline.activeTurn())
+        assertEquals("live", timeline.latestTurn())
+        // Reconciliation after an actual idle rollback is still authoritative.
+        latest = page("", Json.of("id", "turn", "status", "completed"))
+        history.refresh()
+        assertEquals(listOf("answer"), timeline.view().rows().map { it.id() })
+    }
+
+    @Test fun `stale history before the first item cannot clear the new steering target`() = runTest {
+        val timeline = Timeline()
+        val previous = entry("answer")
+        timeline.mergeEntries(listOf(previous), "", timeline.revision())
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        val history = SessionHistory("chat", timeline, { true }) { method, _ ->
+            if (method == "thread/turns/list") page("", Json.of("id", "turn", "status", "completed"))
+            else page("", previous)
+        }
+        history.refresh()
+        assertEquals("live", timeline.activeTurn())
+        assertEquals("live", timeline.latestTurn())
+    }
+
+    @Test fun `a quiet stream poll cannot truncate text or reopen finished commentary`() {
+        val timeline = Timeline()
+        fun progress(body: String) = Json.of("id", "p", "type", "agentMessage", "phase", "commentary", "text", body)
+        fun poll(body: String) {
+            timeline.mergeLiveTail(listOf(Json.of("turnId", "live", "item", progress(body))), timeline.revision())
+        }
+        timeline.accept("item/started", Json.of("turnId", "live", "item", progress("正在检查")))
+        poll("正在")
+        assertEquals("正在检查", timeline.renderedItem("p").text())
+        poll("正在检查代码")
+        assertEquals("正在检查代码", timeline.renderedItem("p").text())
+        timeline.accept("item/completed", Json.of("turnId", "live", "item", progress("已检查")))
+        poll("")
+        assertTrue(timeline.renderedItem("p").settled())
+        assertEquals("已检查", timeline.renderedItem("p").text())
+    }
+
     private fun entry(id: String): JSONObject = Json.of("turnId", "turn", "completedAtMs", 1, "item",
         Json.of("id", id, "type", "agentMessage", "text", id))
 

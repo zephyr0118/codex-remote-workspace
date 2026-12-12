@@ -147,7 +147,15 @@ fun GlobalSearchScreen(
                     { actions.onFilterChange(SearchFilter.ARCHIVED_ONLY) }, Modifier.weight(1f))
             }
             HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
-            if (state.query.isBlank()) return@Column
+            if (state.query.isBlank()) {
+                Text(
+                    if (state.filter == SearchFilter.ARCHIVED_ONLY) "输入关键词，只查找已归档的会话。"
+                    else "输入关键词，搜索这台电脑上的会话，包括已归档的内容。",
+                    Modifier.padding(CodexSpacing.pageHorizontal),
+                    color = colors.textSecondary, style = CodexTypography.bodyDefault,
+                )
+                return@Column
+            }
             Text(
                 if (state.limitReached) "已显示前 160 条，请缩小搜索范围。"
                 else "${if (computer.isBlank()) "当前电脑" else computer} · 已找到 ${state.matches.size} 条",

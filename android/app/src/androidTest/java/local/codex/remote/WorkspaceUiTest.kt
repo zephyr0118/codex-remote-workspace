@@ -30,7 +30,13 @@ import java.util.UUID
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ResultInbox
 import local.codex.remote.data.model.ComposerUiState
+import local.codex.remote.data.model.HistoryUiState
+import local.codex.remote.data.model.SessionHistory
+import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.ui.chat.ChatComposer
+import local.codex.remote.ui.chat.ChatMessageActions
+import local.codex.remote.ui.chat.ChatMessageList
 import local.codex.remote.ui.chat.ChatComposerActions
 import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ConversationEntry
@@ -49,6 +55,46 @@ import org.junit.runner.RunWith
 class WorkspaceUiTest {
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val automation = runner.uiAutomation
+
+    @Test fun runningMessagesSurviveLaggingHistoryAndContinueStreaming() {
+        val timeline = Timeline()
+        val old = Json.of("turnId", "old", "completedAtMs", 1, "item",
+            Json.of("id", "answer", "type", "agentMessage", "text", "上一轮回答"))
+        timeline.mergeEntries(listOf(old), "", timeline.revision())
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        fun progress(id: String, body: String) {
+            timeline.accept("item/completed", Json.of("turnId", "live", "item",
+                Json.of("type", "agentMessage", "phase", "commentary", "id", id, "text", body)))
+        }
+        progress("one", "第一步检查")
+        progress("two", "第二步检查")
+        val history = SessionHistory("test", timeline, { true }) { method, _ ->
+            val item = if (method == "thread/turns/list") Json.of("id", "old", "status", "completed") else old
+            Json.of("data", org.json.JSONArray().put(item))
+        }
+        fun current() = SessionUiState("test", "测试会话", connection = ConnectionState(),
+            rows = timeline.view().rows(), activeTurn = timeline.activeTurn(), threadRunning = true,
+            history = HistoryUiState(loaded = true))
+        val session = mutableStateOf(current())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        ChatMessageList(session.value, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}),
+                            Modifier.safeDrawingPadding())
+                    }
+                }
+            }
+            await("第二步检查", exact = false)
+            kotlinx.coroutines.runBlocking { history.refresh(threadRunning = true) }
+            progress("three", "第三步继续执行")
+            runner.runOnMainSync { session.value = current() }
+            await("第三步继续执行", exact = false)
+            await("第一步检查", exact = false)
+            await("第二步检查", exact = false)
+            await("收起过程消息")
+        }
+    }
 
     @Test fun collapsingOneProcessMessageKeepsItsNeighborsAndFollowUpInOrder() {
         val timeline = Timeline()
@@ -136,7 +182,13 @@ class WorkspaceUiTest {
     @Test fun mainActivityShowsWorkspaceNavigation() {
         ActivityScenario.launch(MainActivity::class.java).use {
             await("打开导航")
-            await("搜索会话")
+            awaitNode("首页操作") { matches(it, "搜索会话", true) || matches(it, "连接电脑", true) }
+            if (findNow("连接电脑") != null && findNow("搜索会话") == null) {
+                tap("打开导航")
+                await("检查更新", exact = false)
+                assertNull(findNow("查找项目或会话"))
+                assertNull(findNow("新增项目"))
+            }
         }
     }
 

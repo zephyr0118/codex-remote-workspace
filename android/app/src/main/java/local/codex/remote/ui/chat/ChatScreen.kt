@@ -131,6 +131,7 @@ internal fun ChatScreen(
     val customPrompts by preferences.customPrompts.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<ChatOverlay?>(null) }
+    var jumpToLatest by remember(state.threadId) { mutableStateOf(false) }
     var revealRow by remember { mutableStateOf<String?>(null) }
     var revealFile by remember { mutableStateOf<String?>(null) }
     val diffPaths = remember(state.diffDocument) { state.diffDocument.files.map { it.path }.toSet() }
@@ -317,7 +318,11 @@ internal fun ChatScreen(
             .navigationBarsPadding().imePadding(),
     ) {
         ChatTopBar(state.title, state.projectName, connection, readyToSend && "thread/start" in state.methods,
-            onBack, onNewThread, showBack, onTitle = { viewModel.selectTab(SessionTab.CONVERSATION) }) { openSheet(ChatOverlay.More) }
+            onBack, onNewThread, showBack, onTitle = {
+                revealRow = null
+                jumpToLatest = true
+                viewModel.selectTab(SessionTab.CONVERSATION)
+            }) { openSheet(ChatOverlay.More) }
         ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
         androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -325,6 +330,7 @@ internal fun ChatScreen(
                 when (state.tab) {
                     SessionTab.CONVERSATION -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
                         ChatMessageList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
+                            jumpToLatest = jumpToLatest, onJumpHandled = { jumpToLatest = false },
                             unreadTurn = unreadTurn.takeIf { sheet == null && state.output == null && state.mediaPreview == null },
                             onResultSeen = onResultSeen)
                     }

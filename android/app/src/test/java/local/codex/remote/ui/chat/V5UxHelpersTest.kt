@@ -180,6 +180,8 @@ class V5UxHelpersTest {
             "e2859212591c32e4897785346fef2ccc7a89f31b985955ddf53c7f7c3307295c",
             local.codex.remote.ui.home.extractSha256FromNotes(notes),
         )
+        assertEquals("• 修复会话同步", local.codex.remote.ui.home.updateSummary(
+            "### 本次更新\n- 修复会话同步\n安装包 SHA-256：" + "a".repeat(64)))
         val leaky = "Authorization: Bearer super_secret_token_value_123456\n{\"token\":\"my-secret-abc\",\"sealed\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}"
         val clean = local.codex.remote.ui.home.sanitizeDiagnostics(leaky)
         assertFalse(clean.contains("super_secret_token_value_123456"))

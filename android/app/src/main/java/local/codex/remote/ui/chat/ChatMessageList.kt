@@ -244,6 +244,8 @@ fun ChatMessageList(
     onFocusConsumed: () -> Unit = {},
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
+    jumpToLatest: Boolean = false,
+    onJumpHandled: () -> Unit = {},
 ) {
     val colors = CodexTheme.colors
     val profile = state.connection.profileId
@@ -375,9 +377,16 @@ fun ChatMessageList(
     }
     val restore = reading.pending
     val restoreIndex = restore?.findIndex(listItems) ?: -1
-    LaunchedEffect(restore, restoreIndex, listItems, historyOffset, focusRowId) {
+    LaunchedEffect(jumpToLatest, list) {
+        if (jumpToLatest) {
+            reading.pending = null
+            list.moveToEnd()
+            onJumpHandled()
+        }
+    }
+    LaunchedEffect(restore, restoreIndex, listItems, historyOffset, focusRowId, jumpToLatest) {
         if (restore == null) return@LaunchedEffect
-        if (focusRowId != null || restoreIndex < 0) {
+        if (jumpToLatest || focusRowId != null || restoreIndex < 0) {
             // Never chase a saved bookmark after the first scrollable layout is visible.
             reading.pending = null
             return@LaunchedEffect
@@ -428,7 +437,7 @@ fun ChatMessageList(
                 pulledToRefresh = true
                 if (state.history.canLoadEarlier) actions.onLoadEarlier() else actions.onRetryHistory()
             }, modifier = Modifier.fillMaxSize()) {
-            val restoring = restoreIndex >= 0 && focusRowId == null
+            val restoring = !jumpToLatest && restoreIndex >= 0 && focusRowId == null
             LazyColumn(state = list, userScrollEnabled = !restoring,
                 modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f),
                 contentPadding = PaddingValues(start = CodexSpacing.pageHorizontal, end = CodexSpacing.pageHorizontal,
@@ -554,7 +563,12 @@ fun ChatMessageList(
             entries.asSequence().filterIsInstance<ConversationEntry.Message>()
                 .filter { it.row.type() == "userMessage" }.take(3).count() == 3
         }
-        if (!nearEnd && entries.isNotEmpty()) {
+        // With a large IME the floating buttons can cover the only readable line.
+        // The title remains a shortcut to the latest message.
+        val compactViewport by remember(list, threshold) {
+            derivedStateOf { list.layoutInfo.viewportSize.height in 1..(threshold * 3) }
+        }
+        if (!nearEnd && !compactViewport && entries.isNotEmpty()) {
             val hasUnreadReply = seenReply != replyMark
             Row(
                 modifier = Modifier.align(Alignment.BottomEnd)

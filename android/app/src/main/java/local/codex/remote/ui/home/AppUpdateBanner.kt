@@ -93,6 +93,13 @@ internal fun isNewerVersion(remote: String, current: String): Boolean {
 internal fun extractSha256FromNotes(notes: String): String =
     sha256Pattern.find(notes)?.groupValues?.get(1)?.lowercase().orEmpty()
 
+// The raw notes still supply the package digest. Keep release metadata out of the reading area.
+internal fun updateSummary(notes: String): String = notes.lineSequence()
+    .map { it.trim().trimStart('#').trim() }
+    .filterNot { sha256Pattern.containsMatchIn(it) || it in setOf("本次更新", "安装与校验") }
+    .map { if (it.startsWith("- ")) "• " + it.drop(2) else it }
+    .joinToString("\n").trim()
+
 internal fun relayBaseHttpUrl(endpoint: String?): String? {
     val raw = endpoint?.trim().orEmpty()
     if (raw.isEmpty()) return null
@@ -390,10 +397,10 @@ internal fun AppUpdateSheet(info: AppUpdateInfo, onDismiss: () -> Unit) {
             Text("新版本 ${info.version}（当前 v${BuildConfig.VERSION_NAME}）",
                 style = CodexTypography.screenTitle, color = colors.textPrimary)
             Text(
-                info.notes.ifBlank { "包含稳定性与体验优化，下载完成后将自动校验 SHA-256 与签名证书。" },
+                remember(info.notes) { updateSummary(info.notes) }.ifBlank { "下载后会自动校验安装包和签名证书。" },
                 style = CodexTypography.bodyDefault,
                 color = colors.textSecondary,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
             )
             if (downloading) {
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
@@ -412,7 +419,7 @@ internal fun AppUpdateSheet(info: AppUpdateInfo, onDismiss: () -> Unit) {
                         val browserUrl = info.fallbackUrl.ifBlank { info.downloadUrl }
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
-                        }
+                        }.onFailure { statusError = "无法打开浏览器，请使用右侧的校验并安装。" }
                     },
                     enabled = !downloading,
                     modifier = Modifier.weight(1f),

@@ -87,6 +87,7 @@ import kotlinx.coroutines.launch
 import local.codex.remote.R
 import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeFilter
+import local.codex.remote.RemoteLink
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.ProjectUiState
 import local.codex.remote.ui.pairing.DesktopProfileSummary
@@ -172,82 +173,97 @@ private fun DrawerContent(
             .padding(horizontal = CodexSpacing.pageHorizontal),
     ) {
         DrawerHeading(themeMode, actions)
-        OutlinedTextField(
-            value = state.query,
-            onValueChange = actions.onDrawerQuery,
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("查找项目或会话", color = colors.textSecondary, style = CodexTypography.bodyDefault) },
-            leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(20.dp), tint = colors.textSecondary) },
-            trailingIcon = if (state.query.isEmpty()) null else {
-                { IconButton(onClick = { actions.onDrawerQuery("") }) { Icon(Icons.Rounded.Close, "清除搜索", Modifier.size(20.dp)) } }
-            },
-            singleLine = true,
-            shape = CodexShapes.field,
-            textStyle = CodexTypography.bodyDefault,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.accentPrimary, unfocusedBorderColor = Color.Transparent,
-                focusedContainerColor = colors.surfaceElevated, unfocusedContainerColor = colors.surfaceElevated,
-            ),
-        )
-        Spacer(Modifier.height(CodexSpacing.small))
-        if (!typing && state.supportsAction("thread/start")) Button(
-            onClick = { navigate(actions.onNewThread) },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CodexShapes.field,
-        ) {
-            Icon(Icons.Rounded.Create, null, Modifier.size(19.dp))
-            Spacer(Modifier.width(CodexSpacing.small))
-            Text("新建会话")
-        }
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(vertical = CodexSpacing.small),
-            verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
-        ) {
-            if (search.isNotEmpty()) {
-                items(matchingThreads, key = { "matching:" + it.id }) { thread ->
-                    DrawerNavRow(thread.title, Icons.Rounded.ChatBubbleOutline, selected = false) {
-                        navigate { actions.onThread(thread.id) }
+        val needsComputer = state.connection.state == RemoteLink.State.UNPAIRED && profiles.isEmpty()
+        if (needsComputer) {
+            Column(Modifier.weight(1f).padding(top = CodexSpacing.pageHorizontal),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+                Text("连接后即可查看电脑上的项目和会话。", style = CodexTypography.bodyDefault,
+                    color = colors.textSecondary)
+                Button(onClick = { navigate(actions.onPairing) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CodexShapes.field) {
+                    Icon(Icons.Rounded.Computer, null, Modifier.size(19.dp))
+                    Spacer(Modifier.width(CodexSpacing.small))
+                    Text("连接电脑")
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = state.query,
+                onValueChange = actions.onDrawerQuery,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("查找项目或会话", color = colors.textSecondary, style = CodexTypography.bodyDefault) },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(20.dp), tint = colors.textSecondary) },
+                trailingIcon = if (state.query.isEmpty()) null else {
+                    { IconButton(onClick = { actions.onDrawerQuery("") }) { Icon(Icons.Rounded.Close, "清除搜索", Modifier.size(20.dp)) } }
+                },
+                singleLine = true,
+                shape = CodexShapes.field,
+                textStyle = CodexTypography.bodyDefault,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.accentPrimary, unfocusedBorderColor = Color.Transparent,
+                    focusedContainerColor = colors.surfaceElevated, unfocusedContainerColor = colors.surfaceElevated,
+                ),
+            )
+            Spacer(Modifier.height(CodexSpacing.small))
+            if (!typing && state.supportsAction("thread/start")) Button(
+                onClick = { navigate(actions.onNewThread) },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CodexShapes.field,
+            ) {
+                Icon(Icons.Rounded.Create, null, Modifier.size(19.dp))
+                Spacer(Modifier.width(CodexSpacing.small))
+                Text("新建会话")
+            }
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(vertical = CodexSpacing.small),
+                verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+            ) {
+                if (search.isNotEmpty()) {
+                    items(matchingThreads, key = { "matching:" + it.id }) { thread ->
+                        DrawerNavRow(thread.title, Icons.Rounded.ChatBubbleOutline, selected = false) {
+                            navigate { actions.onThread(thread.id) }
+                        }
                     }
                 }
-            }
-            item("projects") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("电脑项目", Modifier.weight(1f).semantics { heading() }, style = CodexTypography.sectionLabel, color = colors.textSecondary)
-                    TextButton(onClick = { navigate(actions.onNewProject) }, enabled = state.canCreateProject()) {
-                        Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(CodexSpacing.grid))
-                        Text("新增项目", style = CodexTypography.captionMeta)
+                item("projects") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("电脑项目", Modifier.weight(1f).semantics { heading() }, style = CodexTypography.sectionLabel, color = colors.textSecondary)
+                        TextButton(onClick = { navigate(actions.onNewProject) }, enabled = state.canCreateProject()) {
+                            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(CodexSpacing.grid))
+                            Text("新增项目", style = CodexTypography.captionMeta)
+                        }
                     }
                 }
-            }
-            items(projects, key = { "project:" + it.id }) { project ->
-                DrawerProjectRow(
-                    project = project,
-                    path = if (search.isEmpty()) null else project.matchingRoot(search),
-                    selected = project.id == state.selectedProject,
-                    onOpen = { navigate { actions.onProject(project.id) } },
-                    onManage = { navigate { actions.onManageProject(project.id) } },
-                )
-            }
-            if (search.isEmpty()) {
-                item("nav-divider") {
-                    HorizontalDivider(Modifier.padding(vertical = 6.dp), CodexSpacing.hairline, colors.borderSubtle)
-                }
-                items(HomeFilter.entries, key = { it.name }) { filter ->
-                    DrawerNavRow(
-                        label = if (filter == HomeFilter.ALL) "最近会话" else filter.label,
-                        icon = filter.icon,
-                        selected = filter == state.filter && state.selectedProject.isEmpty(),
-                        onClick = { navigate { actions.onFilter(filter) } },
+                items(projects, key = { "project:" + it.id }) { project ->
+                    DrawerProjectRow(
+                        project = project,
+                        path = if (search.isEmpty()) null else project.matchingRoot(search),
+                        selected = project.id == state.selectedProject,
+                        onOpen = { navigate { actions.onProject(project.id) } },
+                        onManage = { navigate { actions.onManageProject(project.id) } },
                     )
                 }
-            }
-            if (search.isNotEmpty() && projects.isEmpty() && matchingThreads.isEmpty()) {
-                item("no-matches") {
-                    Text("没有匹配的项目或会话", Modifier.padding(CodexSpacing.small),
-                        color = colors.textSecondary, style = CodexTypography.bodyDefault)
+                if (search.isEmpty()) {
+                    item("nav-divider") {
+                        HorizontalDivider(Modifier.padding(vertical = 6.dp), CodexSpacing.hairline, colors.borderSubtle)
+                    }
+                    items(HomeFilter.entries, key = { it.name }) { filter ->
+                        DrawerNavRow(
+                            label = if (filter == HomeFilter.ALL) "最近会话" else filter.label,
+                            icon = filter.icon,
+                            selected = filter == state.filter && state.selectedProject.isEmpty(),
+                            onClick = { navigate { actions.onFilter(filter) } },
+                        )
+                    }
+                }
+                if (search.isNotEmpty() && projects.isEmpty() && matchingThreads.isEmpty()) {
+                    item("no-matches") {
+                        Text("没有匹配的项目或会话", Modifier.padding(CodexSpacing.small),
+                            color = colors.textSecondary, style = CodexTypography.bodyDefault)
+                    }
                 }
             }
         }
@@ -305,7 +321,9 @@ private fun DrawerContent(
             shareDiagnosticsReport(drawerContext, state)
         }
         Spacer(Modifier.height(CodexSpacing.grid))
-        DrawerConnectionCard(state, actions) { navigate(actions.onPairing) }
+        if (!needsComputer) {
+            DrawerConnectionCard(state, actions) { navigate(actions.onPairing) }
+        }
         Spacer(Modifier.height(CodexSpacing.small))
     }
 }

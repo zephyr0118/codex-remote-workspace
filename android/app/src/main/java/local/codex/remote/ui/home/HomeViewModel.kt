@@ -177,8 +177,9 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
         if (filter == HomeFilter.RUNNING) refreshCatalog()
     }
 
-    fun selectProject(id: String) {
-        mutableState.update { it.copy(selectedProject = id, filter = HomeFilter.ALL, drawerOpen = false) }
+    fun selectProject(id: String, filter: HomeFilter = HomeFilter.ALL) {
+        val scope = if (filter == HomeFilter.RUNNING) filter else HomeFilter.ALL
+        mutableState.update { it.copy(selectedProject = id, filter = scope, drawerOpen = false) }
     }
 
     fun showDrawer(open: Boolean) { mutableState.update { it.copy(drawerOpen = open) } }

@@ -119,6 +119,7 @@ data class HomeActions(
     val onDrawerQuery: (String) -> Unit,
     val onManageProject: (String) -> Unit,
     val onInspector: (String) -> Unit = {},
+    val onProjectFilter: (String) -> Unit = onProject,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -319,10 +320,10 @@ private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
     LazyRow(Modifier.fillMaxWidth().selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
         item("all-projects") {
-            ProjectChip("全部项目", all = true, selected = state.selectedProject.isEmpty()) { actions.onProject("") }
+            ProjectChip("全部项目", all = true, selected = state.selectedProject.isEmpty()) { actions.onProjectFilter("") }
         }
         items(projects, key = { it.id }) { project ->
-            ProjectChip(project.title, all = false, selected = state.selectedProject == project.id) { actions.onProject(project.id) }
+            ProjectChip(project.title, all = false, selected = state.selectedProject == project.id) { actions.onProjectFilter(project.id) }
         }
     }
 }
@@ -388,7 +389,7 @@ private fun HomeTopBar(
                     Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
                 }
             }
-            IconButton(onClick = actions.onSearch) {
+            if (!unpaired) IconButton(onClick = actions.onSearch) {
                 Icon(Icons.Rounded.Search, "搜索会话", Modifier.size(22.dp), tint = colors.textPrimary)
             }
             if (!unpaired) FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.pill) {
