@@ -53,6 +53,85 @@ class ScreenStateTest {
         assertEquals("先查工作区", timeline.renderedItem("progress").text())
     }
 
+    @Test fun `live history fills the middle across empty tool pages even when events race the scan`() = runTest {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "turn")))
+        timeline.mergeEntries(listOf(entry("last"), entry("first")), "", timeline.revision())
+        val requests = mutableListOf<String>()
+        val history = SessionHistory("chat", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            assertEquals("turn", args.getString("turnId"))
+            val cursor = args.optJSONObject("cursor")?.getString("itemId") ?: Json.string(args, "cursor")
+            requests += cursor
+            when (cursor) {
+                "" -> page("commands", entry("last"))
+                "commands" -> page("").put("nextCursor", Json.of("type", "item", "itemId", "older"))
+                "older" -> {
+                    timeline.acceptDelta("item/commandExecution/outputDelta", "turn", "cmd", "ok", 0)
+                    page("", entry("three"), entry("two"), entry("first"))
+                }
+                else -> error("Unsupported cursor $cursor")
+            }
+        }
+        assertTrue(history.refreshLiveTail("turn"))
+        assertEquals(listOf("first", "two", "three", "last", "cmd"), timeline.view().rows().map { it.id() })
+        assertFalse(history.refreshLiveTail("turn"))
+        assertEquals(listOf("", "commands", "older", ""), requests)
+    }
+
+    @Test fun `completion and reconnect recheck behind a previously scanned row`() = runTest {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "turn")))
+        var persisted = false
+        val history = SessionHistory("chat", timeline, { it == "thread/items/list" }) { _, args ->
+            if (!args.has("cursor")) page("older", entry("last"))
+            else if (persisted) page("", entry("middle"), entry("first"))
+            else page("", entry("first"))
+        }
+        assertTrue(history.refreshLiveTail("turn"))
+        persisted = true
+        timeline.accept("turn/completed", Json.of("turn", Json.of("id", "turn")))
+        assertTrue(history.recoverLatestTurn())
+        assertFalse(history.recoverLatestTurn())
+        assertEquals("", timeline.activeTurn())
+        assertEquals(listOf("first", "middle", "last"), timeline.view().rows().map { it.id() })
+    }
+
+    @Test fun `a new turn invalidates an old scan and cursor loops do not block retry`() = runTest {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "turn")))
+        var loop = true
+        val history = SessionHistory("chat", timeline, { it == "thread/items/list" }) { _, args ->
+            if (loop || !args.has("cursor")) page("same", entry("last"))
+            else {
+                timeline.accept("turn/started", Json.of("turn", Json.of("id", "other")))
+                page("", entry("first"))
+            }
+        }
+        assertTrue(runCatching { history.refreshLiveTail("turn") }.exceptionOrNull() is RemoteException)
+        loop = false
+        assertFalse(history.refreshLiveTail("turn"))
+        assertEquals("other", timeline.activeTurn())
+        assertTrue(timeline.view().rows().isEmpty())
+    }
+
+    @Test fun `older pages can repair a previous turn in a cached conversation`() = runTest {
+        val timeline = Timeline()
+        val latest = entry("final").put("turnId", "new")
+        timeline.mergeEntries(listOf(latest, entry("last"), entry("first")), "", timeline.revision())
+        val history = SessionHistory("chat", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            when (Json.string(args, "cursor")) {
+                "" -> page("tools", latest, entry("last"))
+                "tools" -> page("older")
+                "older" -> page("", entry("middle"), entry("first"))
+                else -> error("Unexpected cursor")
+            }
+        }
+        history.restoreCheckpoint(Json.of("forwardCursor", "obsolete", "reachedStart", true, "needOlderCursor", true))
+        history.refresh()
+        history.loadAllEarlier()
+        assertEquals(listOf("first", "middle", "last", "final"), timeline.view().rows().map { it.id() })
+    }
+
     @Test fun `switching computers sharing an origin resets home even if connecting state was coalesced`() {
         val original = ConnectionState(endpoint = "wss://relay.example.test", profileId = "desktop-a")
         val originalSync = SynchronizationState(epoch = "epoch-a", ready = true)

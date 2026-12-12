@@ -124,6 +124,48 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun recoverMissingProcessPagesInOrder() {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        timeline.sent("phone", "live", "帮我检查这次更新", emptyList(), true, "")
+        val messages = listOf("开始检查更新", "核对文件路径", "检查文档预览", "验证安装包")
+        fun event(i: Int) = Json.of("turnId", "live", "completedAtMs", 1, "item",
+            Json.of("id", "step-$i", "type", "agentMessage", "phase", "commentary", "text", messages[i]))
+        timeline.mergeLiveTail(listOf(event(3), event(0)), timeline.revision())
+        val history = SessionHistory("test", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            when (Json.string(args, "cursor")) {
+                "" -> Json.of("data", org.json.JSONArray().put(event(3)), "nextCursor", "tools")
+                "tools" -> Json.of("data", org.json.JSONArray(), "nextCursor", "older")
+                "older" -> Json.of("data", org.json.JSONArray().put(event(2)).put(event(1)).put(event(0)))
+                else -> error("Unexpected cursor")
+            }
+        }
+        fun current() = SessionUiState("test", "测试会话", connection = ConnectionState(),
+            rows = timeline.view().rows(), activeTurn = timeline.activeTurn(), threadRunning = true,
+            history = HistoryUiState(loaded = true))
+        val session = mutableStateOf(current())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        ChatMessageList(session.value, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}),
+                            Modifier.safeDrawingPadding())
+                    }
+                }
+            }
+            await(messages.last(), exact = false)
+            await(messages.first(), exact = false)
+            capture("gap-before")
+            kotlinx.coroutines.runBlocking { assertTrue(history.refreshLiveTail("live")) }
+            runner.runOnMainSync { session.value = current() }
+            await(messages[1], exact = false)
+            val bounds = messages.map { text -> Rect().also(await(text, exact = false)::getBoundsInScreen) }
+            assertTrue(bounds.zipWithNext().all { (first, second) -> first.bottom <= second.top })
+            assertEquals(5, timeline.view().rows().size)
+            capture("gap-after")
+        }
+    }
+
     @Test fun collapsingOneProcessMessageKeepsItsNeighborsAndFollowUpInOrder() {
         val timeline = Timeline()
         fun progress(id: String, text: String) {

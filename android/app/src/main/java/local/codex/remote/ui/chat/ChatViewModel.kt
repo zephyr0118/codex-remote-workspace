@@ -206,9 +206,10 @@ class ChatViewModel(
             while (!closed) {
                 delay(2_500)
                 val scope = repository.peerScope()
-                if (scope != verifiedConversationScope || !repository.synchronization.value.ready ||
-                    SystemClock.elapsedRealtime() - lastLiveUpdate < 2_000) continue
+                if (scope != verifiedConversationScope || !repository.synchronization.value.ready) continue
                 val turn = timeline.activeTurn()
+                if (SystemClock.elapsedRealtime() - lastLiveUpdate < 2_000 &&
+                    (turn.isEmpty() || !history.needsTurnScan(turn))) continue
                 if (turn.isEmpty()) {
                     if (Timeline.isRunningStatus(threadStatus) && historyJob?.isActive != true) refresh()
                     continue
@@ -605,6 +606,11 @@ class ChatViewModel(
                     if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
                     if (!supports("thread/read")) setConversationReady(requestScope)
                     publishTimeline(loaded = true)
+                    try {
+                        if (history.recoverLatestTurn()) publishTimeline(loaded = true)
+                    } catch (_: RemoteException) {
+                        // Keep regular history available on desktops without turn-scoped paging.
+                    }
                 }
                 history.loadAllEarlier {
                     if (repository.peerScope() == requestScope && repository.synchronization.value.ready) {

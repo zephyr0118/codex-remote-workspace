@@ -510,7 +510,10 @@ public final class Timeline {
             if (item == null) continue;
             Item previous = items.get(item.id);
             overlap |= previous != null && previous.nativeSeen;
-            Item merged = reconcile(item, previous, requested);
+            // A concurrent delta invalidates only its own snapshot. Other rows
+            // in the page may be the only source of missed progress messages.
+            Item merged = !anchorToHistory && previous != null && previous.changed > requested
+                ? previous : reconcile(item, previous, requested);
             changed |= !equalItem(previous, merged);
             fetched.put(item.id, merged);
         }

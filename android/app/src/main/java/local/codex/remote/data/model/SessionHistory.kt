@@ -1,7 +1,9 @@
 package local.codex.remote.data.model
 
-import kotlinx.coroutines.yield
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.remote.RemoteException
@@ -26,10 +28,17 @@ internal class SessionHistory(
     private var reachedStart = false
     private var deferSupported = true
 
+    // Only a scan reaching the start of this turn proves there are no holes behind
+    // its newest row. A row received via a live event alone proves nothing.
+    private data class CheckedTurn(val turn: String, val newest: String, val checkedAt: Long)
+    private val scanLock = Mutex()
+    private var checkedTurn: CheckedTurn? = null
+
     val canLoadEarlier: Boolean get() = older != null || gap != null || needOlder
     val hasGap: Boolean get() = gap != null
 
     fun reset() {
+        checkedTurn = null
         older = null
         gap = null
         forward = ""
@@ -108,13 +117,54 @@ internal class SessionHistory(
         }
     }
 
+    fun needsTurnScan(turn: String): Boolean {
+        val checked = checkedTurn ?: return true
+        return checked.turn != turn || System.nanoTime() - checked.checkedAt >= 45_000_000_000L
+    }
+
     suspend fun refreshLiveTail(turn: String): Boolean {
-        if (turn.isEmpty() || turn != timeline.activeTurn() || !supportsItemPages()) return false
+        if (turn.isEmpty() || turn != timeline.activeTurn() || !scanLock.tryLock()) return false
+        return try { scanTurn(turn, live = true, full = needsTurnScan(turn)) }
+        finally { scanLock.unlock() }
+    }
+
+    // A cached forward cursor can be newer than missing commentary. Recheck the
+    // latest turn on open/reconnect and after completion independently of that cursor.
+    suspend fun recoverLatestTurn(): Boolean = scanLock.withLock {
+        val turn = timeline.latestTurn()
+        turn.isNotEmpty() && scanTurn(turn, live = false, full = true)
+    }
+
+    private suspend fun scanTurn(turn: String, live: Boolean, full: Boolean): Boolean {
+        if (!supportsItemPages()) return false
         val revision = timeline.revision()
-        val page = itemPage("", "desc", 24, turn)
-        // Let the bridge's queued live deltas arrive before applying a quiet-stream snapshot.
-        delay(80)
-        return turn == timeline.activeTurn() && revision == timeline.revision() && timeline.mergeLiveTail(rows(page), revision)
+        val previous = checkedTurn?.takeIf { !full && it.turn == turn }
+        val entries = mutableListOf<JSONObject>()
+        val visited = hashSetOf<String>()
+        var cursor: Any = ""
+        val active = timeline.activeTurn()
+        fun stillCurrent() = turn == timeline.latestTurn() && active == timeline.activeTurn()
+        do {
+            val limit = if ((live && cursor == "") || !supports(CONVERSATION)) 24 else 80
+            val page = itemPage(cursor, "desc", limit, turn)
+            if (!stillCurrent()) return false
+            val batch = rows(page).filter { Json.string(it, "turnId") == turn }
+            entries += batch
+            if (previous != null && previous.newest.isNotEmpty() &&
+                batch.any { Json.string(it.optJSONObject("item"), "id") == previous.newest }) break
+            // The bridge filters out tool calls *after* pagination. Empty pages
+            // still have successors. Turn cursors may be native item objects.
+            cursor = page.nextTurnCursor(visited)
+            if (cursor == "") break
+            yield()
+        } while (stillCurrent())
+        if (live) delay(80)
+        if (!stillCurrent()) return false
+        // Merge once with both surrounding messages present as ordering anchors.
+        val changed = entries.isNotEmpty() && timeline.mergeLiveTail(entries, revision)
+        val newest = Json.string(entries.firstOrNull()?.optJSONObject("item"), "id")
+        checkedTurn = CheckedTurn(turn, newest, previous?.checkedAt ?: System.nanoTime())
+        return changed
     }
 
     suspend fun loadEarlier() {
@@ -255,12 +305,13 @@ internal class SessionHistory(
                             entries += Json.of("turnId", id, "item", item, "completedAtMs", if (completed) 0 else null)
                         }
                     } else {
-                        var cursor = ""
+                        var cursor: Any = ""
+                        val visited = hashSetOf<String>()
                         do {
                             val page = itemPage(cursor, "desc", 24, id)
                             entries += rows(page)
-                            cursor = page.nextAfter(cursor)
-                        } while (cursor.isNotEmpty())
+                            cursor = page.nextTurnCursor(visited)
+                        } while (cursor != "")
                     }
                 }
                 val effectiveAnchor = start?.anchor?.ifEmpty {
@@ -283,14 +334,14 @@ internal class SessionHistory(
 
     private fun supportsItemPages(): Boolean = supports(CONVERSATION) || supports(ITEMS)
 
-    private suspend fun itemPage(cursor: String, direction: String,
+    private suspend fun itemPage(cursor: Any, direction: String,
         initialLimit: Int = if (supports(CONVERSATION)) 80 else 24, turn: String = ""): JSONObject {
         var limit = initialLimit
         var defer = deferSupported
         val method = if (supports(CONVERSATION)) CONVERSATION else ITEMS
         while (true) {
             val args = Json.of("threadId", threadId, "sortDirection", direction, "limit", limit)
-            if (cursor.isNotEmpty()) args.put("cursor", cursor)
+            if (cursor != "") args.put("cursor", cursor)
             if (turn.isNotEmpty()) args.put("turnId", turn)
             if (defer) args.put("deferOutput", Json.of("commandExecution", true, "mcpToolCall", true))
             try { return call(method, args) }
@@ -318,6 +369,12 @@ internal class SessionHistory(
             val response = call("thread/items/read", Json.of("threadId", threadId, "turnId", turn, "itemIds", JSONArray(unfinished)))
             timeline.mergeUpdates(Json.rows(response.optJSONArray("data")), revision)
         } catch (_: RemoteException) { /* Later stream events can settle these items. */ }
+    }
+
+    private fun JSONObject.nextTurnCursor(visited: MutableSet<String>): Any {
+        val next = optJSONObject("nextCursor") ?: Json.string(this, "nextCursor")
+        if (next != "" && !visited.add(next.toString())) throw RemoteException("历史游标重复，请刷新原会话。")
+        return next
     }
 
     private fun JSONObject.nextAfter(cursor: String): String {
@@ -348,6 +405,8 @@ internal class SessionHistory(
         private const val ITEMS = "thread/items/list"
         private const val TURNS = "thread/turns/list"
         const val CONVERSATION = "remote/history/conversation"
-        const val CACHE_SCHEMA_VERSION = 3
+        // Retain existing messages but revisit older pages once, as v3 checkpoints
+        // could mark a conversation complete even when its middle was missing.
+        const val CACHE_SCHEMA_VERSION = 4
     }
 }

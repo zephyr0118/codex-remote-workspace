@@ -167,7 +167,7 @@ class V5UxHelpersTest {
         val history = SessionHistory("th1", timeline, { true }) { _, _ -> error("Checkpoint only") }
         history.restoreCheckpoint(Json.of("olderCursor", "cur-2", "forwardCursor", "back-1"))
         val prefetch = history.checkpoint(timeline.conversationSnapshot())
-        assertEquals(3, prefetch.optInt("schemaVersion"))
+        assertEquals(4, prefetch.optInt("schemaVersion"))
         assertEquals("m1", prefetch.optString("olderAnchor"))
         assertTrue(local.codex.remote.ui.home.isNewerVersion("v3.0.1", "3.0.0"))
         assertFalse(local.codex.remote.ui.home.isNewerVersion("v3.0.0", "3.0.0"))
