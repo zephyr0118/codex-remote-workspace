@@ -71,6 +71,8 @@ import local.codex.remote.data.model.SessionTab
 import local.codex.remote.ui.components.LocalMarkdownFileLink
 import local.codex.remote.ui.components.MarkdownFileLinks
 import local.codex.remote.ui.components.WorkspaceTab
+import local.codex.remote.ui.components.compactPreview
+import local.codex.remote.ui.components.relativeProjectPath
 import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -115,6 +117,7 @@ internal fun ChatScreen(
     showBack: Boolean = true,
     dismissKeyboardAfterSend: Boolean = true,
     projectId: String = "",
+    projectRoot: String = "",
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
@@ -137,13 +140,15 @@ internal fun ChatScreen(
     val diffPaths = remember(state.diffDocument) { state.diffDocument.files.map { it.path }.toSet() }
     val canInspect = state.ready && projectId.isNotBlank() && projectFilesMethod in state.methods
     val canUseGit = canInspect && projectGitStatusMethod in state.methods
-    val fileLinks = remember(diffPaths, viewModel, canInspect, onOpenInspector) {
-        MarkdownFileLinks({ path -> path in diffPaths || canInspect }) { file ->
+    val fileLinks = remember(diffPaths, viewModel, canInspect, onOpenInspector, projectRoot) {
+        fun target(path: String) = relativeProjectPath(path, projectRoot)
+        MarkdownFileLinks({ path -> target(path)?.let { it in diffPaths || canInspect } == true }) { file ->
+            val path = target(file.path) ?: return@MarkdownFileLinks
             viewModel.dismissOutput()
-            if (file.path in diffPaths) {
-                revealFile = file.path
+            if (path in diffPaths && (file.line == null || !canInspect)) {
+                revealFile = path
                 viewModel.selectTab(SessionTab.DIFF)
-            } else if (canInspect) onOpenInspector(InspectorPage.FILES, file.path, file.line)
+            } else if (canInspect) onOpenInspector(InspectorPage.FILES, path, file.line)
         }
     }
     var focusComposer by remember { mutableStateOf(false) }
@@ -317,7 +322,7 @@ internal fun ChatScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .navigationBarsPadding().imePadding(),
     ) {
-        ChatTopBar(state.title, state.projectName, connection, readyToSend && "thread/start" in state.methods,
+        ChatTopBar(remember(state.title) { compactPreview(state.title) }, state.projectName, connection, readyToSend && "thread/start" in state.methods,
             onBack, onNewThread, showBack, onTitle = {
                 revealRow = null
                 jumpToLatest = true
@@ -334,9 +339,9 @@ internal fun ChatScreen(
                             unreadTurn = unreadTurn.takeIf { sheet == null && state.output == null && state.mediaPreview == null },
                             onResultSeen = onResultSeen)
                     }
-                    SessionTab.ACTIVITY -> ChatActivityList(
-                        state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null },
-                    )
+                    SessionTab.ACTIVITY -> CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) {
+                        ChatActivityList(state, messages, Modifier.fillMaxSize(), focusRowId = revealRow, onFocusConsumed = { revealRow = null })
+                    }
                     SessionTab.DIFF -> DiffScreen(
                         state = state,
                         modifier = Modifier.fillMaxSize(),

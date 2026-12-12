@@ -11,8 +11,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -35,16 +35,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.NorthWest
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material.icons.rounded.AudioFile
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
@@ -52,6 +51,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -86,8 +86,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -112,12 +112,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.codex.remote.ConversationQuestions
 import local.codex.remote.Timeline
-import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.data.local.builtInPrompts
+import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.components.SelectableMarkdownBlock
 import local.codex.remote.ui.components.SelectableMarkdownReply
 import local.codex.remote.ui.components.StreamPulse
+import local.codex.remote.ui.components.StyledText
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -156,7 +158,7 @@ internal fun extractTurnOutline(entries: List<ConversationEntry>): List<TurnOutl
     entries.forEach { entry ->
         if (entry is ConversationEntry.Message && entry.row.type() == "userMessage") {
             val preview = cleanUserPromptText(entry.row.text()).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-                ?.take(72) ?: "图片 / 附件消息"
+                ?.let { compactPreview(it).take(72) } ?: "图片 / 附件消息"
             turnNumber += 1
             result += TurnOutlineEntry(turnNumber, entry.key, preview)
         }
@@ -452,7 +454,7 @@ fun ChatMessageList(
                         is ConversationListItem.Block -> SelectableMarkdownBlock(item.value, item.partial)
                         is ConversationListItem.ReplyContent -> SelectableMarkdownReply(item.value, item.partial)
                         is ConversationListItem.StreamingTail -> Text(
-                            item.text,
+                            remember(item.text) { compactPreview(item.text) },
                             color = colors.textPrimary,
                             style = CodexTypography.bodyChat,
                             maxLines = 8,
@@ -463,7 +465,7 @@ fun ChatMessageList(
                                 LaunchedEffect(markdown, item.request) { prepareReply(item.request) }
                             }
                             Text(
-                                item.request.source.take(800).trimEnd().dropLastWhile { it.isHighSurrogate() }
+                                remember(item.request) { compactPreview(item.request.source.take(800)).trimEnd().dropLastWhile { it.isHighSurrogate() } }
                                     .ifBlank { "正在接收回复…" },
                                 color = colors.textSecondary,
                                 style = CodexTypography.bodyChat, maxLines = 8, overflow = TextOverflow.Ellipsis,
@@ -493,7 +495,7 @@ fun ChatMessageList(
                                     SelectableMarkdownReply(parsed.blocks, streaming)
                                 } else if (cleanText.isNotBlank()) {
                                     // Keep the message together while its latest Markdown is prepared.
-                                    Text(cleanText, style = CodexTypography.bodyChat, color = colors.textPrimary)
+                                    StyledText(cleanText, streaming)
                                 }
                             }
                             is ConversationEntry.Message -> {
@@ -736,7 +738,7 @@ private fun InlineChangesCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(file.path, Modifier.weight(1f), style = CodexTypography.codeBlock, color = colors.textPrimary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                     if (file.added > 0) Text("+${file.added}", style = CodexTypography.captionMeta, color = colors.diffAddText)
                     if (file.removed > 0) Text("-${file.removed}", style = CodexTypography.captionMeta, color = colors.diffDelText)
                 }
@@ -817,7 +819,7 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                 if (text.isNotEmpty()) {
                     if (text.startsWith("> ")) MarkdownRenderer(text)
-                    else Text(text, style = CodexTypography.bodyChat)
+                    else StyledText(text, streaming = false, literal = true)
                 }
                 if (row.media().isEmpty() && injectedAttachments.isNotEmpty()) {
                     injectedAttachments.forEach { label ->

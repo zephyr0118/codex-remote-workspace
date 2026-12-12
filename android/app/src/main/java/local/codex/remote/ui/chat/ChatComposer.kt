@@ -93,6 +93,7 @@ import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.model.AttachmentUiState
 import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.ResponseSpeed
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -500,7 +501,7 @@ private fun QuotePreview(text: String, onClear: () -> Unit, compact: Boolean, mo
         modifier.clip(CodexShapes.card).background(colors.accentSoftBg).padding(start = CodexSpacing.compact),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, Modifier.weight(1f), style = CodexTypography.captionMeta, color = colors.textSecondary,
+        Text(remember(text) { compactPreview(text) }, Modifier.weight(1f), style = CodexTypography.captionMeta, color = colors.textSecondary,
             maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
         IconButton(onClick = onClear) {
             Icon(Icons.Rounded.Close, "移除引用", Modifier.size(18.dp), tint = colors.textSecondary)

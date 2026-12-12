@@ -30,6 +30,7 @@ import local.codex.remote.data.model.parseDiff
 import local.codex.remote.data.remote.RemoteRepository
 import local.codex.remote.ui.chat.DiffFileCard
 import local.codex.remote.ui.components.CodeBlockCard
+import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -193,6 +194,8 @@ internal fun WorkspaceInspectorScreen(
                     page == InspectorPage.FILES && file.isNotEmpty() -> {
                         InspectorBack(file) { file = "" }
                         fileData?.takeIf { it.path == file }?.let { source ->
+                            val markdown = source.path.substringAfterLast('.', "").lowercase() in setOf("md", "markdown", "mdown")
+                            var preview by rememberSaveable(rootIndex, source.path) { mutableStateOf(request.line == null) }
                             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(CodexSpacing.pageHorizontal),
                                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                                 item("actions") {
@@ -204,8 +207,19 @@ internal fun WorkspaceInspectorScreen(
                                         }
                                     }
                                 }
+                                if (markdown) item("markdown-mode") {
+                                    Row(verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                                        FilterChip(preview, { preview = true }, label = { Text("预览") })
+                                        FilterChip(!preview, { preview = false }, label = { Text("源码") })
+                                        if (source.start > 1 || source.end < source.total) {
+                                            Text("仅显示当前页", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                                        }
+                                    }
+                                }
                                 item("source") {
-                                    CodeBlockCard(source.text, source.path.substringAfterLast('.', ""), firstLine = source.start)
+                                    if (markdown && preview) MarkdownRenderer(source.text)
+                                    else CodeBlockCard(source.text, source.path.substringAfterLast('.', ""), firstLine = source.start)
                                 }
                                 item("pagination") {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -285,7 +299,7 @@ internal fun WorkspaceInspectorScreen(
                                     Surface(onClick = { gitPath = change.file }, color = colors.surfaceBase, shape = CodexShapes.card) {
                                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(CodexSpacing.small),
                                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                                            Text(change.file, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            Text(change.file, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
                                             Text(gitChangeLabel(change), color = colors.textSecondary, style = CodexTypography.captionMeta)
                                         }
                                     }
@@ -311,7 +325,7 @@ internal fun WorkspaceInspectorScreen(
 private fun InspectorBack(path: String, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onClick) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回列表") }
-        Text(path, style = CodexTypography.bodyDefault, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(path, style = CodexTypography.bodyDefault, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
     }
 }
 

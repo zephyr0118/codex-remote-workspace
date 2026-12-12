@@ -67,6 +67,7 @@ import kotlinx.coroutines.launch
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
@@ -263,7 +264,7 @@ private fun SessionCard(
                         if (thread.pinned && status.isNotEmpty()) {
                             Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
                         }
-                        Text(thread.title, Modifier.weight(1f), color = colors.textPrimary,
+                        Text(remember(thread.title) { compactPreview(thread.title) }, Modifier.weight(1f), color = colors.textPrimary,
                             style = CodexTypography.listTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (time.isNotEmpty()) Text(time, color = colors.textTertiary, style = CodexTypography.captionMeta, maxLines = 1)
                     }

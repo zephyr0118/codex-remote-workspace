@@ -65,6 +65,7 @@ import local.codex.remote.Timeline
 import local.codex.remote.data.model.HistoryUiState
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.ui.components.MarkdownRenderer
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.home.StatusDot
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -198,7 +199,7 @@ private fun ProcessMessageCard(
                         color = if (streaming) androidx.compose.material3.MaterialTheme.colorScheme.onPrimary else colors.textSecondary)
                 }
                 val label = if (open) time.orEmpty() else remember(row.text(), time) {
-                    stripInternalDirectives(row.text()).trim().lineSequence().first().trimStart('#', ' ', '*', '`')
+                    compactPreview(stripInternalDirectives(row.text()).trim().lineSequence().first()).trimStart('#', ' ', '*', '`')
                         .ifBlank { time.orEmpty() }
                 }
                 Text(label, Modifier.weight(1f), style = if (open) CodexTypography.captionMeta else CodexTypography.preview,
@@ -262,7 +263,7 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
                     Modifier.size(16.dp), tint = colors.textTertiary)
             }
         }
-        val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else row.detail()
+        val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else compactPreview(row.detail())
         if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.captionMeta,
             color = colors.textSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) {

@@ -10,6 +10,47 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class TimelineRowViewTest {
+    @Test public void partialHistoryCannotMoveALocalPromptOrSteerBelowItsReply() {
+        Timeline timeline = new Timeline();
+        var previous = Json.of("turnId", "previous", "item", Json.of("id", "old", "type", "agentMessage", "text", "上一轮"));
+        timeline.mergeEntries(List.of(previous), "", timeline.revision());
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")));
+        timeline.sent("prompt", "live", "我的问题", List.of(), true, "");
+        var first = Json.of("turnId", "live", "item", Json.of("id", "p1", "type", "agentMessage", "text", "第一步"));
+        timeline.mergeEntries(List.of(first, previous), "", timeline.revision());
+        assertEquals(List.of("old", "prompt", "p1"), timeline.view().rows().stream().map(Timeline.RenderRow::id).toList());
+        timeline.sent("steer", "live", "补充要求", List.of(), false, "p1");
+        timeline.acceptDelta("item/agentMessage/delta", "live", "p2", "继续", 0);
+        var second = Json.of("turnId", "live", "item", Json.of("id", "p2", "type", "agentMessage", "text", "继续"));
+        timeline.mergeLiveTail(List.of(second, first), timeline.revision());
+        assertEquals(List.of("old", "prompt", "p1", "steer", "p2"),
+            timeline.view().rows().stream().map(Timeline.RenderRow::id).toList());
+    }
+
+    @Test public void newOutputCannotJumpBeforeAnUnindexedPreviousTurn() {
+        Timeline timeline = new Timeline();
+        timeline.sent("old", "previous", "旧问题", List.of(), true, "");
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")));
+        timeline.sent("new", "live", "新问题", List.of(), true, "");
+        timeline.mergeEntries(List.of(Json.of("turnId", "live", "item",
+            Json.of("id", "reply", "type", "agentMessage", "text", "正在执行"))), "", timeline.revision());
+        assertEquals(List.of("old", "new", "reply"), timeline.view().rows().stream().map(Timeline.RenderRow::id).toList());
+    }
+
+    @Test public void blankUserEchoKeepsTheAcknowledgedBodyInBothArrivalOrders() {
+        for (boolean receiptFirst : List.of(true, false)) {
+            Timeline timeline = new Timeline();
+            var echo = Json.of("turnId", "t", "item", Json.of("type", "userMessage", "id", "desktop", "clientId", "local"));
+            if (receiptFirst) timeline.sent("local", "t", "发送的原文", List.of(), true, "");
+            timeline.accept("item/started", echo);
+            if (!receiptFirst) timeline.sent("local", "t", "发送的原文", List.of(), true, "");
+            assertEquals("发送的原文", timeline.renderedItem("local").bodyText());
+            timeline.mergeLiveTail(List.of(echo), timeline.revision());
+            assertEquals("发送的原文", timeline.renderedItem("local").bodyText());
+            assertEquals(1, timeline.view().rows().size());
+        }
+    }
+
     @Test public void sendReceiptOrdersThePromptBeforeAnEarlyReplyWithoutMovingEarlierSteeringContext() {
         Timeline timeline = new Timeline();
         timeline.sent("older", "之前的会话");

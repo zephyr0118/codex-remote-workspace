@@ -240,10 +240,12 @@ private fun MarkdownInline.displayText(): String = when (this) {
 private val fileLine = Regex("""^(.*?):([1-9]\d{0,8})(?::[1-9]\d{0,8})?$""")
 private val fileExtension = Regex("""\.[\p{L}\p{N}]{1,12}$""")
 private val fileSegment = Regex("""[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,127}""")
+private val commandArgument = Regex("""\s(?:--?[\w-]*|[/\\][\w.-]+)(?:\s|$)|[|;&]""")
 private val filenames = setOf("Makefile", "Dockerfile", "README", "LICENSE", "Gemfile", "Procfile")
 
 internal fun inlineFilePath(value: String): MarkdownInline.FilePath? {
-    if (value.length !in 1..320) return null
+    if (value.length !in 1..1024 || commandArgument.containsMatchIn(value)) return null
+    if (value.substringBefore('/').substringBefore('\\').contains(' ') && ('/' in value || '\\' in value)) return null
     val withLine = fileLine.matchEntire(value)
     val target = (withLine?.groupValues?.get(1) ?: value).replace('\\', '/').removePrefix("./")
     val parts = target.split('/')
@@ -253,12 +255,12 @@ internal fun inlineFilePath(value: String): MarkdownInline.FilePath? {
     return MarkdownInline.FilePath(value, target, withLine?.groupValues?.get(2)?.toIntOrNull())
 }
 
-private const val inlineMarkers = "\\`*_[<~\n"
+private const val inlineMarkers = "/\\`*_[<~\n"
 private const val escapes = "\\`*_{}[]()#+-.!~<>|"
 private const val lookAhead = 2048
 private val htmlBreak = Regex("""<br[ \t]*/?>""", RegexOption.IGNORE_CASE)
 
-internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: Int = 0): List<MarkdownInline> {
+internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: Int = 0, literal: Boolean = false): List<MarkdownInline> {
     if (depth >= 4 || source.none { it in inlineMarkers }) return listOf(MarkdownInline.Plain(source))
     val result = mutableListOf<MarkdownInline>()
     val plain = StringBuilder()
@@ -269,6 +271,37 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
     var i = 0
     while (i < source.length) {
         val current = source[i]
+        if (current == '!' && source.getOrNull(i + 1) == '[') {
+            val image = parseLink(source, i + 1)
+            if (image?.localPath != null) {
+                add(MarkdownInline.FilePath(image.label, image.localPath, image.line))
+                i = image.end
+                continue
+            }
+        }
+        if (current == '[' || current == '<') {
+            val found = parseLink(source, i)
+            if (found != null) {
+                if (found.localPath != null) add(MarkdownInline.FilePath(found.label, found.localPath, found.line))
+                else if (literal) plain.append(source, i, found.end)
+                else add(MarkdownInline.Link(found.label, found.url))
+                i = found.end
+                continue
+            }
+        }
+        if (current != '`' && !current.isWhitespace()) {
+            val file = bareFileAt(source, i)
+            if (file != null) {
+                add(file.first)
+                i = file.second
+                continue
+            }
+        }
+        if (literal && current != '`') {
+            plain.append(current)
+            i++
+            continue
+        }
         val escapedBreak = current == '\\' && source.getOrNull(i + 1) == '\n'
         if (current == '\n' || escapedBreak) {
             val hardBreak = escapedBreak || i >= 2 && source[i - 1] == ' ' && source[i - 2] == ' '
@@ -294,18 +327,6 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
                 continue
             }
         }
-        if (current == '[' || current == '<') {
-            val found = parseLink(source, i)
-            if (found != null) {
-                if (found.localPath != null) {
-                    add(MarkdownInline.FilePath(found.label, found.localPath, found.line))
-                } else {
-                    add(MarkdownInline.Link(found.label, found.url))
-                }
-                i = found.end
-                continue
-            }
-        }
         val width = if (current in "`*_~") source.runLength(i) else 1
         val start = i + width
         if (current == '`') {
@@ -314,7 +335,10 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
                 val content = source.substring(start, end).replace('\n', ' ')
                 val code = if (content.startsWith(' ') && content.endsWith(' ') && content.isNotBlank())
                     content.substring(1, content.lastIndex) else content
-                add(inlineFilePath(code) ?: MarkdownInline.Code(code))
+                val path = if (width == 1 && !commandArgument.containsMatchIn(code) && ('/' in code || '\\' in code)) parseLocalLinkTarget(code) else null
+                if (path != null) add(MarkdownInline.FilePath(code, path.first, path.second))
+                else if (literal) plain.append(source, i, end + width)
+                else add(inlineFilePath(code) ?: MarkdownInline.Code(code))
                 i = end + width
                 continue
             }
@@ -362,17 +386,19 @@ private val hashLineSuffix = Regex("""^(.*?)#L([1-9]\d{0,8})(?:-L?\d+)?$""", Reg
 internal fun fileUriPath(target: String): String? =
     if (target.startsWith("file:///", ignoreCase = true)) target.substring("file://".length) else null
 
-private fun parseLocalLinkTarget(raw: String): Pair<String, Int?>? {
+internal fun parseLocalLinkTarget(raw: String): Pair<String, Int?>? {
     val trimmed = raw.trim()
-    if (trimmed.isEmpty() || trimmed.length > 512 || '\n' in trimmed) return null
-    if (webLink(trimmed)) return null
+    if (trimmed.isEmpty() || trimmed.length > 2048 || '\n' in trimmed) return null
+    if (trimmed.startsWith("https://", true) || trimmed.startsWith("http://", true)) return null
     val uriPath = fileUriPath(trimmed)
-    val path = uriPath ?: trimmed
+    val path = uriPath?.let(::decodeFileUri) ?: trimmed
+    if (path.any { it.isISOControl() }) return null
     // Codex can emit a Windows drive path with the leading slash used by file URIs.
     val windowsDrive = windowsDriveLinkPath.matches(path)
     val cleaned = if (windowsDrive) path.removePrefix("/") else path
-    val isLocal = windowsDrive || (uriPath != null && path.length > 1) || localLinkTarget.matches(path) ||
-        (!cleaned.contains("://") && inlineFilePath(cleaned) != null)
+    val withoutLine = hashLineSuffix.matchEntire(cleaned)?.groupValues?.get(1) ?: cleaned
+    val isLocal = absolutePrefix.containsMatchIn(path) || windowsDrive || (uriPath != null && path.length > 1) || localLinkTarget.matches(path) ||
+        (!cleaned.contains("://") && inlineFilePath(withoutLine) != null)
     if (!isLocal) return null
     val hashMatch = hashLineSuffix.matchEntire(cleaned)
     if (hashMatch != null) {
@@ -389,10 +415,14 @@ private fun parseLink(text: String, start: Int): InlineLink? {
     if (text[start] == '<') {
         val end = text.indexOf('>', start + 1).takeIf { it in start + 1..start + lookAhead } ?: return null
         val url = text.substring(start + 1, end)
-        return if (webLink(url)) InlineLink(url, url, end + 1) else null
+        if (webLink(url)) return InlineLink(url, url, end + 1)
+        if (url.startsWith("file:///", true)) {
+            val local = parseLocalLinkTarget(url) ?: return null
+            return InlineLink(url, url, end + 1, local.first, local.second)
+        }
+        return null
     }
-    if (start > 0 && text[start - 1] == '!') return null
-    val labelEnd = text.indexOf(']', start + 1).takeIf { it in start + 2..start + 241 } ?: return null
+    val labelEnd = text.indexOf(']', start + 1).takeIf { it in start + 1..start + 1025 } ?: return null
     if (text.escaped(labelEnd) || text.getOrNull(labelEnd + 1) != '(') return null
     val offset = labelEnd + 2
     val wrapped = text.getOrNull(offset) == '<'
@@ -404,9 +434,9 @@ private fun parseLink(text: String, start: Int): InlineLink? {
             val url = text.substring(urlStart, i)
             val label = text.substring(start + 1, labelEnd)
             val endPos = i + if (wrapped) 2 else 1
-            if (webLink(url)) return InlineLink(label, url, endPos)
+            if (webLink(url)) return InlineLink(label.ifBlank { url }, url, endPos)
             val local = parseLocalLinkTarget(url)
-            return if (local != null) InlineLink(label, url, endPos, local.first, local.second) else null
+            return if (local != null) InlineLink(label.ifBlank { local.first }, url, endPos, local.first, local.second) else null
         }
         if (!wrapped && char == '(') nested++
         if (!wrapped && char == ')') nested--

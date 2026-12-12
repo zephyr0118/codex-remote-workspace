@@ -1126,6 +1126,7 @@ class ChatViewModel(
                     val receivedTurn = response.optJSONObject("turn")
                     receivedTurn?.let { timeline.syncLatestTurn(it, revision) }
                     val turnId = if (mode == SendMode.STEER) active else Json.string(receivedTurn, "id")
+                        .ifEmpty { Json.string(response, "turnId") }.ifEmpty { timeline.activeTurn() }
                     val media = selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) }
                     timeline.sent(receipt.operationId, turnId, text, media, mode == SendMode.START, precedingItem)
                     publishTimeline(loaded = true)

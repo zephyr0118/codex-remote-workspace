@@ -49,6 +49,8 @@ import androidx.compose.ui.unit.dp
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.QueuedItemUiState
 import local.codex.remote.data.model.SessionUiState
+import local.codex.remote.ui.components.StyledText
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -171,7 +173,7 @@ private fun QueuedMessageCard(
             ) {
                 Column(Modifier.weight(1f).padding(top = CodexSpacing.small)) {
                     Text(
-                        if (expanded) "排队消息" else item.preview.ifBlank { item.text.ifBlank { "排队消息" } },
+                        if (expanded) "排队消息" else compactPreview(item.preview.ifBlank { item.text.ifBlank { "排队消息" } }),
                         style = CodexTypography.bodyDefault, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     )
                     if (item.attachmentCount > 0) {
@@ -191,7 +193,7 @@ private fun QueuedMessageCard(
                             val content = item.text.ifBlank { item.preview }
                             if (content.isNotBlank()) {
                                 SelectionContainer {
-                                    Text(content, style = CodexTypography.bodyDefault, color = colors.textPrimary)
+                                    StyledText(content, streaming = false, literal = true, style = CodexTypography.bodyDefault)
                                 }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {

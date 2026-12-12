@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,7 +52,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -62,12 +66,12 @@ import local.codex.remote.data.model.MediaPreviewUiState
 import local.codex.remote.data.model.OutputUiState
 import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.PendingRequestUiState
+import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
-import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexTheme
-import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
+import local.codex.remote.ui.theme.FullScreenDialogBars
 
 @Composable
 internal fun ChatTextDialog(
@@ -197,21 +201,39 @@ internal fun ChatReviewDialog(onDismiss: () -> Unit, onSubmit: (String, String) 
     )
 }
 
+@Suppress("DEPRECATION")
 @Composable
 internal fun ChatOutputDialog(output: OutputUiState, onDismiss: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(output.text) { mutableStateOf(false) }
+    val copy = {
+        clipboard.setText(AnnotatedString(output.text))
+        copied = true
+    }
     if (output.markdown) {
         Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
             FullScreenDialogBars()
             val colors = CodexTheme.colors
+            var raw by remember(output.itemId) { mutableStateOf(false) }
+            val previewScroll = rememberScrollState()
+            val rawScroll = rememberScrollState()
             Column(Modifier.fillMaxSize().background(colors.bgCanvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.small), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭完整回复") }
-                    Text("完整回复", style = CodexTypography.screenTitle)
+                    Text("完整回复", Modifier.weight(1f), style = CodexTypography.screenTitle,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { raw = !raw }) { Text(if (raw) "预览" else "源码") }
+                    if (output.text.isNotBlank()) TextButton(onClick = copy) {
+                        Icon(Icons.Rounded.ContentCopy, null, Modifier.size(17.dp))
+                        Text(if (copied) " 已复制" else " 复制原文")
+                    }
                 }
                 if (output.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(CodexSpacing.pageHorizontal)) {
+                Column(Modifier.fillMaxSize().verticalScroll(if (raw) rawScroll else previewScroll).padding(CodexSpacing.pageHorizontal)) {
                     ChatSheetError(output.error)
-                    MarkdownRenderer(output.text)
+                    if (raw) SelectionContainer {
+                        Text(output.text, style = CodexTypography.codeBlock, color = colors.textPrimary)
+                    } else MarkdownRenderer(output.text)
                 }
             }
         }
@@ -219,6 +241,7 @@ internal fun ChatOutputDialog(output: OutputUiState, onDismiss: () -> Unit) {
     }
     AlertDialog(
         onDismissRequest = onDismiss,
+        dismissButton = { if (output.text.isNotBlank()) TextButton(onClick = copy) { Text(if (copied) "已复制" else "复制原文") } },
         title = { Text(output.title.ifBlank { "完整输出" }, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
             val colors = CodexTheme.colors

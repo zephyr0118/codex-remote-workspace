@@ -35,14 +35,15 @@ import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.ui.chat.ChatComposer
-import local.codex.remote.ui.chat.ChatMessageActions
-import local.codex.remote.ui.chat.ChatMessageList
 import local.codex.remote.ui.chat.ChatComposerActions
 import local.codex.remote.ui.chat.ChatConnectionStatus
+import local.codex.remote.ui.chat.ChatMessageActions
+import local.codex.remote.ui.chat.ChatMessageList
 import local.codex.remote.ui.chat.ConversationEntry
 import local.codex.remote.ui.chat.ProcessMessages
 import local.codex.remote.ui.chat.SendMode
 import local.codex.remote.ui.chat.conversationEntries
+import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.theme.CodexRemoteTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -56,6 +57,28 @@ class WorkspaceUiTest {
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val automation = runner.uiAutomation
 
+    @Test fun shortFileLabelOpensAndCopiesTheUnshortenedPath() {
+        val path = """D:\Workspace\demo\android\app\src\main\java\chat\ChatScreen.kt"""
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        Column(Modifier.safeDrawingPadding()) { MarkdownRenderer("$path:128") }
+                    }
+                }
+            }
+            val node = awaitNode("短路径") { it.isVisibleToUser && it.text?.toString()?.trim() == "ChatScreen.kt:128" }
+            val area = Rect().also(node::getBoundsInScreen)
+            runInput("input tap ${area.left + 80} ${area.centerY()}")
+            await("第 128 行")
+            await(path)
+            tap("复制路径")
+            await("已复制路径")
+            val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
+            runner.runOnMainSync { assertEquals(path, clipboard?.primaryClip?.getItemAt(0)?.text?.toString()) }
+        }
+    }
+
     @Test fun runningMessagesSurviveLaggingHistoryAndContinueStreaming() {
         val timeline = Timeline()
         val old = Json.of("turnId", "old", "completedAtMs", 1, "item",
@@ -66,6 +89,7 @@ class WorkspaceUiTest {
             timeline.accept("item/completed", Json.of("turnId", "live", "item",
                 Json.of("type", "agentMessage", "phase", "commentary", "id", id, "text", body)))
         }
+        timeline.sent("phone", "live", "手机刚发的内容", emptyList(), true, "")
         progress("one", "第一步检查")
         progress("two", "第二步检查")
         val history = SessionHistory("test", timeline, { true }) { method, _ ->
@@ -87,10 +111,14 @@ class WorkspaceUiTest {
             }
             await("第二步检查", exact = false)
             kotlinx.coroutines.runBlocking { history.refresh(threadRunning = true) }
+            timeline.mergeLiveTail(listOf(Json.of("turnId", "live", "item",
+                Json.of("id", "empty", "type", "userMessage", "clientId", "phone"))), timeline.revision())
             progress("three", "第三步继续执行")
             runner.runOnMainSync { session.value = current() }
             await("第三步继续执行", exact = false)
-            await("第一步检查", exact = false)
+            val prompt = Rect().also(await("手机刚发的内容")::getBoundsInScreen)
+            val first = Rect().also(await("第一步检查", exact = false)::getBoundsInScreen)
+            assertTrue(prompt.bottom <= first.top)
             await("第二步检查", exact = false)
             await("收起过程消息")
         }

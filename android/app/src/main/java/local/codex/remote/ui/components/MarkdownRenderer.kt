@@ -16,44 +16,45 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Button
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -69,15 +70,14 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,8 +85,8 @@ import local.codex.remote.ui.theme.CodexColors
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
-import local.codex.remote.ui.theme.FullScreenDialogBars
 import local.codex.remote.ui.theme.CodexTypography
+import local.codex.remote.ui.theme.FullScreenDialogBars
 
 internal data class MarkdownFileLinks(val available: (String) -> Boolean, val open: (MarkdownInline.FilePath) -> Unit)
 internal val LocalMarkdownFileLink = staticCompositionLocalOf<MarkdownFileLinks?> { null }
@@ -98,7 +98,7 @@ fun MarkdownRenderer(source: String, streaming: Boolean = false, modifier: Modif
     }
     val blocks = parsed?.takeIf { it.first == source }?.second
     if (blocks == null) {
-        Text(source.take(800).dropLastWhile { it.isHighSurrogate() }, modifier = modifier.fillMaxWidth(),
+        Text(compactPreview(source.take(800)).dropLastWhile { it.isHighSurrogate() }, modifier = modifier.fillMaxWidth(),
             style = CodexTypography.bodyChat, color = CodexTheme.colors.textSecondary, maxLines = 8)
     } else SelectableMarkdownReply(blocks, streaming, modifier)
 }
@@ -131,18 +131,16 @@ private fun MarkdownBlockContent(block: MarkdownBlock, partial: Boolean) {
                 else -> CodexTypography.bodyChat.copy(fontWeight = FontWeight.SemiBold)
             }, modifier = Modifier.semantics { heading() })
         is MarkdownBlock.Quote -> StyledText(block.text, partial,
-            modifier = Modifier.fillMaxWidth().drawBehind {
-                val width = 3.dp.toPx()
-                val start = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width
-                drawRoundRect(colors.accentPrimary, Offset(start, 0f), Size(width, size.height), CornerRadius(width / 2f))
-            }.padding(start = CodexSpacing.compact + 3.dp), color = colors.textSecondary)
+            modifier = Modifier.fillMaxWidth().background(colors.surfaceElevated, CodexShapes.card)
+                .padding(horizontal = 14.dp, vertical = 10.dp), color = colors.textSecondary)
         is MarkdownBlock.Callout -> MarkdownCallout(block, partial)
         is MarkdownBlock.ListItems -> Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
             block.entries.forEachIndexed { position, entry ->
                 Row(Modifier.fillMaxWidth().padding(start = (entry.indentation * 3).coerceAtMost(44).dp),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                     val marker = when (entry.checked) { true -> "☑"; false -> "☐"; null -> entry.marker }
-                    Text(marker, color = colors.textSecondary, style = CodexTypography.bodyChat)
+                    Text(marker, color = if (entry.checked == true) colors.statusOnline else colors.textSecondary,
+                        style = CodexTypography.bodyChat)
                     StyledText(entry.text, partial && position == block.entries.lastIndex, modifier = Modifier.weight(1f))
                 }
             }
@@ -179,36 +177,40 @@ internal fun StreamPulse(modifier: Modifier = Modifier, color: Color = CodexThem
 }
 
 @Composable
-private fun StyledText(
+internal fun StyledText(
     source: String,
     streaming: Boolean,
     modifier: Modifier = Modifier,
     style: TextStyle = CodexTypography.bodyChat,
     color: Color = CodexTheme.colors.textPrimary,
+    literal: Boolean = false,
+    conflicts: Set<String>? = null,
 ) {
     val colors = CodexTheme.colors
     val openFile = LocalMarkdownFileLink.current
-    val tokens = if (source.length <= 384) remember(source, streaming) { inlineMarkdown(source, streaming) }
+    val tokens = if (source.length <= 384) remember(source, streaming, literal) { inlineMarkdown(source, streaming, literal = literal) }
     else {
-        val parsed by produceState<Triple<String, Boolean, List<MarkdownInline>>?>(null, source, streaming) {
-            value = Triple(source, streaming, withContext(Dispatchers.Default) { inlineMarkdown(source, streaming) })
+        val parsed by produceState<Triple<String, Boolean, List<MarkdownInline>>?>(null, source, streaming, literal) {
+            value = Triple(source, streaming, withContext(Dispatchers.Default) { inlineMarkdown(source, streaming, literal = literal) })
         }
         parsed?.takeIf { it.first == source && it.second == streaming }?.third
     }
     var inspectedPath by remember { mutableStateOf<InspectedLocalPath?>(null) }
     val onInspect: (InspectedLocalPath) -> Unit = { inspectedPath = it }
-    val styled = remember(tokens, source, colors, openFile) {
-        if (tokens == null) AnnotatedString(source) else buildAnnotatedString { appendTokens(tokens, colors, openFile, onInspect) }
+    val styled = remember(tokens, source, colors, conflicts) {
+        if (tokens == null) AnnotatedString(source) else buildAnnotatedString {
+            appendTokens(tokens, colors, conflicts ?: pathConflicts(tokens.asSequence()), onInspect)
+        }
     }
     Text(styled, modifier = modifier, style = style, color = color)
     inspectedPath?.let { target ->
         LocalPathInspectDialog(
             target = target,
-            canOpen = target.fileToken != null && openFile?.available?.invoke(target.fileToken.path) == true,
+            canOpen = openFile?.available?.invoke(target.fileToken.path) == true,
             onOpen = {
                 val tok = target.fileToken
                 inspectedPath = null
-                if (tok != null) openFile?.open(tok)
+                openFile?.open(tok)
             },
             onDismiss = { inspectedPath = null },
         )
@@ -218,91 +220,37 @@ private fun StyledText(
 private data class InspectedLocalPath(
     val shortLabel: String,
     val fullPath: String,
-    val fileToken: MarkdownInline.FilePath? = null,
+    val fileToken: MarkdownInline.FilePath,
 )
-
-private val genericFileNames = setOf(
-    "index.js", "index.ts", "index.tsx", "index.jsx", "index.html",
-    "main.go", "main.kt", "main.java", "main.py", "main.rs", "main.c", "main.cpp",
-    "build.gradle", "build.gradle.kts", "settings.gradle", "package.json",
-    "readme.md", "skill.md", "mod.rs", "lib.rs", "__init__.py", "dockerfile",
-)
-
-private val localAbsolutePathPattern = Regex("""^/(?:Users|home|var|etc|opt|usr|tmp|mnt|srv|root)/.+""")
-
-internal fun looksLikeLongLocalPath(text: String): Boolean {
-    val trimmed = text.trim()
-    if (trimmed.length <= 26 || '\n' in trimmed) return false
-    val path = fileUriPath(trimmed) ?: trimmed
-    return (windowsDriveLinkPath.matches(path) || localAbsolutePathPattern.matches(path)) &&
-        path.count { it == '/' || it == '\\' } >= 2
-}
-
-internal fun compactLocalPathLabel(raw: String, line: Int? = null): String {
-    val trimmed = raw.trim().trimEnd('/', '\\')
-    if (trimmed.length <= 26) return trimmed
-    val normalized = trimmed.replace('\\', '/')
-    val segments = normalized.split('/').filter { it.isNotBlank() }
-    if (segments.size < 2) return trimmed
-    val last = segments.last()
-    val baseNoLine = last.substringBefore(':')
-    val label = if (baseNoLine.lowercase() in genericFileNames && segments.size >= 2) {
-        segments[segments.size - 2] + "/" + last
-    } else {
-        last
-    }
-    return if (line != null && !label.contains(':')) "$label:$line" else label
-}
 
 private fun AnnotatedString.Builder.appendTokens(
     tokens: List<MarkdownInline>,
     colors: CodexColors,
-    openFile: MarkdownFileLinks?,
+    conflicts: Set<String>,
     onInspect: (InspectedLocalPath) -> Unit,
 ) {
     for (token in tokens) when (token) {
         is MarkdownInline.Plain -> append(token.text)
         is MarkdownInline.Code -> {
-            if (looksLikeLongLocalPath(token.text)) {
-                val shortLabel = compactLocalPathLabel(token.text)
-                val chip = SpanStyle(
-                    background = colors.accentSoftBg,
-                    color = colors.accentPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                )
-                pushLink(LinkAnnotation.Clickable(token.text, TextLinkStyles(style = chip)) {
-                    onInspect(InspectedLocalPath(shortLabel, token.text.trim()))
-                })
-                append(" $shortLabel ")
-                pop()
-            } else {
-                pushStyle(SpanStyle(background = colors.surfaceElevated, fontFamily = FontFamily.Monospace))
-                append(token.text)
-                pop()
-            }
+            pushStyle(SpanStyle(background = colors.surfaceElevated, fontFamily = FontFamily.Monospace))
+            append(token.text)
+            pop()
         }
         is MarkdownInline.FilePath -> {
-            val isExplicitLabel = token.text.trim() != token.path.trim() && !looksLikeLongLocalPath(token.text)
-            val shortLabel = if (isExplicitLabel) token.text.trim() else compactLocalPathLabel(token.text, token.line)
-            val fullDisplay = if (token.line != null && !token.path.endsWith(":${token.line}")) "${token.path}:${token.line}" else token.path
-            val chip = SpanStyle(
-                background = colors.accentSoftBg,
-                color = colors.accentPrimary,
-                fontFamily = if (isExplicitLabel) FontFamily.SansSerif else FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-            )
+            val label = token.label(conflicts)
+            val chip = SpanStyle(background = colors.accentSoftBg, color = colors.accentPrimary,
+                fontWeight = FontWeight.Medium)
             pushLink(LinkAnnotation.Clickable(token.path, TextLinkStyles(style = chip)) {
-                onInspect(InspectedLocalPath(shortLabel, fullDisplay, token))
+                onInspect(InspectedLocalPath(label, token.path, token))
             })
-            append(" $shortLabel ")
+            append(" $label ")
             pop()
         }
         is MarkdownInline.Emphasis -> {
             pushStyle(SpanStyle(fontWeight = if (token.bold) FontWeight.Bold else null,
                 fontStyle = if (token.italic) FontStyle.Italic else null,
                 textDecoration = if (token.strike) TextDecoration.LineThrough else null))
-            appendTokens(token.content, colors, openFile, onInspect)
+            appendTokens(token.content, colors, conflicts, onInspect)
             pop()
         }
         is MarkdownInline.Link -> {
@@ -338,11 +286,23 @@ private fun LocalPathInspectDialog(
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(target.shortLabel, Modifier.weight(1f), style = CodexTypography.screenTitle, color = colors.textPrimary)
+                    Box(Modifier.size(38.dp).background(colors.accentSoftBg, CodexShapes.card),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Description, null, Modifier.size(21.dp), tint = colors.accentPrimary)
+                    }
+                    Column(Modifier.weight(1f).padding(start = CodexSpacing.small)) {
+                        val filename = target.fullPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                        Text(filename, style = CodexTypography.listTitle, color = colors.textPrimary,
+                            maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
+                        val line = target.fileToken.line
+                        val caption = if (line != null) "第 $line 行" else target.shortLabel.takeIf { it != filename }
+                        if (caption != null) Text(caption, style = CodexTypography.captionMeta, color = colors.textSecondary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭") }
                 }
                 Text("完整本机路径", style = CodexTypography.captionMeta, color = colors.textSecondary)
-                SelectionContainer {
+                SelectionContainer(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = CodexShapes.card,
@@ -352,7 +312,7 @@ private fun LocalPathInspectDialog(
                         Text(
                             target.fullPath,
                             modifier = Modifier.padding(CodexSpacing.compact),
-                            style = CodexTypography.codeBlock,
+                            style = CodexTypography.bodyDefault.copy(lineBreak = LineBreak.Paragraph),
                             color = colors.textPrimary,
                         )
                     }
@@ -361,15 +321,15 @@ private fun LocalPathInspectDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
                 ) {
-                    OutlinedButton(onClick = {
+                    OutlinedButton(modifier = Modifier.weight(1f), onClick = {
                         clipboard.setText(AnnotatedString(target.fullPath))
                         copied = true
                     }) {
-                        Text(if (copied) "已复制路径" else "复制路径")
+                        Text(if (copied) "已复制路径" else "复制路径", style = CodexTypography.tabLabel)
                     }
                     if (canOpen) {
-                        Button(onClick = onOpen) {
-                            Text("打开文件")
+                        Button(modifier = Modifier.weight(1f), onClick = onOpen) {
+                            Text("打开文件", style = CodexTypography.tabLabel)
                         }
                     }
                 }
@@ -384,37 +344,46 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
     val colors = CodexTheme.colors
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    val preferredWidths = remember(table) { table.header.indices.map { index ->
-        fun renderedLen(cell: String): Int = inlineMarkdown(cell).sumOf { tok ->
+    val rows = remember(table) { listOf(table.header) + table.rows }
+    val (conflicts, preferredWidths) = remember(table) {
+        val cells = rows.map { row -> row.map { inlineMarkdown(it) } }
+        val conflicts = pathConflicts(cells.asSequence().flatten().flatten())
+        fun renderedLen(cell: List<MarkdownInline>): Int = cell.sumOf { tok ->
             when (tok) {
                 is MarkdownInline.Plain -> tok.text.length
-                is MarkdownInline.Code -> if (looksLikeLongLocalPath(tok.text)) compactLocalPathLabel(tok.text).length + 2 else tok.text.length
-                is MarkdownInline.FilePath -> if (tok.text.trim() != tok.path.trim()) tok.text.trim().length + 2 else compactLocalPathLabel(tok.text, tok.line).length + 2
+                is MarkdownInline.Code -> tok.text.length
+                is MarkdownInline.FilePath -> tok.label(conflicts).length + 2
                 is MarkdownInline.Link -> tok.label.length
                 is MarkdownInline.Emphasis -> tok.content.size * 6
             }
         }
-        val largest = maxOf(renderedLen(table.header[index]), table.rows.maxOfOrNull { renderedLen(it[index]) } ?: 0)
-        (largest * 9 + 24).coerceIn(80, 260).dp
-    } }
+        conflicts to table.header.indices.map { index ->
+            val largest = cells.maxOf { renderedLen(it[index]) }
+            (largest * 9 + 24).coerceIn(80, 260).dp
+        }
+    }
     val available = maxWidth
     val widths = remember(preferredWidths, available) {
         fitTableColumns(preferredWidths, available)
     }
     var full by rememberSaveable { mutableStateOf(false) }
-    val rows = remember(table) { listOf(table.header) + table.rows }
     Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = colors.surfaceBase,
         border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle)) {
         Column {
             Row(Modifier.fillMaxWidth().padding(start = CodexSpacing.compact),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("表格 · ${table.rows.size} 行", Modifier.weight(1f),
+                Text(if (table.rows.size > 12) "预览 12 / ${table.rows.size} 行" else "表格 · ${table.rows.size} 行", Modifier.weight(1f),
                     style = CodexTypography.captionMeta, color = colors.textSecondary)
                 IconButton(onClick = { full = true }) { Icon(Icons.Rounded.Fullscreen, "全屏查看表格") }
             }
             Column(Modifier.horizontalScroll(rememberScrollState())) {
                 rows.take(13).forEachIndexed { index, row ->
-                    MarkdownTableRow(row, index, table, widths, streaming && index == rows.lastIndex)
+                    MarkdownTableRow(row, index, table, widths, conflicts, streaming && index == rows.lastIndex)
+                }
+            }
+            if (table.rows.size > 12) {
+                TextButton(onClick = { full = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("查看全部 ${table.rows.size} 行")
                 }
             }
         }
@@ -439,7 +408,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
                             val fullColumns = remember(preferredWidths, fullWidth) { fitTableColumns(preferredWidths, fullWidth) }
                             Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
                                 LazyColumn(Modifier.width(tableWidth(fullColumns))) {
-                                    itemsIndexed(rows) { index, row -> MarkdownTableRow(row, index, table, fullColumns, false) }
+                                    itemsIndexed(rows) { index, row -> MarkdownTableRow(row, index, table, fullColumns, conflicts, false) }
                                 }
                             }
                         }
@@ -466,6 +435,7 @@ private fun MarkdownTableRow(
     rowIndex: Int,
     table: MarkdownBlock.Table,
     widths: List<Dp>,
+    conflicts: Set<String>,
     streaming: Boolean,
 ) {
     val colors = CodexTheme.colors
@@ -473,7 +443,7 @@ private fun MarkdownTableRow(
     Row(Modifier.background(if (rowIndex == 0) colors.surfaceElevated else colors.surfaceBase).height(IntrinsicSize.Min)) {
         row.forEachIndexed { index, cell ->
             if (index > 0) Box(Modifier.width(CodexSpacing.hairline).fillMaxHeight().background(colors.borderSubtle))
-            StyledText(cell, streaming && index == row.lastIndex,
+            StyledText(cell, streaming && index == row.lastIndex, conflicts = conflicts,
                 modifier = Modifier.width(widths[index]).padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
                 style = CodexTypography.bodyDefault.copy(
                     fontWeight = if (rowIndex == 0) FontWeight.SemiBold else FontWeight.Normal,

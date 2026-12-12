@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import local.codex.remote.data.local.PromptTemplate
 import local.codex.remote.data.local.builtInPrompts
 import local.codex.remote.data.local.customPrompt
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -156,7 +157,7 @@ private fun TemplateChoice(template: PromptTemplate, onUse: (PromptTemplate) -> 
     Column(Modifier.fillMaxWidth().clickable { onUse(template) }.padding(CodexSpacing.compact),
         verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
         Text(template.title, style = CodexTypography.bodyDefault)
-        Text(template.prompt, style = CodexTypography.captionMeta, color = CodexTheme.colors.textSecondary,
+        Text(compactPreview(template.prompt), style = CodexTypography.captionMeta, color = CodexTheme.colors.textSecondary,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }

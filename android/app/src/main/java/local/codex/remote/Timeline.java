@@ -515,25 +515,50 @@ public final class Timeline {
             fetched.put(item.id, merged);
         }
         if (fetched.isEmpty()) return new Merge("", overlap, 0, changed);
-        String anchor = before;
-        if (anchor.isEmpty() && anchorToHistory) {
-            for (Item previous : items.values()) {
-                if (fetched.containsKey(previous.id) || !previous.nativeSeen) {
-                    anchor = previous.id;
-                    break;
+        // A partial page may contain the replies on either side of an unindexed phone
+        // message. Merge at shared IDs instead of moving the entire page ahead of it.
+        LinkedHashMap<String, Item> merged = new LinkedHashMap<>();
+        ArrayDeque<Item> pending = new ArrayDeque<>(fetched.values());
+        int shared = 0;
+        for (String id : fetched.keySet()) if (items.containsKey(id)) shared++;
+        boolean anchored = false;
+        for (Item item : items.values()) {
+            if (fetched.containsKey(item.id)) {
+                shared--;
+                anchored = true;
+                if (!merged.containsKey(item.id)) {
+                    while (!pending.isEmpty()) {
+                        Item next = pending.removeFirst();
+                        merged.put(next.id, next);
+                        if (next.id.equals(item.id)) break;
+                    }
+                }
+                continue;
+            }
+            if (shared == 0 && !pending.isEmpty()) {
+                // A new tail can arrive before any older phone message is indexed.
+                // In that case the first unindexed row may belong to a much older turn.
+                Item head = pending.peekFirst();
+                boolean livePage = !activeTurn.isEmpty() && activeTurn.equals(head.turn);
+                boolean insertHere = anchored || item.id.equals(before) ||
+                    (before.isEmpty() && anchorToHistory && (livePage
+                        ? item.turn.equals(activeTurn) && head.type.equals("userMessage")
+                        : !item.nativeSeen));
+                if (insertHere) {
+                    // Leave a phone prompt or steer ahead of new output from its turn.
+                    while (!pending.isEmpty()) {
+                        Item next = pending.peekFirst();
+                        if (before.isEmpty() && item.type.equals("userMessage") && !item.turn.isEmpty() &&
+                            item.turn.equals(next.turn) && !next.type.equals("userMessage")) break;
+                        pending.removeFirst();
+                        merged.put(next.id, next);
+                    }
+                    anchored = true;
                 }
             }
+            merged.put(item.id, item);
         }
-        LinkedHashMap<String, Item> merged = new LinkedHashMap<>();
-        boolean inserted = false;
-        for (Item item : items.values()) {
-            if (!inserted && (item.id.equals(anchor) || fetched.containsKey(item.id))) {
-                merged.putAll(fetched);
-                inserted = true;
-            }
-            if (!fetched.containsKey(item.id)) merged.put(item.id, item);
-        }
-        if (!inserted) merged.putAll(fetched);
+        for (Item next : pending) merged.put(next.id, next);
         items.clear();
         items.putAll(merged);
         changedOrder = true;
@@ -625,6 +650,7 @@ public final class Timeline {
         if (fetched.phase.isEmpty()) fetched.phase = current.phase;
         if (fetched.startedAtMs == 0) fetched.startedAtMs = current.startedAtMs;
         fetched.summarizedPart = current.summarizedPart;
+        retainUserText(fetched, current);
         inheritMedia(fetched, current);
         return fetched;
     }
@@ -686,6 +712,11 @@ public final class Timeline {
     public void sent(String userId, String turn, String body, List<MessageMedia> media, boolean startsTurn, String after) {
         Item existing = items.get(userId);
         if (existing != null) {
+            if (existing.type.equals("userMessage") && !body.isBlank() && existing.render().bodyText().isBlank()) {
+                if (existing.text.length() == 0) existing.put(body);
+                existing.body = body;
+                markItem(existing);
+            }
             if (existing.type.equals("userMessage") && !media.isEmpty()) {
                 existing.media = Collections.unmodifiableList(new ArrayList<>(media));
                 existing.body = body;
@@ -777,7 +808,8 @@ public final class Timeline {
             if (old != null) {
                 read.nativeSeen = old.nativeSeen;
                 if (read.phase.isEmpty()) read.phase = old.phase;
-                if (read.text.length() == 0) read.append(old.text.toString());
+                retainUserText(read, old);
+                if (read.text.length() == 0) read.put(old.text.toString());
                 inheritMedia(read, old);
             }
             markItem(read);
@@ -1066,6 +1098,18 @@ public final class Timeline {
         }
         row.body = String.join("\n", body);
         row.media = Collections.unmodifiableList(media);
+    }
+
+    private static void retainUserText(Item row, Item previous) {
+        if (!row.type.equals("userMessage") || !previous.type.equals("userMessage")) return;
+        // Acknowledgements and deferred history sometimes carry only the ID or media.
+        if (row.text.length() == 0 && previous.text.length() > 0) {
+            row.put(previous.text.toString());
+            row.bridgeAttachmentOffsets = previous.bridgeAttachmentOffsets;
+            row.body = previous.body;
+        } else if (row.body != null && row.body.isBlank() && !previous.render().bodyText().isBlank()) {
+            row.body = previous.render().bodyText();
+        }
     }
 
     private static void inheritMedia(Item row, Item previous) {

@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import local.codex.remote.ui.components.WorkspaceTab
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
@@ -212,14 +213,16 @@ private fun SearchRow(result: SearchMatch, query: String, project: String, showA
     val highlight = SpanStyle(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold, background = colors.accentSoftBg)
     val title = remember(result.title, query, highlight) {
         buildAnnotatedString {
-            append(result.title)
-            matchedSearchRanges(result.title, query).forEach { addStyle(highlight, it.first, it.last + 1) }
+            val visible = compactPreview(result.title, query)
+            append(visible)
+            matchedSearchRanges(visible, query).forEach { addStyle(highlight, it.first, it.last + 1) }
         }
     }
     val snippet = remember(result.snippet, query, highlight) {
         buildAnnotatedString {
-            append(result.snippet)
-            matchedSearchRanges(result.snippet, query).forEach { addStyle(highlight, it.first, it.last + 1) }
+            val visible = compactPreview(result.snippet, query)
+            append(visible)
+            matchedSearchRanges(visible, query).forEach { addStyle(highlight, it.first, it.last + 1) }
         }
     }
     Surface(onClick = onOpen, modifier = Modifier.fillMaxWidth(), color = colors.surfaceBase) {

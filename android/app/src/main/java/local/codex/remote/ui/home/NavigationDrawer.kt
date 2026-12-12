@@ -85,11 +85,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import local.codex.remote.R
+import local.codex.remote.RemoteLink
 import local.codex.remote.data.local.ThemeMode
 import local.codex.remote.data.model.HomeFilter
-import local.codex.remote.RemoteLink
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.ProjectUiState
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.pairing.DesktopProfileSummary
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
@@ -222,7 +223,7 @@ private fun DrawerContent(
             ) {
                 if (search.isNotEmpty()) {
                     items(matchingThreads, key = { "matching:" + it.id }) { thread ->
-                        DrawerNavRow(thread.title, Icons.Rounded.ChatBubbleOutline, selected = false) {
+                        DrawerNavRow(compactPreview(thread.title, search), Icons.Rounded.ChatBubbleOutline, selected = false) {
                             navigate { actions.onThread(thread.id) }
                         }
                     }

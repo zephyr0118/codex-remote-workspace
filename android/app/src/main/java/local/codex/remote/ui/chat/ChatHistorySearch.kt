@@ -34,17 +34,18 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.HistoryUiState
+import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
 import local.codex.remote.ui.theme.CodexSpacing
 import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
-import kotlin.coroutines.coroutineContext
 
 internal data class ChatSearchHit(val row: Timeline.RenderRow, val snippet: String, val match: IntRange)
 
@@ -57,7 +58,8 @@ internal suspend fun findChatHistory(rows: List<Timeline.RenderRow>, term: Strin
             "agentMessage" -> stripInternalDirectives(row.text())
             else -> continue
         }
-        val hit = text.searchHit(row, term)
+        val candidate = if (text.length <= 2048 && text.contains(term, ignoreCase = true)) compactPreview(text, term) else text
+        val hit = candidate.searchHit(row, term)
         if (hit != null) add(hit)
     }
 }

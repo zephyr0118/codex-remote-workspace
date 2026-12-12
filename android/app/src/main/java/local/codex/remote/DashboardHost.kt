@@ -841,7 +841,7 @@ internal class DashboardHost(
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
                                         ChatPaneTransition(activeChat) { opened ->
                                             if (opened != null) chatState.SaveableStateProvider(opened.key) {
-                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen, accountAction)
+                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen, accountAction, state.projects)
                                             }
                                             else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
@@ -851,7 +851,7 @@ internal class DashboardHost(
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
                                 if (opened != null) chatState.SaveableStateProvider(opened.key) {
-                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen, accountAction)
+                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen, accountAction, state.projects)
                                 }
                                 else homeState.SaveableStateProvider(homeScope) {
                                     HomeScreen(state, homeActions, computer = repository.peerName(),
@@ -941,6 +941,7 @@ internal class DashboardHost(
         appearance: AppearancePreferences,
         resultVisible: Boolean,
         onSwitchAccount: (() -> Unit)?,
+        projects: List<local.codex.remote.data.model.ProjectUiState>,
     ) {
         if (!currentChat(opened)) return
         val unread by repository.unreadResults.collectAsStateWithLifecycle()
@@ -967,6 +968,7 @@ internal class DashboardHost(
             showBack = showBack,
             dismissKeyboardAfterSend = appearance.dismissKeyboardAfterSend,
             projectId = projectId,
+            projectRoot = projects.firstOrNull { it.id == projectId }?.roots?.firstOrNull().orEmpty(),
             unreadTurn = unread.turns[threadId].takeIf { resultVisible && unread.profileId == opened.desktopProfile },
             onResultSeen = { turn ->
                 if (currentChat(opened) && navigation.chat.value?.viewModel === opened.viewModel && sheet.value == null &&

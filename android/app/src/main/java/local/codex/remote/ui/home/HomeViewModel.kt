@@ -3,39 +3,40 @@ package local.codex.remote.ui.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import local.codex.remote.DesktopSidebar
 import local.codex.remote.Json
 import local.codex.remote.Timeline
-import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.CachedThreadHistory
+import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.data.model.PendingRequestUiState
 import local.codex.remote.data.model.ProjectUiState
 import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.data.remote.ConnectionState
+import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.data.remote.JsonSnapshot
 import local.codex.remote.data.remote.RemoteRepository
-import local.codex.remote.data.remote.ControlEvent
-import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.data.remote.SynchronizationState
+import local.codex.remote.ui.components.compactPreview
 import org.json.JSONObject
 
 class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
@@ -454,4 +455,4 @@ private fun fromNative(thread: JSONObject, labels: Map<String, String>, archived
 
 
 private val previewWhitespace = Regex("\\s+")
-internal fun previewLine(value: String): String = value.take(1_000).trim().replace(previewWhitespace, " ").take(160)
+internal fun previewLine(value: String): String = compactPreview(value.take(1_000).trim()).replace(previewWhitespace, " ").take(160)
