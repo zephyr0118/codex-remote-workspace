@@ -31,7 +31,6 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --channel=3 --licenses >/dev/null 2>&1 || true
           sdkmanager --channel=3 'platforms;android-37.0' 'build-tools;37.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd --name ui-smoke --package 'system-images;android-35;google_apis;x86_64' --device pixel_6
           emulator -accel-check
       - name: 编译调试版及界面测试
         working-directory: android
@@ -40,10 +39,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          mkdir -p ui-smoke
-          emulator -avd ui-smoke -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader -accel on >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          # The CLI and emulator can resolve different default user directories on hosted images.
+          export HOME="$RUNNER_TEMP/android-smoke-home"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          unset ANDROID_SDK_HOME ANDROID_EMULATOR_HOME
+          mkdir -p ui-smoke "$ANDROID_AVD_HOME"
+          printf 'no\n' | avdmanager create avd --name ui-smoke --package 'system-images;android-35;google_apis;x86_64' --device pixel_6 --path "$ANDROID_AVD_HOME/ui-smoke.avd"
+          emulator -list-avds | grep -Fx 'ui-smoke'
+          emulator -avd ui-smoke -port 5554 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader -accel on >"$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
+          export ANDROID_SERIAL=emulator-5554
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
           for i in {1..100}; do
             kill -0 "$emulator_pid" || { tail -n 30 "$RUNNER_TEMP/emulator.log"; exit 1; }
