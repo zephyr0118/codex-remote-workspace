@@ -32,9 +32,25 @@ jobs:
           yes | sdkmanager --channel=3 --licenses >/dev/null 2>&1 || true
           sdkmanager --channel=3 'platforms;android-37.0' 'build-tools;37.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
           emulator -accel-check
+      - name: 缓存 Gradle 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
       - name: 编译调试版及界面测试
         working-directory: android
-        run: bash ./gradlew --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if bash ./gradlew --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest; then
+              exit 0
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep "$((attempt*10))"
+          done
       - name: 在未配对设备上检查首页、导航及更新入口
         shell: bash
         run: |
