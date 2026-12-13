@@ -1,5 +1,6 @@
 package local.codex.remote
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -34,7 +35,7 @@ private data class NoticePreferences(val hideDetails: Boolean, val shortcuts: Bo
 
 internal fun approvalShortcutAllowed(enabled: Boolean, kind: PendingRequestKind, decision: String): Boolean =
     enabled && kind != PendingRequestKind.QUESTION && (decision == "decline" ||
-        decision == "accept" && (kind == PendingRequestKind.FILE_CHANGES || kind == PendingRequestKind.COMMAND))
+        decision == "accept" && kind == PendingRequestKind.FILE_CHANGES)
 
 internal fun approvalStillValid(
     target: AlertTarget,
@@ -163,7 +164,8 @@ internal class WorkspaceAlerts(
                     .setAction(noticeAction).setData(android.net.Uri.parse("codex-remote-notification://decision/$nonce"))
                     .putExtra("ticket", nonce)
                 val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE)
-                builder.addAction(0, label, pending)
+                builder.addAction(NotificationCompat.Action.Builder(0, label, pending)
+                    .setAuthenticationRequired(true).build())
             }
         }
         publishNotice(approvalTag(target), builder.build())
@@ -224,6 +226,12 @@ class NotificationActionReceiver : BroadcastReceiver() {
             !sync.ready || !approvalStillValid(target, ticket.decision, repository.connection.value.profileId,
                 sync.epoch, pendingRequests)) return
         val manager = context.getSystemService(NotificationManager::class.java)
+        // On Android 8–11 authenticationRequired is ignored by the OS. Also
+        // check on receipt so a locked device never sends an approval decision.
+        if (context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false) {
+            showReviewNotice(context, manager, target, "请解锁后打开会话处理审批", "尚未向电脑提交操作。")
+            return
+        }
         val pending = goAsync()
         val scope = CoroutineScope(Dispatchers.Main.immediate)
         scope.launch {
@@ -232,12 +240,18 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 manager?.cancel(approvalTag(target), 0)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
-                val notice: Notification = NotificationCompat.Builder(context, approvalsChannel)
-                    .setSmallIcon(android.R.drawable.stat_notify_error).setContentTitle("请在原会话核对审批")
-                    .setContentText("未收到电脑确认。").setContentIntent(openActivity(context, target))
-                    .setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true).build()
-                manager?.notify(approvalTag(target), 0, notice)
+                showReviewNotice(context, manager, target, "请在原会话核对审批", "未收到电脑确认。")
             } finally { pending.finish() }
         }
+    }
+
+    private fun showReviewNotice(context: Context, manager: NotificationManager?, target: AlertTarget,
+        title: String, details: String) {
+        val notice = NotificationCompat.Builder(context, approvalsChannel)
+            .setSmallIcon(android.R.drawable.stat_notify_error).setContentTitle(title)
+            .setContentText(details).setContentIntent(openActivity(context, target))
+            .setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true).build()
+        try { manager?.notify(approvalTag(target), 0, notice) }
+        catch (_: SecurityException) { /* Notification access may have changed since the original alert. */ }
     }
 }

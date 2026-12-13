@@ -21,7 +21,7 @@ class CodexThemeTest {
         assertEquals(
             listOf(
                 0x0D0F13, 0x14171F, 0x1C202B, 0x242938, 0x262C3A, 0x384054, 0xF3F5F9, 0xA6AEBF,
-                0x6B7385, 0x7CA7FF, 0x192642, 0x34D399, 0x60A5FA, 0xFBBF24, 0x2B2212, 0xF87171,
+                0x8F99AE, 0x7CA7FF, 0x192642, 0x34D399, 0x60A5FA, 0xFBBF24, 0x2B2212, 0xF87171,
                 0x2E1619, 0x0B0D11, 0x141820, 0x122B1E, 0x6EE7B7, 0x2F1519, 0xFCA5A5,
             ),
             rgb(ObsidianDark),
@@ -29,7 +29,7 @@ class CodexThemeTest {
         assertEquals(
             listOf(
                 0xF6F8FA, 0xFFFFFF, 0xEFF3F7, 0xE4EAF2, 0xE1E6ED, 0xBDC8D6, 0x162337, 0x526176,
-                0x627187, 0x2956C9, 0xE8EFFF, 0x087455, 0x165FBE, 0x914809, 0xFFF2D9, 0xC33442,
+                0x56647A, 0x2956C9, 0xE8EFFF, 0x087455, 0x165FBE, 0x914809, 0xFFF2D9, 0xC33442,
                 0xFFEAEC, 0xF5F7FA, 0xEBF0F6, 0xE2F7EF, 0x086443, 0xFFEAEC, 0x992738,
             ),
             rgb(WarmAlabaster),
@@ -101,6 +101,13 @@ class CodexThemeTest {
             for (choice in local.codex.remote.data.local.AccentMode.entries) {
                 val palette = base.withAccent(choice, dark)
                 assertTrue(contrast(palette.accentPrimary, palette.surfaceBase) >= 4.5f)
+                listOf(
+                    palette.bgCanvas, palette.surfaceBase, palette.surfaceElevated,
+                    palette.surfaceHover, palette.accentSoftBg,
+                ).forEach { background ->
+                    val ratio = contrast(palette.textTertiary, background)
+                    assertTrue("Metadata on $background ($choice): $ratio", ratio >= 4.5f)
+                }
             }
         }
     }

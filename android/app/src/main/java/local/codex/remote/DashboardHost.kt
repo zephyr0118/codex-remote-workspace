@@ -69,6 +69,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.AppearancePreferences
 import local.codex.remote.data.local.ThemeMode
+import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.ThreadUiState
@@ -261,13 +262,20 @@ internal class DashboardHost(
         accounts.refresh()
     }
 
+    private fun preparePeerChange(): String? {
+        if (navigation.hasActiveTransfer()) return "正在发送消息或处理附件，请稍后再试。"
+        if (startThreadJob?.isActive == true) return "正在新建会话，请稍后再试。"
+        flush()
+        return null
+    }
+
     private fun requestAccountSwitch(account: DesktopAccount, expected: String?) {
         val opened = navigation.chat.value?.takeIf(::currentChat)
         if (opened?.viewModel?.hasPendingAttachments() == true) {
             notify("请先处理当前会话的发送或附件任务。")
             return
         }
-        flush()
+        preparePeerChange()?.let { notify(it); return }
         accounts.switchTo(account, AccountContinuation(opened?.viewModel?.threadId.orEmpty(),
             Json.string(opened?.record, "projectId").ifEmpty { home.uiState.value.selectedProject }), expected)
     }
@@ -330,9 +338,11 @@ internal class DashboardHost(
 
     private fun applyPairing(config: ConnectionConfig): String {
         val previous = workspace.pairing()
+        val changed = previous == null || !previous.samePairing(config)
+        if (changed) preparePeerChange()?.let { return it }
         return try {
             workspace.applyPairing(config)
-            if (previous == null || !previous.samePairing(config)) {
+            if (changed) {
                 resetPairingContext()
                 bindAccounts()
             }
@@ -351,6 +361,7 @@ internal class DashboardHost(
             pairing.value = workspace.pairing().toValues()
             return
         }
+        preparePeerChange()?.let { notify(it); return }
         try {
             workspace.activatePairing(id)
             resetPairingContext()
@@ -464,7 +475,8 @@ internal class DashboardHost(
     }
 
     private fun reconnect() {
-        if (workspace.pairing() == null) showPairing() else workspace.refresh()
+        if (workspace.pairing() == null) showPairing()
+        else if (!workspace.refresh()) notify("正在连接或同步，请稍候。")
     }
 
     private fun ensureReady(message: String): Boolean {
@@ -640,7 +652,7 @@ internal class DashboardHost(
         onProjectFilter = { home.selectProject(it, home.uiState.value.filter) },
         onRefresh = {
             if (home.uiState.value.filter == HomeFilter.ARCHIVED) home.loadArchive()
-            else workspace.refresh()
+            else reconnect()
         },
         onThread = { showThread(it) },
         onPin = { id, pinned -> home.setThreadPinned(id, pinned) },
@@ -675,7 +687,8 @@ internal class DashboardHost(
         onSave = {
             pairingError.value = applyPairing(ConnectionConfig(it.endpoint, it.token, it.key, it.lanMode, it.fallback, it.name).withIdentity(it.id))
         },
-        onUnpair = {
+        onUnpair = unpair@{
+            preparePeerChange()?.let { pairingError.value = it; return@unpair }
             try {
                 workspace.forgetPairing()
                 resetPairingContext()
@@ -1026,6 +1039,9 @@ internal class WorkspaceNavigation : ViewModel() {
     private data class SavedSession(val store: ViewModelStore, val model: ChatViewModel)
     private val sessions = LinkedHashMap<SessionKey, SavedSession>(16, .75f, true)
 
+    // Sessions can still be uploading after the user returns to the drawer.
+    fun hasActiveTransfer() = blocksPeerChange(sessions.values.asSequence().map { it.model.uiState.value.composer })
+
     fun advance() { revision++ }
 
     fun openChat(record: JSONObject, factory: ViewModelProvider.Factory, desktopProfile: String, generation: Long,
@@ -1064,6 +1080,9 @@ internal class WorkspaceNavigation : ViewModel() {
 
     override fun onCleared() { clearPeer() }
 }
+
+internal fun blocksPeerChange(composers: Sequence<ComposerUiState>): Boolean =
+    composers.any { it.preparing || it.sending || it.upload != null }
 
 internal fun ownsSavedDesktopState(savedProfile: String?, activeProfile: String?): Boolean =
     !savedProfile.isNullOrEmpty() && savedProfile == activeProfile

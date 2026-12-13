@@ -7,6 +7,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NotificationApprovalTest {
+    @Test fun acceptOnlyFileChangesAndNeverAnswerQuestionsFromANotification() {
+        for (kind in PendingRequestKind.values()) {
+            assertFalse(approvalShortcutAllowed(false, kind, "accept"))
+            assertFalse(approvalShortcutAllowed(false, kind, "decline"))
+            assertFalse(approvalShortcutAllowed(true, kind, "acceptForSession"))
+            assertFalse(approvalShortcutAllowed(true, kind, "cancel"))
+            if (kind == PendingRequestKind.FILE_CHANGES) assertTrue(approvalShortcutAllowed(true, kind, "accept"))
+            else assertFalse(approvalShortcutAllowed(true, kind, "accept"))
+            if (kind == PendingRequestKind.QUESTION) assertFalse(approvalShortcutAllowed(true, kind, "decline"))
+            else assertTrue(approvalShortcutAllowed(true, kind, "decline"))
+        }
+    }
+
     @Test fun decisionsRequireTheCurrentProfileEpochRequestAndThread() {
         val target = AlertTarget("my-pc", "live-epoch", "chat-one", "approval-id")
         val command = PendingRequestUiState("approval-id", "chat-one", PendingRequestKind.COMMAND,

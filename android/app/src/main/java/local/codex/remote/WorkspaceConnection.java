@@ -71,8 +71,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private int catalogGeneration;
     private int connectGeneration;
     private int sidebarGeneration;
-    private boolean ready;
-    private boolean syncing;
+    private SyncPhase syncPhase = SyncPhase.IDLE;
     private final Runnable checkSession = this::checkDesktopSession;
     private boolean syncOverflow;
     private int syncLiveBytes;
@@ -165,12 +164,36 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         saveSidebarCache();
     }
 
-    void refresh() {
-        if (ready()) {
-            catalogsLoaded = false;
-            refreshHome();
-            refreshPending();
-        } else if (link.state() != RemoteLink.State.ONLINE) repository.reconnect();
+    enum RefreshAction { RECONNECT, SYNCHRONIZE, RELOAD, WAIT }
+
+    enum SyncPhase {
+        IDLE, RUNNING, RETRY_WAIT, READY;
+
+        boolean buffersEvents() { return this == RUNNING || this == RETRY_WAIT; }
+
+        RefreshAction refreshAction(RemoteLink.State state) {
+            if (state == RemoteLink.State.CONNECTING) return RefreshAction.WAIT;
+            if (state != RemoteLink.State.ONLINE) return RefreshAction.RECONNECT;
+            return switch (this) {
+                case RUNNING -> RefreshAction.WAIT;
+                case IDLE, RETRY_WAIT -> RefreshAction.SYNCHRONIZE;
+                case READY -> RefreshAction.RELOAD;
+            };
+        }
+    }
+
+    boolean refresh() {
+        switch (syncPhase.refreshAction(link.state())) {
+            case WAIT -> { return false; }
+            case RECONNECT -> repository.reconnect();
+            case SYNCHRONIZE -> establish();
+            case RELOAD -> {
+                catalogsLoaded = false;
+                refreshHome();
+                refreshPending();
+            }
+        }
+        return true;
     }
 
     private ConnectionConfig.VaultReading vault;
@@ -233,8 +256,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         methods.clear();
         readFeatures(null);
         catalogsLoaded = false;
-        ready = false;
-        syncing = false;
+        syncPhase = SyncPhase.IDLE;
         connectGeneration++;
         homeError = "";
         sidebarError = "";
@@ -291,9 +313,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     @Override public void onState(RemoteLink.State state, String detail) {
         if (state != RemoteLink.State.ONLINE) {
             connectGeneration++;
-            ready = false;
+            syncPhase = SyncPhase.IDLE;
             repository.publishSynchronization(epoch, lastSequence, false);
-            syncing = false;
             duringSync.clear();
             loadingThreads = false;
             loadingSidebar = false;
@@ -309,8 +330,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
 
     private void establish() {
         int connection = ++connectGeneration;
-        syncing = true;
-        ready = false;
+        syncPhase = SyncPhase.RUNNING;
         repository.publishSynchronization(epoch, lastSequence, false);
         sidebarVerified = false;
         loadingSidebar = false;
@@ -321,12 +341,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         link.call("remote/status", Json.of(), (result, failure) -> {
             if (connection != connectGeneration) return;
             if (failure != null) {
-                syncing = false;
-                homeError = failure;
-                    queueHome();
-                main.postDelayed(() -> {
-                    if (connection == connectGeneration && link.state() == RemoteLink.State.ONLINE) establish();
-                }, 3_000);
+                retrySynchronization(connection, failure);
                 return;
             }
             finishEstablish(connection, result);
@@ -334,7 +349,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     @Override public void onSessionInvalidated() {
-        if (!syncing && link.state() == RemoteLink.State.ONLINE) establish();
+        if (!syncPhase.buffersEvents() && link.state() == RemoteLink.State.ONLINE) establish();
     }
 
     private void finishEstablish(int connection, JSONObject result) {
@@ -496,6 +511,9 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     private void retrySynchronization(int connection, String detail) {
+        // Keep live events out of the confirmed cursor until replay succeeds. A manual retry
+        // starts a fresh generation, so the delayed callback below becomes a no-op.
+        syncPhase = SyncPhase.RETRY_WAIT;
         homeError = detail;
         queueHome();
         main.postDelayed(() -> {
@@ -506,9 +524,8 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private void completeSynchronization(List<JSONObject> batch) {
         duringSync.clear();
         syncLiveBytes = 0;
-        syncing = false;
         for (JSONObject event : batch) handleEvent(event);
-        ready = true;
+        syncPhase = SyncPhase.READY;
         repository.publishSynchronization(epoch, lastSequence, true);
         homeError = "";
         refreshHome();
@@ -516,7 +533,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     }
 
     @Override public void onEvent(JSONObject event) {
-        if (syncing) {
+        if (syncPhase.buffersEvents()) {
             if (!syncOverflow && duringSync.size() < MAX_EVENTS_DURING_SYNC) {
                 int bytes = event.toString().length() * 2;
                 if (bytes <= MAX_LIVE_SYNC_BYTES - syncLiveBytes) {
@@ -531,7 +548,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         String incoming = Json.string(event, "epoch");
         long seq = event.optLong("seq");
         boolean changedEpoch = !incoming.isEmpty() && !epoch.isEmpty() && !incoming.equals(epoch);
-        boolean gap = ready && seq > lastSequence + 1;
+        boolean gap = ready() && seq > lastSequence + 1;
         if (changedEpoch || gap) {
             establish();
             onEvent(event);
@@ -626,7 +643,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         return !current.isEmpty() && (!epoch.equals(current) || !java.util.Objects.equals(scope, scopeFromStatus(status)));
     }
 
-    boolean ready() { return ready && link.state() == RemoteLink.State.ONLINE; }
+    boolean ready() { return syncPhase == SyncPhase.READY && link.state() == RemoteLink.State.ONLINE; }
     boolean supports(String method) { return methods.contains(method); }
     EncryptedCache cache() { return encryptedCache; }
     boolean isArchived(String thread) { return archive.containsKey(thread); }

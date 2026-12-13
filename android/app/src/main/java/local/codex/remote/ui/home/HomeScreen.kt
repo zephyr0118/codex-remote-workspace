@@ -47,9 +47,12 @@ import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
@@ -65,6 +68,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -194,7 +198,8 @@ fun HomeScreen(
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
             savedLists.SaveableStateProvider(listKey) {
-                val listState = rememberLazyListState()
+                // A new search starts at its first match, not the previous query's scroll offset.
+                val listState = key(state.query.trim()) { rememberLazyListState() }
                 LazyColumn(
                     Modifier.fillMaxSize(),
                     state = listState,
@@ -277,8 +282,20 @@ private fun HostSwitcherStrip(
     onAddComputer: () -> Unit,
 ) {
     val colors = CodexTheme.colors
+    val activeIndex = profiles.indexOfFirst { it.id == activeProfileId }
+    val hostList = rememberLazyListState()
+    LaunchedEffect(activeProfileId, activeIndex) {
+        if (activeIndex < 0) return@LaunchedEffect
+        val layout = hostList.layoutInfo
+        val visible = layout.visibleItemsInfo.firstOrNull { it.index == activeIndex }
+        if (visible == null || visible.offset < 0 ||
+            visible.offset + visible.size > layout.viewportEndOffset - layout.afterContentPadding) {
+            hostList.scrollToItem(activeIndex)
+        }
+    }
     LazyRow(
         Modifier.fillMaxWidth().padding(bottom = CodexSpacing.grid),
+        state = hostList,
         contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal),
         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
     ) {
@@ -287,8 +304,9 @@ private fun HostSwitcherStrip(
             FilterChip(
                 selected = selected,
                 onClick = { onSelectProfile(profile.id) },
+                modifier = Modifier.widthIn(max = 184.dp),
                 leadingIcon = { Icon(Icons.Rounded.Computer, null, Modifier.size(16.dp)) },
-                label = { Text(profile.name.ifBlank { "电脑" }, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                label = { Text(profile.name.ifBlank { "电脑" }, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) },
                 shape = CodexShapes.pill,
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = colors.surfaceElevated,
@@ -342,7 +360,10 @@ private fun HomeTopBar(
     }
     val badge = connectionBadge(state)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val showAccountName = maxWidth >= 390.dp && LocalDensity.current.fontScale <= 1.1f
+        val fontScale = LocalDensity.current.fontScale
+        val showAccountName = maxWidth >= 390.dp && fontScale <= 1.1f
+        val inspector = project?.takeIf { state.supportsAction("remote/project/files") }
+        val compact = needsCompactHomeBar(maxWidth.value, fontScale)
         Row(
             Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
             verticalAlignment = Alignment.CenterVertically,
@@ -361,7 +382,8 @@ private fun HomeTopBar(
             ) {
                 Text(
                     title, Modifier.semantics { heading() },
-                    color = colors.textPrimary, style = CodexTypography.displayTitle,
+                    color = colors.textPrimary,
+                    style = if (compact && fontScale > 1.2f) CodexTypography.screenTitle else CodexTypography.displayTitle,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 if (!unpaired) Row(
@@ -373,20 +395,41 @@ private fun HomeTopBar(
                         color = colors.textSecondary, style = CodexTypography.captionMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (onSwitchAccount != null) {
-                Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp, max = 104.dp).clip(CodexShapes.card)
-                    .clickable(onClick = onSwitchAccount, role = Role.Button).padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                    Icon(Icons.Rounded.AccountCircle, "切换 Codex 账号", Modifier.size(22.dp), tint = colors.textSecondary)
-                    if (accountLabel.isNotBlank() && project == null && showAccountName) {
-                        Text(accountLabel, Modifier.padding(start = 4.dp), color = colors.textSecondary, style = CodexTypography.captionMeta,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (compact && onSwitchAccount != null && inspector != null) {
+                Box {
+                    var expanded by remember(inspector.id) { mutableStateOf(false) }
+                    IconButton(onClick = { expanded = true }) {
+                        Icon(Icons.Rounded.MoreVert, "更多项目操作", Modifier.size(22.dp), tint = colors.textPrimary)
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        DropdownMenuItem(
+                            text = { Text("代码与 Git") },
+                            leadingIcon = { Icon(Icons.Rounded.Code, null) },
+                            onClick = { expanded = false; actions.onInspector(inspector.id) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("切换 Codex 账号") },
+                            leadingIcon = { Icon(Icons.Rounded.AccountCircle, null) },
+                            onClick = { expanded = false; onSwitchAccount() },
+                        )
                     }
                 }
-            }
-            if (project != null && state.supportsAction("remote/project/files")) {
-                IconButton(onClick = { actions.onInspector(project.id) }) {
-                    Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
+            } else {
+                if (onSwitchAccount != null) {
+                    Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp, max = 104.dp).clip(CodexShapes.card)
+                        .clickable(onClick = onSwitchAccount, role = Role.Button).padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                        Icon(Icons.Rounded.AccountCircle, "切换 Codex 账号", Modifier.size(22.dp), tint = colors.textSecondary)
+                        if (accountLabel.isNotBlank() && project == null && showAccountName) {
+                            Text(accountLabel, Modifier.padding(start = 4.dp), color = colors.textSecondary, style = CodexTypography.captionMeta,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (inspector != null) {
+                    IconButton(onClick = { actions.onInspector(inspector.id) }) {
+                        Icon(Icons.Rounded.Code, "代码与 Git", Modifier.size(22.dp), tint = colors.textPrimary)
+                    }
                 }
             }
             if (!unpaired) IconButton(onClick = actions.onSearch) {

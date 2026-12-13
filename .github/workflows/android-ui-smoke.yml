@@ -1,0 +1,79 @@
+name: Android 离线界面冒烟测试
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  navigation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: 准备仅供本次测试使用的模拟器
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm || { echo '::error::当前运行器不支持 KVM'; exit 1; }
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          yes | sdkmanager --channel=3 --licenses >/dev/null 2>&1 || true
+          sdkmanager --channel=3 'platforms;android-37.0' 'build-tools;37.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --name ui-smoke --package 'system-images;android-35;google_apis;x86_64' --device pixel_6
+          emulator -accel-check
+      - name: 编译调试版及界面测试
+        working-directory: android
+        run: bash ./gradlew --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: 在未配对设备上检查首页、导航及更新入口
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          mkdir -p ui-smoke
+          emulator -avd ui-smoke -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader -accel on >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          for i in {1..100}; do
+            kill -0 "$emulator_pid" || { tail -n 30 "$RUNNER_TEMP/emulator.log"; exit 1; }
+            if [[ "$(timeout 5s adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
+              break
+            fi
+            sleep 3
+          done
+          test "$(timeout 5s adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell wm dismiss-keyguard
+          adb install -t android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          # Never supply pairing data, real-desktop arguments, or run the local desktop preview.
+          timeout 150s adb shell am instrument -w \
+            -e class 'local.codex.remote.WorkspaceUiTest#mainActivityShowsWorkspaceNavigation' \
+            local.codex.remote.debug.test/androidx.test.runner.AndroidJUnitRunner \
+            | tr -d '\r' | tee ui-smoke/navigation.txt
+          grep -Fx 'OK (1 test)' ui-smoke/navigation.txt
+          for theme in no yes; do
+            adb shell cmd uimode night "$theme"
+            adb shell am force-stop local.codex.remote.debug
+            adb shell am start -W -n local.codex.remote.debug/local.codex.remote.MainActivity
+            sleep 3
+            adb exec-out screencap -p > "ui-smoke/home-night-$theme.png"
+            test -s "ui-smoke/home-night-$theme.png"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-ui-smoke
+          path: ui-smoke/
+          retention-days: 3
+          if-no-files-found: warn

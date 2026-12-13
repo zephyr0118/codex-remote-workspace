@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,6 +26,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,7 +42,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -355,17 +361,14 @@ internal fun AppUpdateBanner(relayEndpoint: String?) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(Icons.Rounded.SystemUpdate, null, Modifier.size(18.dp), tint = colors.accentPrimary)
-            Text(
-                "发现新版本 ${info.version}",
-                Modifier.weight(1f),
-                style = CodexTypography.captionMeta,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            TextButton(onClick = { showSheet = true }) { Text("查看更新") }
-            IconButton(onClick = { dismissed = true }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Rounded.Close, "忽略", Modifier.size(16.dp), tint = colors.textSecondary)
+            TextButton(
+                onClick = { showSheet = true },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text("发现新版本 ${info.version} · 查看更新", color = colors.textPrimary)
+            }
+            IconButton(onClick = { dismissed = true }, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Close, "关闭更新提示", Modifier.size(20.dp), tint = colors.textSecondary)
             }
         }
     }
@@ -375,87 +378,134 @@ internal fun AppUpdateBanner(relayEndpoint: String?) {
     }
 }
 
+internal fun stackUpdateActions(contentWidthDp: Float, fontScale: Float): Boolean =
+    contentWidthDp < 324f || fontScale > 1.15f
+
+internal fun updateFailureMessage(error: Throwable): String = when (error) {
+    is java.net.SocketTimeoutException -> "下载超时，请重试或切换网络。"
+    is java.net.UnknownHostException, is java.net.ConnectException -> "无法连接下载服务，请检查网络后重试。"
+    is java.io.IOException -> "未能保存完整安装包，请检查网络和剩余空间后重试。"
+    is IllegalStateException -> error.message?.takeIf { it.startsWith("安装包") || it.startsWith("签名证书") ||
+        it.startsWith("下载的安装包") || it.startsWith("下载失败（HTTP") }
+        ?: "无法完成下载和校验，请稍后重试。"
+    else -> "无法完成下载和校验，请稍后重试。"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AppUpdateSheet(info: AppUpdateInfo, onDismiss: () -> Unit) {
     val colors = CodexTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var downloading by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(0f) }
-    var statusError by remember { mutableStateOf("") }
+    var downloading by remember(info.version) { mutableStateOf(false) }
+    var progress by remember(info.version) { mutableStateOf(0f) }
+    var statusError by remember(info.version) { mutableStateOf("") }
+
+    val openBrowser: () -> Unit = {
+        val browserUrl = info.fallbackUrl.ifBlank { info.downloadUrl }
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
+        }.onFailure { statusError = "无法打开浏览器，请使用“校验并安装”。" }
+    }
+    val installUpdate: () -> Unit = {
+        if (!downloading) {
+            downloading = true
+            progress = 0f
+            statusError = ""
+            scope.launch {
+                val res = downloadAndVerifyApk(context, info) { progress = it }
+                downloading = false
+                res.onSuccess { apkFile ->
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.session-export",
+                            apkFile,
+                        )
+                        val install = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(install)
+                    }.onSuccess { onDismiss() }.onFailure {
+                        statusError = "无法打开系统安装器，请检查安装权限或使用浏览器下载。"
+                    }
+                }.onFailure { statusError = updateFailureMessage(it) }
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = { if (!downloading) onDismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { !downloading || it != SheetValue.Hidden },
+        ),
+        shape = CodexShapes.sheet,
         containerColor = colors.surfaceBase,
+        contentColor = colors.textPrimary,
     ) {
+        // One scroll owner keeps the retry and install actions reachable in landscape and at 200% text.
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.small),
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
         ) {
-            Text("新版本 ${info.version}（当前 v${BuildConfig.VERSION_NAME}）",
-                style = CodexTypography.screenTitle, color = colors.textPrimary)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("更新到 ${info.version}", Modifier.weight(1f).semantics { heading() },
+                    style = CodexTypography.screenTitle, color = colors.textPrimary)
+                IconButton(onClick = onDismiss, enabled = !downloading, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.Close, "关闭更新", Modifier.size(20.dp))
+                }
+            }
+            Text("当前版本 v${BuildConfig.VERSION_NAME}", style = CodexTypography.captionMeta,
+                color = colors.textSecondary)
             Text(
                 remember(info.notes) { updateSummary(info.notes) }.ifBlank { "下载后会自动校验安装包和签名证书。" },
                 style = CodexTypography.bodyDefault,
                 color = colors.textSecondary,
-                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
             )
             if (downloading) {
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Text("正在下载并校验安装包… ${(progress * 100).toInt()}%",
-                    style = CodexTypography.captionMeta, color = colors.textSecondary)
+                if (progress > 0f && progress < 1f) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Text(
+                    when {
+                        progress >= 1f -> "正在校验安装包和签名…"
+                        progress > 0f -> "正在下载… ${(progress * 100).toInt()}%"
+                        else -> "正在下载安装包…"
+                    },
+                    style = CodexTypography.captionMeta, color = colors.textSecondary,
+                )
             }
             if (statusError.isNotEmpty()) {
-                Text(statusError, style = CodexTypography.captionMeta, color = colors.diffDelText)
+                Text(statusError, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = CodexTypography.bodyDefault, color = colors.diffDelText)
             }
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = CodexSpacing.large),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small),
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        val browserUrl = info.fallbackUrl.ifBlank { info.downloadUrl }
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
-                        }.onFailure { statusError = "无法打开浏览器，请使用右侧的校验并安装。" }
-                    },
-                    enabled = !downloading,
-                    modifier = Modifier.weight(1f),
-                ) { Text("浏览器下载") }
-                Button(
-                    onClick = {
-                        downloading = true
-                        progress = 0f
-                        statusError = ""
-                        scope.launch {
-                            val res = downloadAndVerifyApk(context, info) { p -> progress = p }
-                            downloading = false
-                            res.onSuccess { apkFile ->
-                                runCatching {
-                                    val uri = FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.session-export",
-                                        apkFile,
-                                    )
-                                    val install = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(uri, "application/vnd.android.package-archive")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                    context.startActivity(install)
-                                    onDismiss()
-                                }.onFailure {
-                                    statusError = "无法拉起系统安装器，请点左侧浏览器下载。"
-                                }
-                            }.onFailure { err ->
-                                statusError = err.message ?: "下载或校验失败。"
-                            }
-                        }
-                    },
-                    enabled = !downloading,
-                    modifier = Modifier.weight(1f),
-                ) { Text("校验并安装") }
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = CodexSpacing.large)) {
+                val install: @Composable (Modifier) -> Unit = { modifier ->
+                    Button(onClick = installUpdate, enabled = !downloading,
+                        modifier = modifier.heightIn(min = 48.dp)) {
+                        Text(if (statusError.isNotEmpty()) "重试校验并安装" else "校验并安装")
+                    }
+                }
+                val browser: @Composable (Modifier) -> Unit = { modifier ->
+                    OutlinedButton(onClick = openBrowser, enabled = !downloading,
+                        modifier = modifier.heightIn(min = 48.dp)) { Text("浏览器下载") }
+                }
+                if (stackUpdateActions(maxWidth.value, LocalDensity.current.fontScale)) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                        install(Modifier.fillMaxWidth())
+                        browser(Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                        browser(Modifier.weight(1f))
+                        install(Modifier.weight(1f))
+                    }
+                }
             }
         }
     }

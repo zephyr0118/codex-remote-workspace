@@ -28,6 +28,15 @@ import local.codex.remote.data.model.HomeUiState
 import local.codex.remote.ui.theme.CodexTheme
 import java.net.URI
 
+// The full project toolbar spends 5 × 48dp on touch targets plus 20dp of spacing.
+// Reserve a readable project title and connection line even in a tablet's narrow side pane.
+internal fun needsCompactHomeBar(widthDp: Float, fontScale: Float): Boolean =
+    widthDp < 260f + 120f * fontScale.coerceAtLeast(1f)
+
+// Measured inside the system insets. Keep a useful viewport for the project list on short screens.
+internal fun scrollDrawerTools(heightDp: Float, fontScale: Float): Boolean =
+    heightDp < 520f + 120f * (fontScale - 1f).coerceAtLeast(0f)
+
 internal val HomeFilter.icon: ImageVector get() = when (this) {
     HomeFilter.ALL -> Icons.Rounded.ChatBubbleOutline
     HomeFilter.UNREAD -> Icons.Rounded.MarkChatUnread

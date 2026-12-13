@@ -189,7 +189,7 @@ class V5UxHelpersTest {
         assertFalse(clean.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
         assertTrue(clean.contains("[REDACTED]"))
 
-        assertTrue(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))
+        assertFalse(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))
         assertTrue(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.FILE_CHANGES, "accept"))
         assertFalse(local.codex.remote.approvalShortcutAllowed(true, local.codex.remote.data.model.PendingRequestKind.QUESTION, "accept"))
         assertFalse(local.codex.remote.approvalShortcutAllowed(false, local.codex.remote.data.model.PendingRequestKind.COMMAND, "accept"))

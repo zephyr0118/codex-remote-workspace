@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -21,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import local.codex.remote.data.local.AccentMode
 import local.codex.remote.data.local.AppearancePreferences
@@ -76,10 +78,15 @@ private fun <T> AppearanceChoices(title: String, choices: List<T>, selected: T, 
 }
 
 @Composable
-private fun AppearanceSwitch(label: String, enabled: Boolean, onToggle: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
+private fun AppearanceSwitch(label: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .toggleable(checked, role = Role.Switch, onValueChange = onToggle)
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
+    ) {
         Text(label, Modifier.weight(1f), style = CodexTypography.bodyDefault)
-        Switch(checked = enabled, onCheckedChange = onToggle)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
