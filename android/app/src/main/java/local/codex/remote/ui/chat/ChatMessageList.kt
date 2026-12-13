@@ -231,7 +231,49 @@ internal class ConversationEntryProjector {
     }
 }
 
-private data class QuestionKey(val item: String, val index: Int, val title: String)
+internal data class QuestionKey(val item: String, val index: Int, val title: String)
+
+internal class ChatRowIndex(
+    val runningReplies: Set<String>,
+    val answers: Set<QuestionKey>,
+    val hasActiveText: Boolean,
+    val latestReply: Timeline.RenderRow?,
+    val replyMark: String,
+    val resultReply: Timeline.RenderRow?,
+)
+
+// A streaming delta can arrive several times per frame. Collect row-dependent UI state in one
+// backwards pass and stop checking historical reply text once the newest matches are known.
+internal fun indexChatRows(rows: List<Timeline.RenderRow>, activeTurn: String, readableResult: String?): ChatRowIndex {
+    val runningReplies = mutableSetOf<String>()
+    val answers = mutableSetOf<QuestionKey>()
+    var hasActiveText = false
+    var latestReply: Timeline.RenderRow? = null
+    var lastVisible: Timeline.RenderRow? = null
+    var resultReply: Timeline.RenderRow? = null
+    for (index in rows.indices.reversed()) {
+        val row = rows[index]
+        val replies = row.questionReplies()
+        if (replies.isNotEmpty()) {
+            replies.forEach { answers += QuestionKey(it.itemId(), it.index(), it.question()) }
+        }
+        if (row.type() != "agentMessage") continue
+        if (activeTurn.isNotEmpty() && row.turnId() == activeTurn) {
+            if (!row.questionFallback() && !row.settled()) runningReplies += row.id()
+            if (!hasActiveText && row.text().isNotBlank()) hasActiveText = true
+        }
+        if (latestReply == null && !hiddenInternalReply(row)) {
+            if (lastVisible == null) lastVisible = row
+            if (row.phase() !in processPhases) latestReply = row
+        }
+        if (readableResult != null && resultReply == null && row.turnId() == readableResult &&
+            row.phase() !in processPhases && !row.questionFallback() && stripInternalDirectives(row.text()).isNotBlank()
+        ) resultReply = row
+    }
+    val mark = lastVisible?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
+    return ChatRowIndex(runningReplies, answers, hasActiveText, latestReply, mark, resultReply)
+}
+
 private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
     val key: QuestionKey get() = QuestionKey(item, question.index(), question.title())
 }
@@ -280,9 +322,11 @@ fun ChatMessageList(
     // Seed the first layout once. Subsequent items and text changes retain Compose's keyed scroll position.
     val list = rememberLazyListState(initialFirstVisibleItemIndex = (listItems.lastIndex + historyOffset).coerceAtLeast(0))
     val scrollScope = rememberCoroutineScope()
-    val runningReplies by rememberUpdatedState(remember(state.rows, state.activeTurn) {
-        state.rows.filter { !it.questionFallback() && it.isStreamingReply(state.activeTurn) }.map { it.id() }.toSet()
-    })
+    val readableResult = unreadTurn?.takeIf { it != state.activeTurn }
+    val rowIndex = remember(state.rows, state.activeTurn, readableResult) {
+        indexChatRows(state.rows, state.activeTurn, readableResult)
+    }
+    val runningReplies by rememberUpdatedState(rowIndex.runningReplies)
     val markdownRequests by rememberUpdatedState(remember(state.rows, runningReplies, documents) {
         state.rows.mapNotNull { row ->
             val loaded = documents[row.id()]
@@ -303,10 +347,7 @@ fun ChatMessageList(
             }
         }
     }
-    val answers = remember(state.rows) {
-        state.rows.asSequence().flatMap { it.questionReplies().asSequence() }
-            .map { QuestionKey(it.itemId(), it.index(), it.question()) }.toSet()
-    }
+    val answers = rowIndex.answers
     val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
     val nearEnd by remember(list, threshold) { derivedStateOf { list.nearEnd(threshold) } }
     val reading = rememberSaveable(state.threadId, state.connection.profileId, saver = ConversationReadingState.Saver) {
@@ -314,14 +355,10 @@ fun ChatMessageList(
     }
     var focusedActivity by remember { mutableStateOf<String?>(null) }
     var pendingQuestion by remember { mutableStateOf<QuestionTarget?>(null) }
-    val latestReply = state.rows.lastOrNull { it.type() == "agentMessage" && it.phase() !in processPhases && !hiddenInternalReply(it) }
+    val latestReply = rowIndex.latestReply
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val markResultSeen by rememberUpdatedState(onResultSeen)
-    val readableResult = unreadTurn?.takeIf { it != state.activeTurn }
-    val resultReply = remember(state.rows, readableResult) {
-        state.rows.lastOrNull { it.turnId() == readableResult && it.type() == "agentMessage" &&
-            it.phase() !in processPhases && !it.questionFallback() && stripInternalDirectives(it.text()).isNotBlank() }
-    }
+    val resultReply = rowIndex.resultReply
     val resultKeys = remember(listItems, resultReply) { resultReply?.let { resultContentKeys(listItems, it) }.orEmpty() }
     val atTextlessResult = readableResult != null && resultReply == null && readableResult == state.latestTurn &&
         state.history.loaded && !state.history.loading && state.latestStatus in setOf("completed", "failed", "systemError")
@@ -347,16 +384,13 @@ fun ChatMessageList(
             }
         }
     }
-    val thinking = state.responseStartedAt != null &&
-        (state.activeTurn.isEmpty() || state.rows.none { it.turnId() == state.activeTurn &&
-            it.type() == "agentMessage" && it.text().isNotBlank() })
+    val thinking = state.responseStartedAt != null && !rowIndex.hasActiveText
     val turnOutcome = if (state.activeTurn.isNotEmpty() || thinking) null else when (state.latestStatus) {
         "interrupted", "cancelled" -> "本轮已停止"
         "failed", "systemError" -> "本轮执行失败"
         else -> null
     }
-    val replyMark = state.rows.lastOrNull { it.type() == "agentMessage" && !hiddenInternalReply(it) }
-        ?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
+    val replyMark = rowIndex.replyMark
     val latestReplyMark by rememberUpdatedState(replyMark)
     var seenReply by rememberSaveable(state.threadId, profile) { mutableStateOf(replyMark) }
     var pulledToRefresh by remember(state.threadId) { mutableStateOf(false) }

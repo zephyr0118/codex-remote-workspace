@@ -4,9 +4,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,6 +21,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
@@ -58,6 +62,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -214,15 +219,9 @@ fun PairingScreen(
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.pageHorizontal),
         ) {
             if (profiles.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    Text("已配对电脑", style = CodexTypography.sectionLabel, color = palette.textSecondary)
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
-                        profiles.forEach { profile ->
-                            FilterChip(profile.id == connection.profileId, onClick = { actions.onSelectProfile(profile.id) },
-                                label = { Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                        }
-                        FilterChip(false, onClick = { actions.onNewProfile(); expanded = true }, label = { Text("新增电脑") })
-                    }
+                PairedComputers(profiles, connection.profileId, actions.onSelectProfile) {
+                    actions.onNewProfile()
+                    expanded = true
                 }
             }
             if (paired) {
@@ -342,6 +341,47 @@ fun PairingScreen(
                         onClick = { confirmingUnpair = false; actions.onUnpair() },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.statusDangerBg, contentColor = palette.diffDelText),
                     ) { Text("解除配对") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairedComputers(
+    profiles: List<DesktopProfileSummary>,
+    activeId: String,
+    onSelect: (String) -> Unit,
+    onAdd: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        // Keep the add action reachable even when all 16 saved names are long.
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("已配对电脑", Modifier.weight(1f), style = CodexTypography.sectionLabel, color = CodexTheme.colors.textSecondary)
+            TextButton(onClick = onAdd) { Text("新增电脑") }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val maxChipWidth = minOf(maxWidth, 184.dp)
+            val activeIndex = profiles.indexOfFirst { it.id == activeId }
+            val list = rememberLazyListState()
+            LaunchedEffect(activeId, activeIndex, maxWidth) {
+                if (activeIndex < 0) return@LaunchedEffect
+                val layout = list.layoutInfo
+                val chip = layout.visibleItemsInfo.firstOrNull { it.index == activeIndex }
+                if (chip == null || chip.offset < 0 || chip.offset + chip.size > layout.viewportEndOffset) {
+                    list.scrollToItem(activeIndex)
+                }
+            }
+            LazyRow(Modifier.fillMaxWidth(), state = list, horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                items(profiles, key = { it.id }) { profile ->
+                    FilterChip(
+                        selected = profile.id == activeId,
+                        onClick = { onSelect(profile.id) },
+                        modifier = Modifier.widthIn(max = maxChipWidth),
+                        label = {
+                            Text(profile.name.ifBlank { "电脑" }, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                        },
+                    )
                 }
             }
         }

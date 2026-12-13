@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -78,11 +79,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -119,6 +122,18 @@ data class ChatComposerActions(
 
 internal const val maxDraftCharacters = 24_000
 internal const val draftLimitMessage = "粘贴内容超过 24,000 个字符，保留了原草稿。请缩短后重试。"
+
+// Bound the editor by its actual scaled line height, without changing the user's type size.
+// The field keeps scrolling internally and the full-screen draft editor remains unrestricted.
+internal fun composerLineLimit(lineHeightDp: Float, keyboardVisible: Boolean, extraRows: Boolean): Int {
+    val budget = when {
+        !keyboardVisible -> 140f
+        extraRows -> 68f
+        else -> 88f
+    }
+    val maxLines = if (!keyboardVisible) 5 else if (extraRows) 2 else 3
+    return (budget / lineHeightDp.coerceAtLeast(1f)).toInt().coerceIn(1, maxLines)
+}
 
 @Composable
 internal fun ChatComposer(
@@ -207,6 +222,9 @@ internal fun ChatComposer(
     ) {
         Column {
             val hasInputNow = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
+            val showQueueActions = running && hasInputNow && (steerSupported || canQueue)
+            val inputStyle = CodexTypography.bodyChat
+            val lineHeightDp = with(LocalDensity.current) { inputStyle.lineHeight.toDp().value }
             // Keep input and actions reachable when previews, errors and the IME compete for space.
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 val slash = slashQuery(composer.text)
@@ -261,13 +279,12 @@ internal fun ChatComposer(
                 value = editor,
                 onValueChange = ::editField,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).focusRequester(editorFocus).semantics { contentDescription = "给 Codex 发消息" },
-                textStyle = CodexTypography.bodyChat.copy(color = colors.textPrimary),
+                textStyle = inputStyle.copy(color = colors.textPrimary),
                 cursorBrush = SolidColor(colors.accentPrimary),
-                minLines = 1, maxLines = when {
-                    !keyboardVisible -> 5
-                    running && (composer.quote.isNotBlank() || composer.attachments.isNotEmpty()) -> 2
-                    else -> 3
-                },
+                minLines = 1, maxLines = composerLineLimit(
+                    lineHeightDp, keyboardVisible,
+                    extraRows = showQueueActions || composer.quote.isNotBlank() || composer.attachments.isNotEmpty(),
+                ),
                 interactionSource = interaction,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                 decorationBox = { inner ->
@@ -347,7 +364,7 @@ internal fun ChatComposer(
                     else -> Unit
                 }
             }
-            if (running && hasInputNow && (steerSupported || canQueue)) {
+            if (showQueueActions) {
                 Row(
                     Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = CodexSpacing.grid),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
@@ -420,10 +437,11 @@ private fun ComposerTools(
     val colors = CodexTheme.colors
     val modelName = modelDisplayName
         ?: composer.model.ifBlank { "沿用桌面设置" }
-    val label = listOfNotNull(modelName,
-        composer.effort.takeIf { it.isNotBlank() }?.let(::chatEffortLabel),
+    val settings = listOfNotNull(
+        composer.effort.takeIf { it.isNotBlank() }?.let { "推理 " + chatEffortLabel(it) },
         composer.speed.takeUnless { it == ResponseSpeed.DESKTOP }?.label,
     ).joinToString(" · ")
+    val canChoose = ready && "model/list" in methods
     Row(
         Modifier.fillMaxWidth().padding(start = 4.dp, end = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -431,21 +449,35 @@ private fun ComposerTools(
         IconButton(onClick = actions.onAttachments, enabled = canAttach) {
             Icon(Icons.Rounded.Add, "添加附件", Modifier.size(24.dp))
         }
-        Box(Modifier.weight(1f)) {
+        // This is the width left after the queue, attachments, tools and primary action.
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val iconOnly = maxWidth < 64.dp * scale
+            val showSparkle = maxWidth >= 156.dp * scale
+            val showArrow = canChoose && maxWidth >= 104.dp * scale
+            val summary = if (settings.isBlank()) modelName else "$modelName · $settings"
             Row(
-                Modifier.clip(CodexShapes.card)
-                    .clickable(enabled = ready && "model/list" in methods,
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CodexShapes.card)
+                    .clickable(enabled = canChoose, role = Role.Button,
                         onClickLabel = "选择模型与推理强度", onClick = actions.onChooseModel)
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically,
+                    .padding(end = CodexSpacing.grid, top = CodexSpacing.grid, bottom = CodexSpacing.grid)
+                    .background(colors.surfaceElevated, CodexShapes.card)
+                    .padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
+                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp), tint = colors.accentPrimary)
-                Text(label, style = CodexTypography.captionMeta, color = colors.textSecondary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if ("model/list" in methods) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp), tint = colors.textSecondary)
+                if (showSparkle || iconOnly) {
+                    Icon(Icons.Rounded.AutoAwesome, if (iconOnly) summary else null,
+                        Modifier.size(18.dp), tint = if (canChoose) colors.accentPrimary else colors.textSecondary)
                 }
+                if (!iconOnly) Column(Modifier.weight(1f)) {
+                    Text(modelName, style = CodexTypography.captionMeta, color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    if (settings.isNotBlank()) Text(settings,
+                        style = CodexTypography.captionMeta, color = colors.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (showArrow) Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp), tint = colors.textSecondary)
             }
         }
         if (composer.queueCount > 0) {

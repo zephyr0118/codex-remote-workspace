@@ -276,6 +276,18 @@ private fun verifyApkArchive(context: Context, file: File, expectedSha256: Strin
     return null
 }
 
+// The hosted relay can require a separate download password. Prefer its versioned
+// GitHub asset without trying to install the browser-only release page.
+private fun AppUpdateInfo.apkDownloadUrls(): List<String> {
+    val releases = "https://github.com/zephyr0118/codex-remote-workspace/releases/"
+    fun isReleaseApk(url: String) = url.startsWith(releases + "download/") &&
+        url.substringBefore('?').substringBefore('#').endsWith(".apk", ignoreCase = true)
+    return listOf(downloadUrl, fallbackUrl)
+        .filter { it.isNotBlank() && (!it.startsWith(releases) || isReleaseApk(it)) }
+        .distinct()
+        .sortedBy { if (isReleaseApk(it)) 0 else 1 }
+}
+
 private suspend fun downloadAndVerifyApk(
     context: Context,
     info: AppUpdateInfo,
@@ -291,10 +303,12 @@ private suspend fun downloadAndVerifyApk(
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
-        val candidates = listOf(info.downloadUrl, info.fallbackUrl).filter { it.isNotBlank() }.distinct()
+        val candidates = info.apkDownloadUrls()
+        if (candidates.isEmpty()) error("安装包尚未发布，请用浏览器查看发布页。")
         var lastErr: Exception? = null
         var downloaded = false
         for (url in candidates) {
+            onProgress(0f)
             try {
                 val req = Request.Builder()
                     .url(url)

@@ -211,7 +211,9 @@ class WorkspaceUiTest {
     }
 
     @Test fun runningComposerKeepsStopAndOffersQueueAndSteerOnlyForDrafts() {
-        val draft = mutableStateOf(ComposerUiState(canQueue = true))
+        val draft = mutableStateOf(ComposerUiState(
+            canQueue = true, model = "桌面代码模型 Pro", effort = "high", queueCount = 1
+        ))
         val submissions = java.util.concurrent.LinkedBlockingQueue<SendMode>()
         val actions = ChatComposerActions(
             onTextChange = { draft.value = draft.value.copy(text = it) }, readDraft = { draft.value.text },
@@ -225,8 +227,10 @@ class WorkspaceUiTest {
                     CodexRemoteTheme(darkTheme = false) {
                         Column(Modifier.safeDrawingPadding()) {
                             ChatComposer("thread", draft.value, ready = true, connection = ChatConnectionStatus.RUNNING,
-                                running = true, activeTurn = "turn", methods = setOf("turn/interrupt", "turn/steer"),
-                                maxAttachments = 4, modelDisplayName = null, focusRequested = false,
+                                running = true, activeTurn = "turn", methods = setOf(
+                                    "turn/interrupt", "turn/steer", "model/list", "thread/queue/list"
+                                ),
+                                maxAttachments = 4, modelDisplayName = "桌面代码模型 Pro", focusRequested = false,
                                 onFocusHandled = {}, actions = actions)
                         }
                     }
@@ -240,6 +244,7 @@ class WorkspaceUiTest {
                 await("排队")
                 await("插队")
                 await("停止当前执行")
+                if (mode == SendMode.QUEUE) capture("running-composer")
                 tap(label)
                 assertEquals(mode, submissions.poll(3, java.util.concurrent.TimeUnit.SECONDS))
                 awaitNode("发送后收起排队和插队", freshTree = true) {

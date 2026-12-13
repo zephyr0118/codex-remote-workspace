@@ -567,18 +567,30 @@ private fun ChatTopBar(
             if (showBack) IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = colors.textPrimary)
             }
-            Column(Modifier.weight(1f).clip(CodexShapes.card).clickable(
-                onClickLabel = "回到会话最新消息", onClick = onTitle).padding(horizontal = CodexSpacing.small, vertical = 3.dp)) {
+            Column(
+                Modifier.weight(1f).heightIn(min = 48.dp).clip(CodexShapes.card).clickable(
+                    onClickLabel = "回到会话最新消息", onClick = onTitle,
+                ).padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+            ) {
                 Text(title.ifBlank { "未命名会话" }, Modifier.semantics { heading() },
                     color = colors.textPrimary, style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
-                    StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 7.dp)
-                    Text(status.label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = CodexTypography.captionMeta, color = colors.textSecondary, maxLines = 1)
+                    horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
+                    Row(
+                        Modifier.background(dotColor.copy(alpha = .11f), CodexShapes.pill)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                    ) {
+                        StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 6.dp)
+                        Text(status.label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            style = CodexTypography.captionMeta, color = colors.textPrimary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     if (projectName.isNotBlank()) {
-                        Text("· $projectName", Modifier.weight(1f), style = CodexTypography.captionMeta,
-                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(projectName, Modifier.weight(1f), style = CodexTypography.captionMeta,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                     }
                 }
             }
