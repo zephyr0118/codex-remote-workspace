@@ -122,10 +122,13 @@ internal fun ChatScreen(
     projectRoot: String = "",
     unreadTurn: String? = null,
     onResultSeen: (String) -> Unit = {},
+    onTitle: (String, String) -> Unit = { _, _ -> },
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
     onSwitchAccount: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    LaunchedEffect(viewModel) { viewModel.checkDesktopTitle() }
+    LaunchedEffect(viewModel, state.title) { onTitle(state.threadId, state.title) }
     val tabs = rememberSaveableStateHolder()
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val colors = CodexTheme.colors
@@ -504,7 +507,10 @@ internal fun ChatScreen(
         }
         ChatOverlay.Rename -> ChatTextDialog("重命名会话", "会话标题", state.title, "保存", 240, ::closeSheet) { name ->
             closeSheet()
-            runAction { operations.rename(name) }
+            runAction {
+                operations.rename(name)
+                viewModel.renamed(name)
+            }
         }
         ChatOverlay.Project -> ChatDestinationSheet("移动到项目", "移出项目", operations.projects(), ::closeSheet) { id ->
             closeSheet()
@@ -566,7 +572,7 @@ internal fun chatConnectionStatus(state: RemoteLink.State, ready: Boolean, runni
 }
 
 @Composable
-private fun ChatTopBar(
+internal fun ChatTopBar(
     title: String, projectName: String, status: ChatConnectionStatus, canStart: Boolean,
     onBack: () -> Unit, onNewThread: () -> Unit,
     showBack: Boolean, onTitle: () -> Unit, onMore: () -> Unit,

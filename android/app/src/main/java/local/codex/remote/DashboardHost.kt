@@ -963,6 +963,7 @@ internal class DashboardHost(
         val projectId = Json.string(opened.record, "projectId")
         ChatScreen(
             viewModel = opened.viewModel,
+            onTitle = { id, title -> if (currentChat(opened)) home.rememberTitle(id, title) },
             operations = operations,
             openRequest = opened.openRequest,
             openRequestId = opened.openRequestId,

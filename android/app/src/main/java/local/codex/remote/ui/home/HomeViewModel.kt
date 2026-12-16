@@ -21,6 +21,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import local.codex.remote.DesktopSidebar
+import local.codex.remote.ui.chat.isUntitled
+import local.codex.remote.ui.chat.conversationTitle
 import local.codex.remote.Json
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.CachedThreadHistory
@@ -46,6 +48,19 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var sidebar: DesktopSidebar? = null
     private var catalogSnapshot: JsonSnapshot? = null
     private var archiveCursor = ""
+    private val sessionTitles = mutableMapOf<String, String>()
+
+    internal fun rememberTitle(threadId: String, title: String) {
+        if (isUntitled(title)) return
+        val previous = sessionTitles.put(threadId, title)
+        if (previous == title) return
+        mutableState.update { state ->
+            state.copy(threads = state.threads.map {
+                if (it.id == threadId && (isUntitled(it.title) || it.title == previous)) it.copy(title = title) else it
+            })
+        }
+    }
+
     private var fetchedArchive: List<ThreadUiState>? = null
     private var archiveJob: Job? = null
     private var refreshJob: Job? = null
@@ -97,7 +112,9 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 catalogSnapshot = catalog.snapshot
                 mutableState.update { state ->
                     val counts = state.pending.groupingBy { it.threadId }.eachCount()
-                    val active = normalized.active.map { row ->
+                    val active = normalized.active.map { original ->
+                        val title = sessionTitles[original.id]
+                        val row = if (title != null && isUntitled(original.title)) original.copy(title = title) else original
                         val preview = outputPreviews.preview(row)
                         val count = counts[row.id] ?: 0
                         if (preview == row.preview && count == row.pendingCount) row
@@ -157,6 +174,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             catalogSnapshot = null
             fetchedArchive = null
             outputPreviews.clear()
+            sessionTitles.clear()
             archiveCursor = ""
             archiveJob?.cancel()
             refreshJob?.cancel()
@@ -424,7 +442,7 @@ internal fun normalize(
     val desktopRows = sidebar?.recent().orEmpty().map { native ->
         val metadata = fallbacks[native.threadId()]
         val projectId = native.projectId().ifEmpty { metadata?.projectId.orEmpty() }
-        ThreadUiState(native.threadId(), native.label().ifEmpty { metadata?.title ?: "未命名会话" }, projectId,
+        ThreadUiState(native.threadId(), native.label().takeUnless(::isUntitled) ?: (metadata?.title ?: "未命名会话"), projectId,
             projectLabels[projectId].orEmpty(), metadata?.workingDirectory.orEmpty(),
             native.status().ifEmpty { metadata?.status.orEmpty() }, native.updatedAt().takeIf { it > 0 } ?: metadata?.updatedAt ?: 0,
             native.threadId() in pins, preview = metadata?.preview.orEmpty())
@@ -445,7 +463,7 @@ private fun fromNative(thread: JSONObject, labels: Map<String, String>, archived
     val id = Json.string(thread, "id").ifEmpty { return null }
     val projectId = Json.string(thread, "projectId")
     val status = Json.string(thread.optJSONObject("status"), "type")
-    val title = Json.string(thread, "name").ifEmpty { Json.string(thread, "preview").ifEmpty { "未命名会话" } }
+    val title = conversationTitle("未命名会话", Json.string(thread, "name"), Json.string(thread, "preview"))
     val rawUpdatedAt = thread.optLong("recencyAt", thread.optLong("updatedAt", thread.optLong("createdAt"))).coerceAtLeast(0)
     val updatedAt = if (rawUpdatedAt < 100_000_000_000L) rawUpdatedAt * 1000 else rawUpdatedAt
     return ThreadUiState(id, title, projectId, labels[projectId].orEmpty(), Json.string(thread, "cwd"), status, updatedAt,

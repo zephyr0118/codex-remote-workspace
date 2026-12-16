@@ -10,6 +10,39 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class TimelineRowViewTest {
+    @Test public void newMessageEndsOnlyEarlierVisualStreamsAndAllowsLateText() {
+        Timeline t = new Timeline();
+        t.accept("turn/started", Json.of("turn", Json.of("id", "live")));
+        t.acceptDelta("item/agentMessage/delta", "live", "first", "正在", 0);
+        var first = t.view().rows().get(0);
+        assertFalse(first.settled());
+        t.acceptDelta("item/commandExecution/outputDelta", "live", "tool", "ok", 0);
+        assertFalse(t.view().rows().get(0).settled());
+        t.sent("steer", "live", "补充", List.of(), false, "first");
+        assertTrue(t.view().rows().get(0).settled());
+        assertTrue(t.acceptDelta("item/agentMessage/delta", "live", "first", "检查", 0));
+        t.acceptDelta("item/agentMessage/delta", "live", "second", "继续", 0);
+        assertEquals("正在检查", t.view().rows().get(0).text());
+        assertTrue(t.view().rows().get(0).settled());
+        assertFalse(t.view().rows().get(3).settled());
+        assertFalse(first.settled());
+        t.accept("item/completed", Json.of("turnId", "live", "item",
+            Json.of("type", "agentMessage", "id", "first", "text", "正在检查结果")));
+        assertEquals("正在检查结果", t.view().rows().get(0).text());
+        assertFalse(t.view().rows().get(3).settled());
+    }
+
+    @Test public void historyWithoutCompletionCannotRestorePreviousSpinner() {
+        Timeline t = new Timeline();
+        var first = Json.of("turnId", "live", "item", Json.of("type", "agentMessage", "id", "a", "text", "一"));
+        var next = Json.of("turnId", "live", "item", Json.of("type", "agentMessage", "id", "b", "text", "二"));
+        t.mergeLiveTail(List.of(next, first), t.revision());
+        assertTrue(t.view().rows().get(0).settled());
+        assertFalse(t.view().rows().get(1).settled());
+        t.mergeLiveTail(List.of(first), t.revision());
+        assertTrue(t.view().rows().get(0).settled());
+    }
+
     @Test public void partialHistoryCannotMoveALocalPromptOrSteerBelowItsReply() {
         Timeline timeline = new Timeline();
         var previous = Json.of("turnId", "previous", "item", Json.of("id", "old", "type", "agentMessage", "text", "上一轮"));

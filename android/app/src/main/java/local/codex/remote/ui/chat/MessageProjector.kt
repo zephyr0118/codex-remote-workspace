@@ -86,3 +86,18 @@ internal fun compactCommandDisplay(raw: String): String {
     val candidate = strippedShell.ifEmpty { strippedRuntime }.ifEmpty { unescaped }
     return candidate.removeSurrounding("\"").removeSurrounding("'").trim().ifEmpty { unescaped }
 }
+
+internal fun isUntitled(title: String): Boolean = when (title.trim().lowercase()) {
+    "", "未命名会话", "未命名对话", "新会话", "新对话", "untitled", "new thread", "new chat" -> true
+    else -> false
+}
+
+internal fun conversationTitle(current: String, nativeName: String, prompt: String): String {
+    if (!isUntitled(nativeName)) return nativeName.trim()
+    if (!isUntitled(current)) return current
+    val line = cleanUserPromptText(prompt).lineSequence().map { it.trim() }
+        .firstOrNull { it.isNotBlank() && !it.startsWith(">") && !it.startsWith("手机发送的附件（本地路径）") }
+        ?: return current
+    return local.codex.remote.ui.components.compactPreview(line.take(512)).take(48)
+        .dropLastWhile { it.isHighSurrogate() }.trim().ifBlank { current }
+}

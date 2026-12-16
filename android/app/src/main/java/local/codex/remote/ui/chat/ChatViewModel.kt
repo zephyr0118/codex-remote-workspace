@@ -668,11 +668,35 @@ class ChatViewModel(
         }
     }
 
+    private var titleRevision = 0L
+
+    internal fun renamed(name: String) {
+        if (name.isBlank()) return
+        titleRevision++
+        mutableState.update { it.copy(title = name.trim()) }
+        cacheChanged()
+    }
+
+    internal fun checkDesktopTitle() {
+        val scope = repository.peerScope()
+        if (scope != verifiedConversationScope || !supports("thread/read") || !uiState.value.ready) return
+        val revision = titleRevision
+        viewModelScope.launch {
+            try {
+                val thread = repository.readForPeer(scope, "thread/read", Json.of("threadId", threadId)).optJSONObject("thread")
+                if (closed || scope != repository.peerScope() || revision != titleRevision || Json.string(thread, "id") != threadId) return@launch
+                val name = Json.string(thread, "name")
+                if (!isUntitled(name) && name != uiState.value.title) renamed(name)
+            } catch (_: RemoteException) { /* Keep the existing title until the next sync. */ }
+        }
+    }
+
     private fun verifyConversation() {
         val scope = repository.peerScope()
         if (closed || !cacheReady || !ownsPeer(scope) || scope == verifiedConversationScope || verificationJob?.isActive == true ||
             !repository.synchronization.value.ready || !supports("thread/read")) return
         val revision = timeline.revision()
+        val requestedTitle = titleRevision
         verificationJob = viewModelScope.launch {
             mutableState.update { it.copy(threadSyncError = "") }
             try {
@@ -684,6 +708,11 @@ class ChatViewModel(
                     throw RemoteException("电脑未返回当前会话状态。")
                 }
                 if (scope != repository.peerScope() || closed) return@launch
+                if (requestedTitle == titleRevision) {
+                    val name = Json.string(thread, "name")
+                    val preview = Json.string(thread, "preview")
+                    mutableState.update { it.copy(title = conversationTitle(it.title, name, preview)) }
+                }
                 if (timeline.confirmThreadStatus(status, revision)) threadStatus = status
                 setConversationReady(scope)
                 publishTimeline()
@@ -784,10 +813,7 @@ class ChatViewModel(
             }
             "thread/name/updated" -> {
                 val name = Json.string(params, "name").ifEmpty { Json.string(params, "threadName") }
-                if (name.isNotEmpty()) {
-                    mutableState.update { it.copy(title = name) }
-                    cacheChanged()
-                }
+                if (name.isNotEmpty()) renamed(name)
             }
             "thread/reverted" -> {
                 refreshAfterRevert()
@@ -802,7 +828,10 @@ class ChatViewModel(
             if (completed || event.method == "turn/started") flushTimeline() else scheduleTimeline()
             cacheChanged(if (completed) HistoryChange.TURN_END else HistoryChange.CONTENT)
         }
-        if (event.method == "turn/completed") refresh()
+        if (event.method == "turn/completed") {
+            refresh()
+            checkDesktopTitle()
+        }
     }
 
     private fun firstText(turnId: String, itemId: String): Boolean {
@@ -831,7 +860,11 @@ class ChatViewModel(
         val view = timeline.view()
         updateDiff(view)
         mutableState.update { state ->
-            state.copy(rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
+            val title = if (isUntitled(state.title)) {
+                val prompt = view.rows().firstOrNull { it.type() == "userMessage" && it.questionReplies().isEmpty() }
+                conversationTitle(state.title, "", prompt?.bodyText().orEmpty())
+            } else state.title
+            state.copy(title = title, rows = view.rows(), activeTurn = view.activeTurn(), latestTurn = view.latestTurn(),
                 threadRunning = Timeline.isRunningStatus(threadStatus),
                 responseStartedAt = state.responseStartedAt.takeUnless {
                     state.activeTurn.isNotEmpty() && view.activeTurn().isEmpty() && !state.composer.sending
@@ -1166,6 +1199,9 @@ class ChatViewModel(
                         .ifEmpty { Json.string(response, "turnId") }.ifEmpty { timeline.activeTurn() }
                     val media = selected.map { Timeline.MessageMedia(if (it.state.image) "image" else "file", it.state.name, it.imageData) }
                     timeline.sent(receipt.operationId, turnId, text, media, mode == SendMode.START, precedingItem)
+                    if (mode == SendMode.START) mutableState.update {
+                        it.copy(title = conversationTitle(it.title, "", text.ifBlank { media.firstOrNull()?.name().orEmpty() }))
+                    }
                     publishTimeline(loaded = true)
                     cacheChanged()
                 }

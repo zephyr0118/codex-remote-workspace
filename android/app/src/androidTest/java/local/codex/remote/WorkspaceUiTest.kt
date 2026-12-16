@@ -35,6 +35,8 @@ import local.codex.remote.data.model.SessionHistory
 import local.codex.remote.data.model.SessionUiState
 import local.codex.remote.data.remote.ConnectionState
 import local.codex.remote.ui.chat.ChatComposer
+import local.codex.remote.ui.chat.ChatTopBar
+import local.codex.remote.ui.chat.conversationTitle
 import local.codex.remote.ui.chat.ChatComposerActions
 import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ChatMessageActions
@@ -133,10 +135,12 @@ class WorkspaceUiTest {
                     }
                 }
             }
-            val node = awaitNode("文件名") { it.isVisibleToUser && it.text?.toString()?.trim() == "验收报告.zip" }
+            runner.waitForIdleSync()
+            SystemClock.sleep(500)
+            val node = awaitNode("文件名", freshTree = true) { it.isVisibleToUser && it.text?.toString()?.trim() == "验收报告.zip" }
             val area = Rect().also(node::getBoundsInScreen)
             runInput("input tap ${area.centerX()} ${area.centerY()}")
-            await("下载到手机")
+            awaitNode("下载到手机", freshTree = true) { matches(it, "下载到手机", true) }
             SystemClock.sleep(350)
             capture("file-options")
             assertNull(downloads.state.value)
@@ -171,6 +175,46 @@ class WorkspaceUiTest {
             await("已复制路径")
             val clipboard = runner.targetContext.getSystemService(ClipboardManager::class.java)
             runner.runOnMainSync { assertEquals(path, clipboard?.primaryClip?.getItemAt(0)?.text?.toString()) }
+        }
+    }
+
+    @Test fun earlierProgressStopsStreamingWhenNextReplyIsComplete() {
+        val timeline = Timeline()
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
+        timeline.sent("user", "live", "优化月度支出页面", emptyList(), true, "")
+        fun progress(method: String, id: String, text: String) {
+            timeline.accept(method, Json.of("turnId", "live", "item",
+                Json.of("type", "agentMessage", "phase", "commentary", "id", id, "text", text)))
+        }
+        progress("item/started", "first", "已经收到几个")
+        fun current() = SessionUiState("test", "测试会话", connection = ConnectionState(),
+            rows = timeline.view().rows(), activeTurn = timeline.activeTurn(), threadRunning = true,
+            history = HistoryUiState(loaded = true))
+        val session = mutableStateOf(current())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        Column(Modifier.safeDrawingPadding()) {
+                            val title = conversationTitle("未命名会话", "", session.value.rows.first().bodyText())
+                            ChatTopBar(title, "month-spend", ChatConnectionStatus.RUNNING, true, {}, {}, true, {}, {})
+                            ChatMessageList(session.value, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}), Modifier)
+                        }
+                    }
+                }
+            }
+            await("输出中")
+            assertNull(findNow("未命名会话"))
+            progress("item/completed", "next", "开始整理首页、月度分析和年度分析。")
+            runner.runOnMainSync { session.value = current() }
+            await("开始整理首页", exact = false)
+            SystemClock.sleep(350)
+            assertNull(findNow("输出中"))
+            timeline.acceptDelta("item/agentMessage/delta", "live", "first", "界面建议。", 0)
+            runner.runOnMainSync { session.value = current() }
+            await("已经收到几个界面建议", exact = false)
+            assertNull(findNow("输出中"))
+            capture("stream-fixed")
         }
     }
 

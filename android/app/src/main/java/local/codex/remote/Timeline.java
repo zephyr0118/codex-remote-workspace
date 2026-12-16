@@ -47,6 +47,9 @@ public final class Timeline {
         boolean nativeSeen;
         boolean deltaOnly;
         boolean settled;
+        // A later message ends the visual stream, but late deltas and the final
+        // native text must still be accepted until the real completion arrives.
+        boolean superseded;
         boolean clipped;
         long changed;
         long startedAtMs;
@@ -98,9 +101,10 @@ public final class Timeline {
         }
 
         RenderRow render() {
-            if (rendered == null || rendered.revision() != changed || rendered.fromHistory() != nativeSeen) {
+            boolean done = settled || superseded;
+            if (rendered == null || rendered.revision() != changed || rendered.fromHistory() != nativeSeen || rendered.settled() != done) {
                 String display = displayText().toString();
-                rendered = new RenderRow(id, turn, type, title, display, detail, status, settled,
+                rendered = new RenderRow(id, turn, type, title, display, detail, status, done,
                     outputDeferred, clipped, nativeSeen, startedAtMs, changed, questions, questionReplies,
                     ConversationQuestions.isQuestionFallback(text, questions),
                     body == null || !questionReplies.isEmpty() ? display : body, exitCode, fileChanges, media, phase);
@@ -159,6 +163,13 @@ public final class Timeline {
         }
         if (changedOrder) {
             rowOffsets.clear();
+            Map<String, Item> latestChat = new HashMap<>();
+            for (Item item : items.values()) {
+                if (!item.chat() || item.turn.isEmpty()) continue;
+                item.superseded = false;
+                Item prior = latestChat.put(item.turn, item);
+                if (prior != null && prior.type.equals("agentMessage")) prior.superseded = true;
+            }
             List<RenderRow[]> chunks = new ArrayList<>();
             int size = 0;
             for (Item item : items.values()) {
@@ -195,7 +206,9 @@ public final class Timeline {
     }
 
     private void putItem(Item item) {
-        if (items.put(item.id, item) == null) changedOrder = true;
+        Item previous = items.put(item.id, item);
+        if (previous == null || !previous.type.equals(item.type) || !previous.turn.equals(item.turn)) changedOrder = true;
+        else item.superseded = previous.superseded;
         changedRows.add(item.id);
     }
 
@@ -813,7 +826,11 @@ public final class Timeline {
                 read.nativeSeen = old.nativeSeen;
                 if (read.phase.isEmpty()) read.phase = old.phase;
                 retainUserText(read, old);
-                if (read.text.length() == 0) read.put(old.text.toString());
+                if (read.text.length() == 0 || read.type.equals("agentMessage") &&
+                        old.text.length() > read.text.length() && old.text.toString().startsWith(read.text.toString())) {
+                    read.put(old.text.toString());
+                }
+                if (old.settled && read.type.equals("agentMessage") && method.equals("item/started")) return old;
                 inheritMedia(read, old);
             }
             markItem(read);
