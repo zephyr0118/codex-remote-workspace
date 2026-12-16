@@ -407,8 +407,10 @@ public final class RemoteLink {
                 try {
                     JSONObject frame = new JSONObject(text);
                     boolean encrypted = frame.has("sealed");
-                    JSONObject decoded = encrypted ? unseal(frame, candidate.wireKey) : frame;
-                    enqueue(ws, new Packet(decoded, encrypted, encrypted ? decoded.toString().length() : text.length()));
+                    if (encrypted) {
+                        WirePayload.Decoded decoded = unseal(frame, candidate.wireKey);
+                        enqueue(ws, new Packet(decoded.frame(), true, decoded.chars()));
+                    } else enqueue(ws, new Packet(frame, false, text.length()));
                 } catch (Exception malformed) {
                     main.post(() -> {
                         if (ws == socket) lose(ws, "端到端解密失败。请检查配对密钥。", false);
@@ -554,7 +556,13 @@ public final class RemoteLink {
             if (target == socket && ("remote/attachment/status".equals(method) ||
                 ("remote/attachment/start".equals(method) && params.has("uploadId")))) forceReconnect();
         };
-        JSONObject plain = Json.of("id", id, "method", method, "params", params, "acceptCompression", "gzip");
+        // File chunks already carry Base64. Repacking compressed binaries as gzip
+        // plus another Base64 envelope wastes CPU on the desktop event loop.
+        JSONObject plain = Json.of("id", id, "method", method, "params", params);
+        if (!"remote/file/chunk".equals(method)) {
+            try { plain.put("acceptCompression", "gzip"); }
+            catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
         if (epoch != null) {
             try { plain.put("epoch", epoch); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -686,12 +694,12 @@ public final class RemoteLink {
         return "{\"sealed\":\"" + Base64.encodeToString(envelope, Base64.NO_WRAP) + "\"}";
     }
 
-    static JSONObject unseal(JSONObject frame, SecretKeySpec key) throws Exception {
+    private static WirePayload.Decoded unseal(JSONObject frame, SecretKeySpec key) throws Exception {
         byte[] envelope = Base64.decode(frame.getString("sealed"), Base64.NO_WRAP);
         if (envelope.length < 29 || envelope.length > WirePayload.MAX_PLAIN_BYTES + 28) throw new IllegalArgumentException("Invalid envelope size");
         Cipher cipher = CIPHERS.get();
         cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, envelope, 0, 12));
         byte[] body = cipher.doFinal(envelope, 12, envelope.length - 12);
-        return WirePayload.decode(body);
+        return WirePayload.decodeSized(body);
     }
 }

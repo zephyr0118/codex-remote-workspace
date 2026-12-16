@@ -25,11 +25,18 @@ final class WirePayload {
         return packed.length < plain.length ? packed : plain;
     }
 
+    record Decoded(JSONObject frame, int chars) {}
+
     static JSONObject decode(byte[] plain) throws Exception {
+        return decodeSized(plain).frame();
+    }
+
+    static Decoded decodeSized(byte[] plain) throws Exception {
         if (plain.length > MAX_PLAIN_BYTES) throw new TooLarge();
-        JSONObject frame = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+        String json = new String(plain, StandardCharsets.UTF_8);
+        JSONObject frame = new JSONObject(json);
         String gzip = Json.string(frame, "gzip");
-        if (gzip.isEmpty()) return frame;
+        if (gzip.isEmpty()) return new Decoded(frame, json.length());
         var output = new ByteArrayOutputStream();
         try (var stream = new GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(gzip)))) {
             byte[] buffer = new byte[8192];
@@ -39,12 +46,13 @@ final class WirePayload {
                 output.write(buffer, 0, count);
             }
         }
-        JSONObject message = new JSONObject(new String(output.toByteArray(), StandardCharsets.UTF_8));
+        String expanded = new String(output.toByteArray(), StandardCharsets.UTF_8);
+        JSONObject message = new JSONObject(expanded);
         if (!"result".equals(Json.string(frame, "type")) || !"result".equals(Json.string(message, "type"))
             || !Json.string(frame, "id").equals(Json.string(message, "id")) || frame.optBoolean("ok") != message.optBoolean("ok")) {
             throw new IllegalArgumentException("Invalid packed result");
         }
-        return message;
+        return new Decoded(message, expanded.length());
     }
 
     static final class TooLarge extends Exception {}

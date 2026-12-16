@@ -39,30 +39,62 @@ internal data class PhoneFile(val source: String, val name: String, val bitmap: 
 }
 
 internal data class FileProgress(val file: PhoneFile, val done: Long = 0, val total: Long = -1,
-    val uri: Uri? = null, val error: String = "", val savedName: String = "")
+    val uri: Uri? = null, val error: String = "", val savedName: String = "", val bytesPerSecond: Long = 0)
+
+// Eight 288 KiB blocks fit in the existing 4 MiB inbound queue after Base64,
+// leaving room for messages. Never buffer the whole download in memory.
+internal const val FILE_WINDOW = 8
 
 internal suspend fun receiveFile(args: JSONObject, output: OutputStream, progress: (Long, Long) -> Unit,
-    call: suspend (String, JSONObject) -> JSONObject) {
+    call: suspend (String, JSONObject) -> JSONObject) = coroutineScope {
     val info = call("remote/file/open", args)
     val size = info.getLong("size")
     val id = info.getString("id")
     require(size >= 0 && id.isNotBlank()) { "电脑返回的文件信息无效" }
-    val decoder = Base64.getDecoder()
-    val digest = MessageDigest.getInstance("SHA-256")
-    var offset = 0L
     progress(0, size)
-    while (offset < size) {
+    if (size == 0L) return@coroutineScope
+    val thread = args.getString("threadId")
+    val decoder = Base64.getDecoder()
+    suspend fun fetch(offset: Long, expected: Int? = null): ByteArray {
+        val chunk = call("remote/file/chunk", Json.of("threadId", thread, "id", id, "offset", offset))
         currentCoroutineContext().ensureActive()
-        val chunk = call("remote/file/chunk", Json.of("threadId", args.getString("threadId"), "id", id, "offset", offset))
         val bytes = decoder.decode(chunk.getString("data"))
-        check(chunk.getString("id") == id && chunk.getLong("offset") == offset && bytes.isNotEmpty() &&
-            bytes.size <= size - offset && digest.digest(bytes).joinToString("") { "%02x".format(it) } == chunk.getString("sha256")) {
-            "文件分块校验失败，请重新下载"
-        }
-        output.write(bytes)
-        offset += bytes.size
-        progress(offset, size)
+        val sha = chunk.getString("sha256")
+        check(chunk.getString("id") == id && chunk.getLong("offset") == offset &&
+            bytes.isNotEmpty() && bytes.size <= size - offset && (expected == null || bytes.size == expected) &&
+            sha.length == 64 && MessageDigest.getInstance("SHA-256").digest(bytes).withIndex().all { (i, byte) ->
+                val n = byte.toInt() and 255
+                sha[i * 2].digitToIntOrNull(16) == (n ushr 4) && sha[i * 2 + 1].digitToIntOrNull(16) == (n and 15)
+            }) { "文件分块校验失败，请重新下载" }
+        return bytes
     }
+
+    // Older bridges do not announce their block size. Probe once, then refill
+    // the window as each ordered write frees a slot, including a short tail.
+    val started = System.nanoTime()
+    val first = fetch(0)
+    val firstMillis = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1)
+    val pending = ArrayDeque<Deferred<ByteArray>>()
+    var next = first.size.toLong()
+    var done = 0L
+    var block = first
+    // Leave headroom for the bridge's 18 s reply timeout on slow links.
+    val window = minOf(FILE_WINDOW, 2304 * 1024 / first.size, (10_000 / firstMillis).toInt()).coerceAtLeast(1)
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        while (next < size && pending.size < window) {
+            val offset = next
+            val length = minOf(first.size.toLong(), size - offset).toInt()
+            pending.addLast(async { fetch(offset, length) })
+            next += length
+        }
+        output.write(block)
+        done += block.size
+        progress(done, size)
+        if (pending.isEmpty()) break
+        block = pending.removeFirst().await()
+    }
+    check(done == size) { "文件传输不完整" }
 }
 
 private val webClient by lazy { OkHttpClient.Builder().followSslRedirects(false).build() }
@@ -114,8 +146,25 @@ internal class PhoneDownloads(private val scope: CoroutineScope) {
                 } else destination
                 uri = target
                 checkNotNull(target) { "无法创建文件，请检查手机存储空间" }
-                val progress: (Long, Long) -> Unit = { n, size -> state.value = FileProgress(file, n, size) }
-                checkNotNull(resolver.openOutputStream(target, "w")).buffered().use { out ->
+                var tick = System.nanoTime()
+                var lastBytes = 0L
+                var speed = 0L
+                var startedWriting = false
+                val progress: (Long, Long) -> Unit = { n, size ->
+                    val now = System.nanoTime()
+                    val elapsed = now - tick
+                    if (elapsed >= 350_000_000L || n == size || !startedWriting) {
+                        if (elapsed >= 350_000_000L || (!startedWriting && elapsed >= 100_000_000L && n > 0)) {
+                            val rate = ((n - lastBytes) * 1e9 / elapsed).toLong()
+                            speed = if (speed == 0L) rate else (speed + rate) / 2
+                            tick = now
+                            lastBytes = n
+                        }
+                        startedWriting = n > 0
+                        state.value = FileProgress(file, n, size, bytesPerSecond = speed)
+                    }
+                }
+                checkNotNull(resolver.openOutputStream(target, "w")).buffered(128 * 1024).use { out ->
                     when {
                         file.bitmap != null -> check(file.bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) { "图片保存失败" }
                         file.source.startsWith("https://", true) -> receiveWebFile(file.source, out, progress)
@@ -182,9 +231,15 @@ internal fun DownloadStatus(downloads: PhoneDownloads, retry: (PhoneFile) -> Uni
                     value.uri != null -> if (Build.VERSION.SDK_INT >= 29) Text("下载 / 远程工作台")
                     value.total > 0 -> {
                         LinearProgressIndicator(progress = { value.done.toFloat() / value.total }, modifier = Modifier.fillMaxWidth())
-                        Text(Formatter.formatShortFileSize(context, value.done) + " / " + Formatter.formatShortFileSize(context, value.total))
                     }
                     else -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (busy && (value.total > 0 || value.done > 0)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(Formatter.formatShortFileSize(context, value.done) +
+                            if (value.total > 0) " / " + Formatter.formatShortFileSize(context, value.total) else "")
+                        if (value.bytesPerSecond > 0) Text(Formatter.formatShortFileSize(context, value.bytesPerSecond) + "/s")
+                    }
                 }
             }
         },

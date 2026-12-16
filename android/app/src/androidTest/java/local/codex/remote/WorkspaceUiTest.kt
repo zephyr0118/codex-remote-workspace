@@ -117,7 +117,11 @@ class WorkspaceUiTest {
                     else {
                         val start = args.getInt("offset")
                         val part = bytes.copyOfRange(start, minOf(start + 100000, bytes.size))
-                        kotlinx.coroutines.delay(100)
+                        kotlinx.coroutines.delay(when (start) {
+                            0 -> 380L
+                            100000 -> 1400L
+                            else -> 100L
+                        })
                         Json.of("offset", start, "id", "test", "data", java.util.Base64.getEncoder().encodeToString(part),
                             "sha256", java.security.MessageDigest.getInstance("SHA-256").digest(part).joinToString("") { "%02x".format(it) })
                     }
@@ -146,6 +150,7 @@ class WorkspaceUiTest {
             assertNull(downloads.state.value)
             tap("下载到手机")
             await("正在下载")
+            await("/s", exact = false)
             capture("file-saving")
             await("已保存到手机")
             val uri = checkNotNull(downloads.state.value?.uri)
