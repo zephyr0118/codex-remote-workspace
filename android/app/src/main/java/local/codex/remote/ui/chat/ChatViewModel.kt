@@ -292,6 +292,37 @@ class ChatViewModel(
     }
 
     fun quote(text: String) { editComposer { it.copy(quote = composerQuote(text)) } }
+    private val permissionState = MutableStateFlow(PermissionState())
+    internal val permissions = permissionState.asStateFlow()
+    private var permissionJob: Job? = null
+
+    internal fun loadPermissions() = requestPermissions(null)
+    internal fun setPermissions(mode: PermissionMode) = requestPermissions(mode)
+
+    private fun requestPermissions(mode: PermissionMode?) {
+        if (permissionJob?.isActive == true || !uiState.value.ready || !ownsPeer(repository.peerScope())) return
+        val method = if (mode == null) permissionRead else permissionWrite
+        if (!supports(method)) return
+        val peer = repository.peerScope()
+        permissionState.value = PermissionState(busy = true)
+        permissionJob = viewModelScope.launch {
+            try {
+                val args = Json.of("threadId", threadId)
+                if (mode != null) args.put("mode", mode.wire)
+                if (mode == PermissionMode.FULL) args.put("confirmFullAccess", true)
+                val result = repository.call(method, args)
+                if (peer != repository.peerScope()) return@launch
+                val current = Json.string(result, "mode")
+                permissionState.value = PermissionState(current = current,
+                    saved = mode != null && current == mode.wire,
+                    error = if (mode != null && current != mode.wire) "电脑未采用所选权限，已显示实际设置。" else "")
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
+                permissionState.value = PermissionState(error = failure.message?.take(220) ?: "无法核对权限，请重新读取。")
+            }
+        }
+    }
+
     fun selectModel(model: String, effort: String, speed: ResponseSpeed = ResponseSpeed.DESKTOP) {
         editComposer { it.copy(model = model, effort = effort, speed = speed) }
     }

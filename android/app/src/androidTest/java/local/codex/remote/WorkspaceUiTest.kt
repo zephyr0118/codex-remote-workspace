@@ -40,6 +40,9 @@ import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ChatMessageActions
 import local.codex.remote.ui.chat.ChatMessageList
 import local.codex.remote.ui.chat.ConversationEntry
+import local.codex.remote.ui.chat.PermissionMode
+import local.codex.remote.ui.chat.PermissionSheet
+import local.codex.remote.ui.chat.PermissionState
 import local.codex.remote.ui.chat.ProcessMessages
 import local.codex.remote.ui.chat.SendMode
 import local.codex.remote.ui.chat.conversationEntries
@@ -56,6 +59,41 @@ import org.junit.runner.RunWith
 class WorkspaceUiTest {
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val automation = runner.uiAutomation
+
+    @Test fun permissionsNeedConfirmationAndRespectDesktopReadback() {
+        val state = mutableStateOf(PermissionState(current = "ask"))
+        val sent = mutableListOf<PermissionMode>()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        PermissionSheet(state.value, true, true, {}, {}) { mode ->
+                            sent.add(mode)
+                            state.value = PermissionState(current = mode.wire, saved = true)
+                        }
+                    }
+                }
+            }
+            await("当前 · 请求批准")
+            SystemClock.sleep(450)
+            capture("permission-options")
+            tapNode(await("完全访问", exact = false))
+            tap("应用到此会话")
+            await("允许完全访问？")
+            SystemClock.sleep(400)
+            capture("permission-confirm")
+            tap("取消")
+            runner.waitForIdleSync()
+            assertTrue(sent.isEmpty())
+            tap("应用到此会话")
+            tap("允许完全访问")
+            await("已生效 · 完全访问")
+            tapNode(await("只读", exact = false))
+            tap("应用到此会话")
+            await("已生效 · 只读")
+            assertEquals(listOf(PermissionMode.FULL, PermissionMode.READ), sent)
+        }
+    }
 
     @Test fun shortFileLabelOpensAndCopiesTheUnshortenedPath() {
         val path = """D:\Workspace\demo\android\app\src\main\java\chat\ChatScreen.kt"""

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PendingActions
 import androidx.compose.material.icons.rounded.Person
@@ -48,7 +49,7 @@ import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 
 enum class ChatActionKind {
-    REFRESH, SEARCH, QUEUE, REVIEW, LOAD_EARLIER, MODEL, STOP, COPY_DIFF,
+    REFRESH, SEARCH, QUEUE, REVIEW, LOAD_EARLIER, MODEL, PERMISSIONS, STOP, COPY_DIFF,
     RENAME, PIN, MOVE_PROJECT, MOVE_SECTION, GOAL, FORK,
     COMPACT, ARCHIVE, RESTORE, REVERT, WORKSPACE, EXPORT, ACCOUNT, MARK_READ,
 }
@@ -130,6 +131,7 @@ private val ChatActionKind.icon: ImageVector
         ChatActionKind.QUEUE -> Icons.Rounded.PendingActions
         ChatActionKind.REVIEW -> Icons.Rounded.Code
         ChatActionKind.LOAD_EARLIER -> Icons.Rounded.History
+        ChatActionKind.PERMISSIONS -> Icons.Rounded.Lock
         ChatActionKind.MODEL -> Icons.Rounded.AutoAwesome
         ChatActionKind.STOP -> Icons.Rounded.Stop
         ChatActionKind.COPY_DIFF -> Icons.Rounded.ContentCopy

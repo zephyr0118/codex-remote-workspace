@@ -464,7 +464,7 @@ const standard = new Map(Object.entries({
 }));
 
 export const conversationHistory = "remote/history/conversation";
-const special = ["project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/thread/pin", conversationHistory];
+const special = ["remote/permissions/get", "remote/permissions/set", "project/create", "remote/project/create", "thread/start", "turn/start", "turn/steer", "thread/queue/add", "thread/queue/update", "review/start", "remote/queue", "remote/thread/pin", conversationHistory];
 export const methods = [...standard.keys(), ...special, ...attachmentUploadMethods, ...imageMethods, "thread/section/list", "remote/pending/list", "remote/pending/respond", "remote/sidebar/get", "remote/status", "remote/sync"];
 
 export function projectName(raw) {
@@ -578,7 +578,56 @@ async function workspaceImage(method, raw, rpc) {
   } finally { await file.close(); }
 }
 
-export async function execute(method, raw, commandId, rpc, uploads) {
+const permissionModes = new Map([
+  ["ask", { permissions: ":workspace", approvalPolicy: "on-request", approvalsReviewer: "user" }],
+  ["read", { permissions: ":read-only", approvalPolicy: "never", approvalsReviewer: "user" }],
+  ["full", { permissions: ":danger-full-access", approvalPolicy: "never", approvalsReviewer: "user" }],
+]);
+
+export function permissionSummary(result) {
+  const sandbox = result?.sandbox ?? result?.sandboxPolicy;
+  const policy = result?.approvalPolicy;
+  const profile = result?.activePermissionProfile?.id;
+  const matches = (mode) => !profile || profile === permissionModes.get(mode).permissions;
+  let mode = "custom";
+  if (sandbox?.type === "dangerFullAccess" && policy === "never" && matches("full")) mode = "full";
+  if (sandbox?.type === "readOnly" && sandbox.networkAccess === false && policy === "never" && matches("read")) mode = "read";
+  if (sandbox?.type === "workspaceWrite" && sandbox.networkAccess === false && !sandbox.writableRoots?.length &&
+      policy === "on-request" && result.approvalsReviewer === "user" && matches("ask")) mode = "ask";
+  return { mode };
+}
+
+export async function execute(method, raw, commandId, rpc, uploads, recentPermissions) {
+  if (method === "remote/permissions/get" || method === "remote/permissions/set") {
+    const { threadId } = select(raw, thread, ["threadId"]);
+    const write = method === "remote/permissions/set";
+    if (write && (!permissionModes.has(raw.mode) || (raw.mode === "full" && raw.confirmFullAccess !== true))) {
+      throw invalid("mode");
+    }
+    // Resume loads dormant threads and returns their effective settings without history.
+    const read = async () => {
+      try { return permissionSummary(await rpc("thread/resume", { threadId, excludeTurns: true }, method)); }
+      catch (error) {
+        // New threads have no rollout before their first message. Only use
+        // native settings seen by this connection, never assume a default.
+        if (!/no rollout found|not materialized/iu.test(error.message)) throw error;
+        return recentPermissions?.get(threadId) ?? { mode: "unknown" };
+      }
+    };
+    const current = await read();
+    if (!write || current.mode === raw.mode) return current;
+    recentPermissions?.delete(threadId);
+    await rpc("thread/settings/update", { threadId, ...permissionModes.get(raw.mode) }, method);
+    // The settings event can follow the successful RPC, especially before
+    // the thread has a rollout. Never report success based on the request alone.
+    let actual = await read();
+    for (const ms of [60, 150, 350]) {
+      if (actual.mode === raw.mode) break;
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      actual = await read();
+    }
+    return actual;
+  }
   if (method === conversationHistory) {
     const result = await execute("thread/items/list", raw, commandId, rpc, uploads);
     const data = Array.isArray(result?.data) ? result.data : [];

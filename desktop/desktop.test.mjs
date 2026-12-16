@@ -604,6 +604,55 @@ test("JSONL preserves desktop data and consumes only bridge messages", async () 
   assert.equal(Buffer.concat(collected).toString(), '{"unicode":"你好"}\r\nnot JSON\n');
 });
 
+test("session permissions use fixed profiles, explicit full access confirmation and native readback", async () => {
+  const threadId = randomUUID();
+  let effective = { approvalPolicy: "on-request", sandbox: { type: "readOnly", networkAccess: false } };
+  const writes = [];
+  const rpc = async (method, args) => {
+    if (method === "thread/resume") {
+      assert.deepEqual(args, { threadId, excludeTurns: true });
+      return effective;
+    }
+    assert.equal(method, "thread/settings/update");
+    writes.push(args);
+    const type = { ":workspace": "workspaceWrite", ":danger-full-access": "dangerFullAccess", ":read-only": "readOnly" }[args.permissions];
+    effective = { ...args, activePermissionProfile: { id: args.permissions }, sandbox: { type, networkAccess: false } };
+    return {};
+  };
+  const set = (mode, confirmFullAccess) => execute("remote/permissions/set", {
+    threadId, mode, confirmFullAccess, cwd: "ignored", sandboxPolicy: { type: "dangerFullAccess" },
+  }, randomUUID(), rpc);
+  assert.deepEqual(await execute("remote/permissions/get", { threadId }, randomUUID(), rpc), { mode: "custom" });
+  await assert.rejects(set("full"));
+  await assert.rejects(set("full", "true"));
+  await assert.rejects(set("unknown", true));
+  assert.equal(writes.length, 0);
+  for (const [mode, permissions, approvalPolicy] of [["ask", ":workspace", "on-request"],
+    ["full", ":danger-full-access", "never"], ["read", ":read-only", "never"]]) {
+    assert.deepEqual(await set(mode, mode === "full"), { mode });
+    assert.deepEqual(writes.at(-1), { threadId, permissions, approvalPolicy, approvalsReviewer: "user" });
+  }
+  assert.equal(writes.length, 3);
+  effective.sandbox.networkAccess = true;
+  assert.deepEqual(await execute("remote/permissions/get", { threadId }, randomUUID(), rpc), { mode: "custom" });
+});
+
+test("an empty conversation reads its initial and updated permissions without a rollout", async () => {
+  const threadId = randomUUID();
+  const recent = new Map([[threadId, { mode: "ask" }]]);
+  const rpc = async (method, args) => {
+    if (method === "thread/resume") throw new Error("no rollout found for thread id");
+    assert.equal(method, "thread/settings/update");
+    assert.equal(args.permissions, ":read-only");
+    setTimeout(() => recent.set(threadId, { mode: "read" }), 10);
+  };
+  const run = (name) => execute(name, { threadId, mode: "read" }, randomUUID(), rpc, undefined, recent);
+  assert.deepEqual(await run("remote/permissions/get"), { mode: "ask" });
+  assert.deepEqual(await run("remote/permissions/set"), { mode: "read" });
+  recent.clear();
+  assert.deepEqual(await run("remote/permissions/get"), { mode: "unknown" });
+});
+
 test("a mobile message resumes the same original chat and strips policy overrides", async () => {
   const bridge = fixture();
   const status = (await bridge.request("remote/status")).result;

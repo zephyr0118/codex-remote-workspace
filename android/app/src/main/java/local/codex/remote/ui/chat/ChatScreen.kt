@@ -36,6 +36,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -86,6 +87,7 @@ import org.json.JSONObject
 private sealed interface ChatOverlay {
     data object More : ChatOverlay
     data object Attach : ChatOverlay
+    data object Permissions : ChatOverlay
     data object Models : ChatOverlay
     data object Templates : ChatOverlay
     data object Export : ChatOverlay
@@ -284,6 +286,7 @@ internal fun ChatScreen(
             onSend = viewModel::send,
             onVoice = ::startVoice,
             onTemplates = { openSheet(ChatOverlay.Templates) },
+            onPermissions = { openSheet(ChatOverlay.Permissions) },
             onStop = {
                 openSheet(ChatOverlay.Confirm("停止这一轮", "Codex 当前正在桌面上执行。", "停止", viewModel::stopCurrentTurn))
             },
@@ -417,6 +420,7 @@ internal fun ChatScreen(
             val available = listOfNotNull(
                 unreadTurn?.let { turn -> action(ChatActionKind.MARK_READ, "标为已读") { onResultSeen(turn) } },
                 action(ChatActionKind.REFRESH, "刷新会话") { closeSheet(); viewModel.refresh() },
+                action(ChatActionKind.PERMISSIONS, "会话权限") { openSheet(ChatOverlay.Permissions) },
                 action(ChatActionKind.SEARCH, "查找会话内容") { openSheet(ChatOverlay.Search) },
                 ChatAction(ChatActionKind.EXPORT, "导出为 Markdown", { openSheet(ChatOverlay.Export) },
                     enabled = state.history.loaded && state.rows.isNotEmpty()),
@@ -456,6 +460,14 @@ internal fun ChatScreen(
             { closeSheet(); onCamera() }, { closeSheet(); onGallery() }, { closeSheet(); onDocuments() })
         ChatOverlay.Templates -> PromptTemplatesSheet(customPrompts, preferences::setCustomPrompts, ::useTemplate, ::closeSheet)
         ChatOverlay.Export -> ChatExportDialog(context, viewModel::exportSource, ::closeSheet)
+        ChatOverlay.Permissions -> {
+            val supported = permissionRead in state.methods && permissionWrite in state.methods
+            LaunchedEffect(viewModel, state.ready, supported) {
+                if (state.ready && supported) viewModel.loadPermissions()
+            }
+            val permissions by viewModel.permissions.collectAsState()
+            PermissionSheet(permissions, state.ready, supported, ::closeSheet, viewModel::loadPermissions, viewModel::setPermissions)
+        }
         ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort, speed ->
             viewModel.selectModel(model, effort, speed)
             closeSheet()

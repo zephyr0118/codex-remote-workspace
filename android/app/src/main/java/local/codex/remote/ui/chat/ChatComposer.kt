@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Image as ImageIcon
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Stop
@@ -118,6 +119,7 @@ data class ChatComposerActions(
     val onStop: () -> Unit,
     val onVoice: () -> Unit = {},
     val onTemplates: () -> Unit = {},
+    val onPermissions: () -> Unit = {},
 )
 
 internal const val maxDraftCharacters = 24_000
@@ -313,6 +315,8 @@ internal fun ChatComposer(
                             onClick = { toolsOpen = false; expanded = true })
                         DropdownMenuItem(text = { Text("语音输入") }, leadingIcon = { Icon(Icons.Rounded.Mic, null) },
                             onClick = { toolsOpen = false; actions.onVoice() })
+                        DropdownMenuItem(text = { Text("会话权限") }, leadingIcon = { Icon(Icons.Rounded.Lock, null) },
+                            onClick = { toolsOpen = false; actions.onPermissions() })
                         DropdownMenuItem(text = { Text("常用模板") }, leadingIcon = { Icon(Icons.Rounded.Bolt, null) },
                             onClick = { toolsOpen = false; actions.onTemplates() })
                     }

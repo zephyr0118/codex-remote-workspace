@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { relative } from "node:path";
-import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, projectName } from "./operations.mjs";
+import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, permissionSummary, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
 import { getSidebar, isDesktopConversation, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
@@ -92,6 +92,12 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const waiting = new Map();
   const pending = new Map();
   const threadWrites = new Map();
+  const recentPermissions = new Map();
+  function rememberPermissions(threadId, settings) {
+    if (typeof threadId !== "string" || !object(settings)) return;
+    if (recentPermissions.size >= 256) recentPermissions.delete(recentPermissions.keys().next().value);
+    recentPermissions.set(threadId, permissionSummary(settings));
+  }
   const settled = new Map();
   const rpcCalls = new Map();
   const historyReads = new Map();
@@ -185,6 +191,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   function resetAccountViews() {
     accountRevision += 1;
+    recentPermissions.clear();
     epoch = randomUUID();
     seq = 0;
     replay.length = 0;
@@ -408,6 +415,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (!peerOnline) try { notifyWake("approval_needed", pending.size); } catch {}
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
+      if (frame.method === "thread/settings/updated") rememberPermissions(frame.params.threadId, frame.params.threadSettings);
+      if (frame.method === "thread/closed") recentPermissions.delete(frame.params.threadId);
       historyReads.clear();
       if (accountSwitch) {
         const { threadId, status } = frame.params;
@@ -612,7 +621,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
-    const result = await execute(method, params, id, scopedRpc, uploads);
+    const result = await execute(method, params, id, scopedRpc, uploads, recentPermissions);
+    if (method === "thread/start" || method === "thread/fork") rememberPermissions(result?.thread?.id, result);
     if (accountSwitch && ["thread/start", "thread/fork"].includes(method) && typeof result?.thread?.id === "string") {
       allowedThreads.add(result.thread.id);
     }
@@ -678,7 +688,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return;
     }
     if (waitingCommands.has(id) || waitingLocalReads.has(id)) return;
-    const lane = typeof params.threadId === "string" && ["turn/start", "turn/steer", "review/start", "thread/compact/start"].includes(method)
+    const lane = typeof params.threadId === "string" && ["turn/start", "turn/steer", "review/start", "thread/compact/start", "remote/permissions/set", "remote/permissions/get"].includes(method)
       ? params.threadId : "";
     if (lane && threadWrites.has(lane)) {
       reject("BRIDGE_BUSY", "此会话正在确认另一项发送。请查看最新状态后再试");
