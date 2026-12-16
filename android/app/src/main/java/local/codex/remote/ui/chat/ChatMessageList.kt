@@ -878,11 +878,20 @@ private fun UserBubble(row: Timeline.RenderRow, thumbnails: MessageThumbnails, a
                         }
                     }
                 }
+                val fileLinks = local.codex.remote.ui.components.LocalMarkdownFileLink.current
                 row.media().filter { it.kind() != "image" || it.imageData().isEmpty() }.forEach { part ->
                     val icon = when (part.kind()) { "image" -> Icons.Rounded.Image; "audio" -> Icons.Rounded.AudioFile; else -> Icons.Rounded.InsertDriveFile }
-                    Row(Modifier.clip(CodexShapes.badge).background(colors.surfaceBase).padding(CodexSpacing.small),
+                    val canSave = fileLinks != null && (part.filePath().isNotEmpty() ||
+                        (part.sourceIndex() >= 0 && row.turnId().isNotBlank() && part.sourceItem().isNotBlank()))
+                    Row(Modifier.clip(CodexShapes.badge).background(colors.surfaceBase)
+                        .clickable(enabled = canSave) {
+                            if (part.filePath().isNotEmpty()) fileLinks?.download?.invoke(part.filePath(), part.name())
+                            else fileLinks?.attachment?.invoke(row.turnId(), part)
+                        }
+                        .padding(CodexSpacing.small),
                         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid), verticalAlignment = Alignment.CenterVertically) {
                         Icon(icon, null, Modifier.size(16.dp), tint = colors.textSecondary)
+                        if (canSave) Text("下载", color = colors.accentPrimary, style = CodexTypography.captionMeta)
                         Text(part.name(), maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.textSecondary,
                             style = CodexTypography.captionMeta)
                     }

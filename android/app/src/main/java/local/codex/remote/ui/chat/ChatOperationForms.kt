@@ -263,7 +263,7 @@ internal fun ChatOutputDialog(output: OutputUiState, onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun ChatMediaDialog(preview: MediaPreviewUiState, onDismiss: () -> Unit) {
+internal fun ChatMediaDialog(preview: MediaPreviewUiState, onDismiss: () -> Unit, onSave: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val colors = CodexTheme.colors
         var scale by remember(preview.bitmap) { mutableFloatStateOf(1f) }
@@ -278,6 +278,7 @@ internal fun ChatMediaDialog(preview: MediaPreviewUiState, onDismiss: () -> Unit
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭预览") }
                 Text(preview.title, Modifier.weight(1f), style = CodexTypography.screenTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (preview.bitmap != null) {
+                    TextButton(onClick = onSave) { Text("保存") }
                     IconButton(onClick = {
                         scale = (scale / 1.4f).coerceAtLeast(1f)
                         if (scale == 1f) translation = Offset.Zero

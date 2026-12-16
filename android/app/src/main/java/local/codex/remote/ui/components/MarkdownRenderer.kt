@@ -88,7 +88,7 @@ import local.codex.remote.ui.theme.CodexTheme
 import local.codex.remote.ui.theme.CodexTypography
 import local.codex.remote.ui.theme.FullScreenDialogBars
 
-internal data class MarkdownFileLinks(val available: (String) -> Boolean, val open: (MarkdownInline.FilePath) -> Unit)
+internal data class MarkdownFileLinks(val attachment: (String, local.codex.remote.Timeline.MessageMedia) -> Unit, val download: (String, String) -> Unit, val available: (String) -> Boolean, val open: (MarkdownInline.FilePath) -> Unit)
 internal val LocalMarkdownFileLink = staticCompositionLocalOf<MarkdownFileLinks?> { null }
 
 @Composable
@@ -197,9 +197,9 @@ internal fun StyledText(
     }
     var inspectedPath by remember { mutableStateOf<InspectedLocalPath?>(null) }
     val onInspect: (InspectedLocalPath) -> Unit = { inspectedPath = it }
-    val styled = remember(tokens, source, colors, conflicts) {
+    val styled = remember(tokens, source, colors, conflicts, openFile) {
         if (tokens == null) AnnotatedString(source) else buildAnnotatedString {
-            appendTokens(tokens, colors, conflicts ?: pathConflicts(tokens.asSequence()), onInspect)
+            appendTokens(tokens, colors, conflicts ?: pathConflicts(tokens.asSequence()), onInspect, openFile != null)
         }
     }
     Text(styled, modifier = modifier, style = style, color = color)
@@ -228,6 +228,7 @@ private fun AnnotatedString.Builder.appendTokens(
     colors: CodexColors,
     conflicts: Set<String>,
     onInspect: (InspectedLocalPath) -> Unit,
+    downloadable: Boolean,
 ) {
     for (token in tokens) when (token) {
         is MarkdownInline.Plain -> append(token.text)
@@ -250,11 +251,16 @@ private fun AnnotatedString.Builder.appendTokens(
             pushStyle(SpanStyle(fontWeight = if (token.bold) FontWeight.Bold else null,
                 fontStyle = if (token.italic) FontStyle.Italic else null,
                 textDecoration = if (token.strike) TextDecoration.LineThrough else null))
-            appendTokens(token.content, colors, conflicts, onInspect)
+            appendTokens(token.content, colors, conflicts, onInspect, downloadable)
             pop()
         }
         is MarkdownInline.Link -> {
-            pushLink(LinkAnnotation.Url(token.url, TextLinkStyles(style = SpanStyle(
+            if (downloadable && downloadableUrl(token.url)) {
+                pushLink(LinkAnnotation.Clickable(token.url, TextLinkStyles(style = SpanStyle(
+                    color = colors.accentPrimary, textDecoration = TextDecoration.Underline))) {
+                    onInspect(InspectedLocalPath(token.label, token.url, MarkdownInline.FilePath(token.label, token.url, null)))
+                })
+            } else pushLink(LinkAnnotation.Url(token.url, TextLinkStyles(style = SpanStyle(
                 color = colors.accentPrimary, textDecoration = TextDecoration.Underline))))
             append(token.label)
             pop()
@@ -272,6 +278,11 @@ private fun LocalPathInspectDialog(
 ) {
     val colors = CodexTheme.colors
     val clipboard = LocalClipboardManager.current
+    val links = LocalMarkdownFileLink.current
+    val web = target.fullPath.startsWith("https://", true)
+    val handler = androidx.compose.ui.platform.LocalUriHandler.current
+    val fileName = if (web) android.net.Uri.parse(target.fullPath).lastPathSegment ?: target.shortLabel
+        else target.fullPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
     var copied by remember(target.fullPath) { mutableStateOf(false) }
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -291,7 +302,7 @@ private fun LocalPathInspectDialog(
                         Icon(Icons.Rounded.Description, null, Modifier.size(21.dp), tint = colors.accentPrimary)
                     }
                     Column(Modifier.weight(1f).padding(start = CodexSpacing.small)) {
-                        val filename = target.fullPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                        val filename = fileName
                         Text(filename, style = CodexTypography.listTitle, color = colors.textPrimary,
                             maxLines = 2, overflow = TextOverflow.MiddleEllipsis)
                         val line = target.fileToken.line
@@ -301,7 +312,7 @@ private fun LocalPathInspectDialog(
                     }
                     IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "关闭") }
                 }
-                Text("完整本机路径", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                Text(if (web) "下载地址" else "完整本机路径", style = CodexTypography.captionMeta, color = colors.textSecondary)
                 SelectionContainer(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -327,11 +338,17 @@ private fun LocalPathInspectDialog(
                     }) {
                         Text(if (copied) "已复制路径" else "复制路径", style = CodexTypography.tabLabel)
                     }
-                    if (canOpen) {
-                        Button(modifier = Modifier.weight(1f), onClick = onOpen) {
-                            Text("打开文件", style = CodexTypography.tabLabel)
-                        }
+                    if (web || canOpen) {
+                        OutlinedButton(modifier = Modifier.weight(1f), onClick = {
+                            if (web) handler.openUri(target.fullPath) else onOpen()
+                        }) { Text(if (web) "浏览器打开" else "打开文件", style = CodexTypography.tabLabel) }
                     }
+                }
+                if (links != null) {
+                    Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                        onDismiss()
+                        links.download(target.fullPath, fileName)
+                    }) { Text("下载到手机") }
                 }
             }
         }

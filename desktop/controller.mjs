@@ -4,7 +4,7 @@ import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, c
 import { plainLimit, uuid } from "./protocol.mjs";
 import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
 import { getSidebar, isDesktopConversation, readNativeSidebarCatalog, sidebarResponse, watchSidebarPreferences } from "./sidebar.mjs";
-import { createWorkspaceBrowser, inspectProject, projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
+import { createFileDownloads, downloadMethods, createWorkspaceBrowser, inspectProject, projectFileMethods, workspaceList, workspaceProject } from "./workspace.mjs";
 
 const eventsAllowed = new Set([
   "project/changed", "thread/started", "thread/status/changed", "thread/closed", "thread/name/updated",
@@ -23,7 +23,7 @@ const approvals = new Set([
 
 const localReads = new Set(["remote/status", "remote/sync", "remote/operation/status", "remote/pending/list"]);
 const readOnly = new Set([
-  ...localReads, "project/list", "project/read", "model/list", "threadSection/list",
+  ...localReads, ...downloadMethods, "project/list", "project/read", "model/list", "threadSection/list",
   "thread/section/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
   "thread/timeline/list", conversationHistory, "thread/goal/get", "thread/queue/list", "thread/search", "remote/image/read", "remote/image/info",
   "remote/image/chunk", "remote/sidebar/get", "remote/attachment/status", workspaceList, ...projectFileMethods,
@@ -41,7 +41,7 @@ const sidebarEvents = new Set([
 ]);
 const catalogMutations = new Set(["project/update", "project/move", "threadSection/create", "threadSection/update"]);
 const projectCreate = "remote/project/create";
-const remoteMethods = [...methods, "remote/operation/status", workspaceList, workspaceProject, ...projectFileMethods];
+const remoteMethods = [...methods, ...downloadMethods, "remote/operation/status", workspaceList, workspaceProject, ...projectFileMethods];
 const historyPageMethods = new Set(["thread/items/list", "thread/turns/list", "thread/timeline/list"]);
 const heavyRead = new Set(["thread/list", ...historyPageMethods, "remote/sidebar/get"]);
 const readTimeout = 25_000;
@@ -91,6 +91,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const unavailable = new Set();
   const waiting = new Map();
   const pending = new Map();
+  const downloads = createFileDownloads();
   const threadWrites = new Map();
   const recentPermissions = new Map();
   function rememberPermissions(threadId, settings) {
@@ -192,6 +193,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   function resetAccountViews() {
     accountRevision += 1;
     recentPermissions.clear();
+    downloads.clear();
     epoch = randomUUID();
     seq = 0;
     replay.length = 0;
@@ -617,6 +619,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (projectFileMethods.includes(method)) return inspectProject(method, params, scopedRpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (typeof params.threadId === "string") await checkThreadAccess(params.threadId, scopedRpc);
+    if (downloadMethods.includes(method)) return downloads.request(method, params, scopedRpc);
     if (method === "remote/attachment/start") return uploads.start(params, scopedRpc);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);

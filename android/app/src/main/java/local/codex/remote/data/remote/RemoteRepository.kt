@@ -47,7 +47,7 @@ internal val recordedMethods = setOf("remote/permissions/set", "turn/start", "tu
     "thread/start", "thread/archive", "thread/unarchive", "thread/fork", "thread/revert", "thread/name/set",
     "thread/metadata/update", "thread/section/move", "thread/goal/set", "thread/goal/clear", "thread/compact/start",
     "remote/project/create", "remote/workspace/project/create", "remote/pending/respond", "remote/thread/pin", "review/start")
-private val readMethods = setOf("model/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "remote/history/conversation",
+private val readMethods = setOf("remote/file/open", "remote/file/chunk", "model/list", "thread/list", "thread/read", "thread/turns/list", "thread/items/list", "remote/history/conversation",
     "thread/items/read", "thread/timeline/list", "thread/search", "thread/queue/list", "thread/goal/get", "project/list",
     "project/read", "remote/sidebar/get", "remote/pending/list", "remote/operation/status", "remote/workspace/list",
     "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",

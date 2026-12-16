@@ -40,6 +40,12 @@ import local.codex.remote.ui.chat.ChatConnectionStatus
 import local.codex.remote.ui.chat.ChatMessageActions
 import local.codex.remote.ui.chat.ChatMessageList
 import local.codex.remote.ui.chat.ConversationEntry
+import local.codex.remote.ui.chat.PhoneDownloads
+import local.codex.remote.ui.chat.PhoneFile
+import local.codex.remote.ui.chat.DownloadStatus
+import local.codex.remote.ui.chat.receiveFile
+import local.codex.remote.ui.components.LocalMarkdownFileLink
+import local.codex.remote.ui.components.MarkdownFileLinks
 import local.codex.remote.ui.chat.PermissionMode
 import local.codex.remote.ui.chat.PermissionSheet
 import local.codex.remote.ui.chat.PermissionState
@@ -92,6 +98,57 @@ class WorkspaceUiTest {
             tap("应用到此会话")
             await("已生效 · 只读")
             assertEquals(listOf(PermissionMode.FULL, PermissionMode.READ), sent)
+        }
+    }
+
+    @Test fun saveConversationFileToDownloads() {
+        assumeTrue(Build.VERSION.SDK_INT >= 29)
+        val context = runner.targetContext
+        val bytes = ByteArray(700001) { (it % 251).toByte() }
+        val downloads = PhoneDownloads(kotlinx.coroutines.MainScope())
+        val path = """D:\Workspace\demo\artifacts\验收报告.zip"""
+        val links = MarkdownFileLinks({ _, _ -> }, { source, name ->
+            assertEquals(path, source)
+            downloads.start(context, PhoneFile(source, name), null, { name }) { out, report ->
+                receiveFile(Json.of("threadId", "t"), out, report) { method, args ->
+                    if (method == "remote/file/open") Json.of("id", "test", "size", bytes.size)
+                    else {
+                        val start = args.getInt("offset")
+                        val part = bytes.copyOfRange(start, minOf(start + 100000, bytes.size))
+                        kotlinx.coroutines.delay(100)
+                        Json.of("offset", start, "id", "test", "data", java.util.Base64.getEncoder().encodeToString(part),
+                            "sha256", java.security.MessageDigest.getInstance("SHA-256").digest(part).joinToString("") { "%02x".format(it) })
+                    }
+                }
+            }
+        }, { true }, {})
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        androidx.compose.runtime.CompositionLocalProvider(LocalMarkdownFileLink provides links) {
+                            Column(Modifier.safeDrawingPadding()) { MarkdownRenderer("[验收报告.zip]($path)") }
+                            DownloadStatus(downloads) {}
+                        }
+                    }
+                }
+            }
+            val node = awaitNode("文件名") { it.isVisibleToUser && it.text?.toString()?.trim() == "验收报告.zip" }
+            val area = Rect().also(node::getBoundsInScreen)
+            runInput("input tap ${area.centerX()} ${area.centerY()}")
+            await("下载到手机")
+            SystemClock.sleep(350)
+            capture("file-options")
+            assertNull(downloads.state.value)
+            tap("下载到手机")
+            await("正在下载")
+            capture("file-saving")
+            await("已保存到手机")
+            val uri = checkNotNull(downloads.state.value?.uri)
+            try {
+                capture("file-done")
+                assertTrue(context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.contentEquals(bytes))
+            } finally { context.contentResolver.delete(uri, null, null) }
         }
     }
 

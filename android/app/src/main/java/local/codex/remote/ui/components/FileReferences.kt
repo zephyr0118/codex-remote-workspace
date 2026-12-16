@@ -130,3 +130,10 @@ internal fun compactPreview(source: String, query: String = ""): String {
     val result = tokens.joinToString("") { visible(it) } + source.drop(2048)
     return if (query.isNotBlank() && source.contains(query, true) && !result.contains(query, true)) source else result
 }
+
+private val downloadExtensions = setOf("apk", "zip", "rar", "7z", "tar", "gz", "pdf", "doc", "docx", "xls", "xlsx",
+    "ppt", "pptx", "html", "htm", "csv", "txt", "md", "json", "xml", "png", "jpg", "jpeg", "webp", "gif", "svg", "mp4", "mov",
+    "mp3", "wav", "m4a", "webm", "epub", "log", "dmg", "exe", "msi", "ipa", "py", "kt", "java", "js", "ts", "sql")
+
+internal fun downloadableUrl(url: String): Boolean = url.startsWith("https://", true) &&
+    url.substringBefore('?').substringBefore('#').substringAfterLast('/').substringAfterLast('.', "").lowercase() in downloadExtensions

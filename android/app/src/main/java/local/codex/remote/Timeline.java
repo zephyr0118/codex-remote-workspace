@@ -135,7 +135,8 @@ public final class Timeline {
 
     public record FilePatch(String path, String diff) {}
 
-    public record MessageMedia(String kind, String name, String imageData) {
+    public record MessageMedia(String kind, String name, String imageData, String filePath, String sourceItem, int sourceIndex) {
+        public MessageMedia(String kind, String name, String imageData) { this(kind, name, imageData, "", "", -1); }
         public MessageMedia {
             if (!"image".equals(kind) || !safeInlineImage(imageData)) imageData = "";
         }
@@ -907,7 +908,7 @@ public final class Timeline {
             case "userMessage" -> {
                 JSONArray content = raw.optJSONArray("content");
                 item.put(inputs(content));
-                collectUserPresentation(item, content);
+                collectUserPresentation(item, content, Json.string(raw, "id"));
             }
             case "agentMessage" -> {
                 item.phase = Json.string(raw, "phase");
@@ -981,7 +982,7 @@ public final class Timeline {
             || data.startsWith("data:image/jpeg;base64,") || data.startsWith("data:image/webp;base64,"));
     }
 
-    private record BridgeAttachment(String operationId, String name) {}
+    private record BridgeAttachment(String operationId, String name, String path) {}
 
     private static BridgeAttachment bridgeAttachment(String line) {
         if (!line.startsWith(ATTACHMENT_PREFIX) || line.indexOf('\n') >= 0 || line.indexOf('\r') >= 0) return null;
@@ -997,7 +998,7 @@ public final class Timeline {
             if (separator < 1 || !normalized.substring(0, separator).endsWith("/.codex-remote-attachments")) return null;
             var file = ATTACHMENT_BASENAME.matcher(normalized.substring(separator + 1));
             if (!file.matches() || file.group(2).isBlank()) return null;
-            return new BridgeAttachment(file.group(1), file.group(2));
+            return new BridgeAttachment(file.group(1), file.group(2), path);
         } catch (JSONException invalid) { return null; }
     }
 
@@ -1012,10 +1013,10 @@ public final class Timeline {
     private static MessageMedia documentMedia(BridgeAttachment file, List<BridgeAttachment> files) {
         String name = file.name();
         if (numberedAttachmentGroup(file, files)) name = name.substring(name.indexOf('-') + 1);
-        return new MessageMedia("file", name, "");
+        return new MessageMedia("file", name, "", file.path(), "", -1);
     }
 
-    private static void collectUserPresentation(Item row, JSONArray values) {
+    private static void collectUserPresentation(Item row, JSONArray values, String sourceId) {
         List<JSONObject> entries = Json.rows(values);
         Map<Integer, BridgeAttachment> documents = new LinkedHashMap<>();
         for (int index = 0; index < entries.size(); index++) {
@@ -1041,10 +1042,10 @@ public final class Timeline {
                 continue;
             }
             switch (Json.string(value, "type")) {
-                case "image" -> result.add(new MessageMedia("image", "图片", Json.string(value, "url")));
-                case "localImage" -> result.add(new MessageMedia("image", "图片", ""));
-                case "audio", "localAudio" -> result.add(new MessageMedia("audio", "音频", ""));
-                case "file" -> result.add(new MessageMedia("file", Json.first(Json.string(value, "name"), "附件"), ""));
+                case "image" -> result.add(new MessageMedia("image", "图片", Json.string(value, "url"), "", sourceId, index));
+                case "localImage" -> result.add(new MessageMedia("image", "图片", "", "", sourceId, index));
+                case "audio", "localAudio" -> result.add(new MessageMedia("audio", "音频", "", "", sourceId, index));
+                case "file" -> result.add(new MessageMedia("file", Json.first(Json.string(value, "name"), "附件"), "", "", sourceId, index));
                 default -> {
                     if (body.length() > 0) body.append('\n');
                     body.append(source);
@@ -1137,7 +1138,7 @@ public final class Timeline {
                 if (length <= remaining) remaining -= length;
                 else {
                     if (adjusted == null) adjusted = new ArrayList<>(row.media);
-                    adjusted.set(index, new MessageMedia(media.kind(), media.name(), ""));
+                    adjusted.set(index, new MessageMedia(media.kind(), media.name(), "", media.filePath(), media.sourceItem(), media.sourceIndex()));
                 }
             }
             if (adjusted != null) {

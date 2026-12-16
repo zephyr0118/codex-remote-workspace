@@ -142,9 +142,11 @@ internal fun ChatScreen(
     val diffPaths = remember(state.diffDocument) { state.diffDocument.files.map { it.path }.toSet() }
     val canInspect = state.ready && projectId.isNotBlank() && projectFilesMethod in state.methods
     val canUseGit = canInspect && projectGitStatusMethod in state.methods
-    val fileLinks = remember(diffPaths, viewModel, canInspect, onOpenInspector, projectRoot) {
+    val download = rememberPhoneDownload(viewModel)
+    val fileLinks = remember(download, diffPaths, viewModel, canInspect, onOpenInspector, projectRoot) {
         fun target(path: String) = relativeProjectPath(path, projectRoot)
-        MarkdownFileLinks({ path -> target(path)?.let { it in diffPaths || canInspect } == true }) { file ->
+        MarkdownFileLinks({ turn, part -> download(PhoneFile("", part.name(), media = part, turn = turn)) },
+            { path, name -> download(PhoneFile(path, name)) }, { path -> target(path)?.let { it in diffPaths || canInspect } == true }) { file ->
             val path = target(file.path) ?: return@MarkdownFileLinks
             viewModel.dismissOutput()
             if (path in diffPaths && (file.line == null || !canInspect)) {
@@ -529,7 +531,12 @@ internal fun ChatScreen(
     state.output?.let {
         CompositionLocalProvider(LocalMarkdownFileLink provides fileLinks) { ChatOutputDialog(it, viewModel::dismissOutput) }
     }
-    state.mediaPreview?.let { ChatMediaDialog(it, viewModel::dismissMediaPreview) }
+    state.mediaPreview?.let { preview ->
+        ChatMediaDialog(preview, viewModel::dismissMediaPreview) {
+            download(PhoneFile("", preview.title.substringBeforeLast('.') + ".png", preview.bitmap))
+        }
+    }
+    DownloadStatus(viewModel.downloads, download)
 }
 
 internal enum class ChatConnectionStatus(val label: String, val draftHint: String = "") {

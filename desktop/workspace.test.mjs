@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createController } from "./controller.mjs";
-import { createWorkspaceBrowser, inspectProject, parseProjectGitStatus, validateWorkspaceRoots, workspaceList, workspaceProject } from "./workspace.mjs";
+import { createFileDownloads, createWorkspaceBrowser, inspectProject, parseProjectGitStatus, validateWorkspaceRoots, workspaceList, workspaceProject } from "./workspace.mjs";
 
 async function fixture(t) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), "codex-workspace-"));
@@ -197,4 +197,55 @@ test("ordinary RPC expires at 10 seconds and heavy thread reads get 25 seconds",
   await new Promise(setImmediate);
   assert.deepEqual(delivered.map(({ id }) => id), [regular, heavy]);
   assert.deepEqual(observations.map(({ code }) => code), ["TIMEOUT", "TIMEOUT"]);
+});
+
+test("conversation files transfer binary chunks and reject changed files, cross-thread reuse and protected paths", async t => {
+  const { root, outside } = await fixture(t);
+  const d = createFileDownloads();
+  const threadId = randomUUID(), turnId = randomUUID(), itemId = randomUUID();
+  const delivery = await mkdtemp(join(await realpath(process.cwd()), "download-test-"));
+  t.after(() => rm(delivery, { recursive: true, force: true }));
+  const external = join(delivery, "报告 1.pdf");
+  const rpc = async method => method === "thread/read" ? { thread: { cwd: root } }
+    : { data: [{ turnId, item: { id: itemId, type: "agentMessage", text: "[报告](" + external + ")" } }] };
+  const start = path => d.request("remote/file/open", { threadId, turnId, itemId, path }, rpc);
+  const chunk = (id, offset, tid = threadId) => d.request("remote/file/chunk", { id, offset, threadId: tid }, rpc);
+  const bytes = Buffer.alloc(700001, 251);
+  const file = join(root, "文件.zip");
+  await writeFile(file, bytes);
+  const { id, size } = await start("文件.zip");
+  const data = [];
+  for (let offset = 0; offset < size;) {
+    const result = await chunk(id, offset);
+    assert.equal(result.offset, offset);
+    const part = Buffer.from(result.data, "base64");
+    data.push(part);
+    offset += part.length;
+  }
+  assert.deepEqual(Buffer.concat(data), bytes);
+  await assert.rejects(chunk(id, 0, randomUUID()));
+  await writeFile(file, "updated");
+  await assert.rejects(chunk(id, 0));
+  for (const path of [".env", "desktop-pairing.json", "../other", "a.key", ".ssh/id_rsa", "auth.json"]) {
+    await assert.rejects(start(path), /保护|回退/u);
+  }
+  await writeFile(external, "");
+  assert.equal((await start(external)).size, 0);
+  await assert.rejects(start(external.slice(0, -2)), /原回复/u);
+  await assert.rejects(start(join(delivery, "other.pdf")));
+});
+
+test("native attachments require the original turn, message and part", async () => {
+  const d = createFileDownloads();
+  const threadId = randomUUID(), turnId = randomUUID(), itemId = randomUUID();
+  const args = { threadId, turnId, itemId, attachmentIndex: 1 };
+  const rpc = async () => ({ data: [{ turnId, item: { id: itemId, type: "userMessage",
+    content: [{ type: "text", text: "hello" }, { type: "image", url: "data:image/png;base64,AQID" }] } }] });
+  const info = await d.request("remote/file/open", args, rpc);
+  assert.equal(info.name, "图片.png");
+  assert.equal((await d.request("remote/file/chunk", { threadId, id: info.id, offset: 0 }, rpc)).data, "AQID");
+  await assert.rejects(d.request("remote/file/open", { ...args, attachmentIndex: 0 }, rpc));
+  await assert.rejects(d.request("remote/file/open", { ...args, turnId: randomUUID() }, rpc));
+  d.clear();
+  await assert.rejects(d.request("remote/file/chunk", { threadId, id: info.id, offset: 0 }, rpc));
 });

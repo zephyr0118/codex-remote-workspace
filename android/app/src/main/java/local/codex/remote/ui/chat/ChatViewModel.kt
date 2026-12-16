@@ -1305,6 +1305,42 @@ class ChatViewModel(
         decodePreview(title, { decodeAttachmentImage(imageData) }, previewGeneration)
     }
 
+    internal val downloads = PhoneDownloads(viewModelScope)
+
+    internal fun download(context: Context, file: PhoneFile, destination: Uri?) {
+        val peer = repository.peerScope()
+        val args = Json.of("threadId", threadId, "path", file.source)
+        val label = file.source.replace('\\', '/').substringAfterLast('/')
+        if (file.media == null && file.bitmap == null && !file.source.startsWith("https://", true)) {
+            timeline.view().rows().lastOrNull {
+                it.type() == "agentMessage" && it.text().contains(label) &&
+                    it.text().replace('\\', '/').contains(file.source.replace('\\', '/'))
+            }?.let { args.put("turnId", it.turnId()).put("itemId", it.id()) }
+        }
+        file.media?.let {
+            args.put("turnId", file.turn).put("itemId", it.sourceItem()).put("attachmentIndex", it.sourceIndex())
+        }
+        var opened: JSONObject? = null
+        fun checkConnection() {
+            if (!ownsPeer(peer) || !repository.synchronization.value.ready) throw RemoteException("请先连接原电脑。")
+            if (!supports("remote/file/open") || !supports("remote/file/chunk")) {
+                throw RemoteException("请将电脑桥接更新至 3.2.6 并重启 Codex。")
+            }
+        }
+        downloads.start(context, file, destination, prepare = {
+            checkConnection()
+            val info = repository.readForPeer(peer, "remote/file/open", args)
+            opened = info
+            info.getString("name")
+        }) { out, progress ->
+            checkConnection()
+            receiveFile(args, out, progress) { method, params ->
+                if (method == "remote/file/open") opened ?: repository.readForPeer(peer, method, params)
+                else repository.readForPeer(peer, method, params)
+            }
+        }
+    }
+
     fun previewDesktopImage(itemId: String) {
         val item = timeline.renderedItem(itemId) ?: return
         if (item.turnId().isEmpty() || !repository.synchronization.value.ready) return

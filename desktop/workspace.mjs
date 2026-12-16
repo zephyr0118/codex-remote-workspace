@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, parse, sep } from "node:path";
 import { promisify } from "node:util";
 
 export const workspaceList = "remote/fs/list";
@@ -417,4 +417,124 @@ export async function inspectProject(method, params, rpc) {
     case "remote/project/git/diff": return projectGitDiff(root, parts);
     default: throw new Error("未知的项目浏览操作");
   }
+}
+
+export const downloadMethods = ["remote/file/open", "remote/file/chunk"];
+const downloadableBuildDirs = new Set(["dist", "build", "out", "target"]);
+const chunkBytes = 288 * 1024;
+
+function safePart(part) {
+  const lower = part.toLowerCase();
+  return (visibleProjectPart(part) || downloadableBuildDirs.has(lower)) &&
+    !/^(?:\.gnupg|\.kube|\.docker|\.config|\.npm|\.local|AppData|ProgramData|Windows|Library|\.android|auth\.json|cookies?|login data|local state|.*\.keystore|.*\.ovpn|.*\.ppk|\.bash_history|\.zsh_history)$/iu.test(part);
+}
+
+async function sourceFile(params, rpc, nativeAttachment = false) {
+  const { threadId, path, turnId, itemId } = params;
+  if (typeof threadId !== "string" || !threadId || typeof path !== "string" || !path || path.length > 4096 ||
+      /[\u0000-\u001f]/u.test(path) || /^[\\/]{2}/u.test(path)) throw new Error("文件路径无效");
+  const { thread } = await rpc("thread/read", { threadId, includeTurns: false });
+  if (!thread?.cwd || !isAbsolute(thread.cwd)) throw new Error("无法定位会话目录");
+  const normalized = path.replaceAll("\\", "/").replace(/^\.\//u, "");
+  const full = resolve(thread.cwd, normalized);
+  const rel = relative(thread.cwd, full);
+  const outside = isAbsolute(rel) || /^\.\.(?:[\\/]|$)/u.test(rel);
+  if (process.platform === "win32" && (!/^[a-z]:[\\/]/iu.test(full) || /^\/|^[a-z]:(?!\/)/iu.test(normalized))) {
+    throw new Error("仅支持电脑本机文件");
+  }
+  if (normalized.split("/").includes("..")) throw new Error("不允许跨目录回退");
+  const scope = outside ? full.slice(parse(full).root.length) : rel;
+  const parts = scope.split(sep);
+  if (!parts.length || !parts.every(safePart)) throw new Error("该文件受保护，无法下载");
+  if (outside && !nativeAttachment) {
+    // A path supplied by the phone alone never grants access outside the workspace.
+    if (!isAbsolute(normalized) || !turnId || !itemId || typeof turnId !== "string" || typeof itemId !== "string") {
+      throw new Error("无法核对工作区外的文件来源，请从原回复下载");
+    }
+    const result = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] });
+    const item = result?.data?.find(e => e.turnId === turnId && e.item?.id === itemId)?.item;
+    const text = item?.type === "agentMessage" && typeof item.text === "string" ? item.text.replaceAll("\\", "/") : "";
+    const exact = [normalized, encodeURI(normalized)].some(key => {
+      let start = text?.indexOf(key) ?? -1;
+      while (start >= 0) {
+        const left = text.slice(Math.max(0, start - 8), start);
+        const right = text.slice(start + key.length, start + key.length + 4);
+        if ((!left || /[\s(\x60"'<>（【：]|file:\/\/\/?$/u.test(left.slice(-1)) || /(?:file:\/\/|[<(])\/$/u.test(left)) &&
+            (!right || /^[\s)\x60"'<>）】。，,;]|^#L\d|^:\d/u.test(right))) return true;
+        start = text.indexOf(key, start + key.length);
+      }
+      return false;
+    });
+    if (!exact) throw new Error("原回复中没有这个文件");
+  }
+  return full;
+}
+
+async function attachmentSource(params, rpc) {
+  const { threadId, turnId, itemId, attachmentIndex } = params;
+  if (![threadId, turnId, itemId].every(v => typeof v === "string" && v.length > 0 && v.length <= 256) ||
+      !Number.isSafeInteger(attachmentIndex) || attachmentIndex < 0) throw new Error("附件编号无效");
+  const result = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] });
+  const item = result?.data?.find(e => e.turnId === turnId && e.item?.id === itemId)?.item;
+  const part = item?.type === "userMessage" && item.content?.[attachmentIndex];
+  if (["localImage", "localAudio"].includes(part?.type)) {
+    return { path: await sourceFile({ threadId, path: part.path }, rpc, true) };
+  }
+  const match = ["image", "audio"].includes(part?.type) && typeof part.url === "string" &&
+    /^data:(image|audio)\/(png|jpeg|webp|gif|wav|mpeg|mp4|ogg);base64,([a-z0-9+/]+=*)$/iu.exec(part.url);
+  if (!match || match[3].length > 16 * 1024 * 1024) throw new Error("电脑未提供可下载的附件原件");
+  const ext = ({ mpeg: "mp3", mp4: "m4a" })[match[2]] ?? match[2];
+  return { bytes: Buffer.from(match[3], "base64"), name: (match[1] === "image" ? "图片." : "音频.") + ext };
+}
+
+function packet(id, offset, block) {
+  return { id, offset, data: block.toString("base64"), sha256: createHash("sha256").update(block).digest("hex") };
+}
+
+export function createFileDownloads() {
+  const transfers = new Map();
+  return {
+    clear: () => transfers.clear(),
+    async request(method, params, rpc) {
+      for (const [id, entry] of transfers) if (entry.expires < Date.now()) transfers.delete(id);
+      if (method === "remote/file/open") {
+        const { path, bytes, name } = params.attachmentIndex === undefined
+          ? { path: await sourceFile(params, rpc) } : await attachmentSource(params, rpc);
+        if (bytes) {
+          const id = randomUUID();
+          if (transfers.size >= 16) transfers.delete(transfers.keys().next().value);
+          transfers.set(id, { threadId: params.threadId, bytes, expires: Date.now() + 120000 });
+          return { id, size: bytes.length, name };
+        }
+        let info;
+        try { info = fileSignature(path); }
+        catch { throw new Error("找不到文件或它不是普通文件。请确认文件仍在电脑上。"); }
+        if (info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("文件过大");
+        const id = randomUUID();
+        if (transfers.size >= 16) transfers.delete(transfers.keys().next().value);
+        transfers.set(id, { threadId: params.threadId, path, info, expires: Date.now() + 120000 });
+        return { id, size: Number(info.size), name: basename(path) };
+      }
+      const { id, offset, threadId } = params;
+      const entry = transfers.get(id);
+      if (!entry || entry.threadId !== threadId) throw new Error("下载已失效，请重新下载");
+      const size = entry.bytes?.length ?? Number(entry.info.size);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) throw new Error("文件分块无效");
+      if (entry.bytes) return packet(id, offset, entry.bytes.subarray(offset, offset + chunkBytes));
+      const verify = info => {
+        if (!sameFile(entry.info, info) || entry.info.ctimeNs !== info.ctimeNs) throw new Error("电脑上的文件已更改，请重新下载");
+      };
+      verify(fileSignature(entry.path));
+      const handle = await open(entry.path, "r");
+      try {
+        verify(await handle.stat({ bigint: true }));
+        const block = Buffer.alloc(Math.min(size - offset, chunkBytes));
+        const { bytesRead } = await handle.read(block, 0, block.length, offset);
+        verify(fileSignature(entry.path));
+        if (bytesRead !== block.length) throw new Error("文件读取不完整");
+        entry.expires = Date.now() + 120000;
+        return packet(id, offset, block);
+      } finally { await handle.close(); }
+    },
+  };
 }
