@@ -333,8 +333,14 @@ class ScreenStateTest {
         history.refresh()
         assertEquals("", timeline.activeTurn())
         assertEquals("live", timeline.latestTurn())
-        // Reconciliation after an actual idle rollback is still authoritative.
+        // A stale summary can also arrive after completion. Only an explicit
+        // revert should discard the newer messages.
         latest = page("", Json.of("id", "turn", "status", "completed"))
+        history.refresh()
+        assertEquals(listOf("answer", "p1", "p2"), timeline.view().rows().map { it.id() })
+        assertEquals("live", timeline.latestTurn())
+        timeline.clear()
+        history.reset()
         history.refresh()
         assertEquals(listOf("answer"), timeline.view().rows().map { it.id() })
     }
@@ -368,6 +374,56 @@ class ScreenStateTest {
         poll("")
         assertTrue(timeline.renderedItem("p").settled())
         assertEquals("已检查", timeline.renderedItem("p").text())
+    }
+
+    @Test fun `completed turn survives stale and empty summaries after reopening`() = runTest {
+        val original = Timeline()
+        original.mergeEntries(listOf(entry("final").put("turnId", "new"), entry("old")), "", 0)
+        original.syncLatestTurn(Json.of("id", "new", "status", "completed"), original.revision())
+        for (summary in listOf(page(""), page("", Json.of("id", "turn", "status", "completed")))) {
+            val timeline = Timeline()
+            timeline.restore(original.conversationSnapshot())
+            val history = SessionHistory("chat", timeline, { true }) { method, _ ->
+                if (method == "thread/turns/list") summary else page("", entry("old"))
+            }
+            history.refresh()
+            assertEquals(listOf("old", "final"), timeline.view().rows().map { it.id() })
+            assertEquals("new", timeline.latestTurn())
+        }
+    }
+
+    @Test fun `interrupted 1381 item scan retains latest reply and recovers 37 updates on retry`() = runTest {
+        val timeline = Timeline()
+        timeline.syncLatestTurn(Json.of("id", "turn", "status", "completed"), 0)
+        val messages = listOf("final") + (37 downTo 1).map { "p$it" } + "prompt"
+        val counts = listOf(4, 2, 3, 1, 3, 2, 4, 3, 1, 1, 2, 1, 4, 1, 1, 1, 2, 3)
+        var interrupted = true
+        val history = SessionHistory("chat", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            val index = args.optInt("cursor", 0)
+            if (interrupted && index == 7) throw RemoteException("connection interrupted")
+            val rows = messages.drop(counts.take(index).sum()).take(counts[index]).map { entry(it) }
+            page(if (index == counts.lastIndex) "" else (index + 1).toString(), *rows.toTypedArray())
+        }
+        assertTrue(runCatching { history.recoverLatestTurn() }.exceptionOrNull() is RemoteException)
+        assertEquals("final", timeline.view().rows().lastOrNull()?.id())
+        interrupted = false
+        history.recoverLatestTurn()
+        assertEquals(messages.reversed(), timeline.view().rows().map { it.id() })
+    }
+
+    @Test fun `cached forward position cannot delay or hide a new final answer`() = runTest {
+        val timeline = Timeline()
+        timeline.mergeEntries(listOf(entry("old")), "", 0)
+        val history = SessionHistory("chat", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            assertEquals("desc", args.getString("sortDirection"))
+            if (args.has("cursor")) throw RemoteException("offline")
+            page("older", entry("final").put("turnId", "new"))
+        }
+        history.restoreCheckpoint(Json.of("forwardCursor", "stale"))
+        var visible = false
+        val result = runCatching { history.refresh { visible = timeline.renderedItem("final") != null } }
+        assertTrue(result.exceptionOrNull() is RemoteException)
+        assertTrue(visible)
     }
 
     private fun entry(id: String): JSONObject = Json.of("turnId", "turn", "completedAtMs", 1, "item",

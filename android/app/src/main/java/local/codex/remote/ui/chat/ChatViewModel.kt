@@ -216,9 +216,11 @@ class ChatViewModel(
                 }
                 historyScope = scope
                 try {
-                    if (history.refreshLiveTail(turn) && scope == repository.peerScope()) {
-                        flushTimeline()
-                        cacheChanged(HistoryChange.STREAM)
+                    history.refreshLiveTail(turn) {
+                        if (!closed && scope == repository.peerScope()) {
+                            flushTimeline()
+                            cacheChanged(HistoryChange.STREAM)
+                        }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: RemoteException) { /* Keep receiving events and retry while this turn is active. */ }
@@ -633,14 +635,25 @@ class ChatViewModel(
             mutableState.update { it.copy(history = it.history.copy(loading = true, error = "")) }
             try {
                 if (!earlier) {
-                    history.refresh(threadRunning = Timeline.isRunningStatus(threadStatus))
+                    fun publishBatch() {
+                        if (requestGeneration == generation && repository.peerScope() == requestScope) {
+                            publishTimeline(loaded = true)
+                            cacheChanged()
+                        }
+                    }
+                    history.refresh(threadRunning = Timeline.isRunningStatus(threadStatus), onNewest = ::publishBatch)
                     if (repository.peerScope() != requestScope || !repository.synchronization.value.ready) return@launch
                     if (!supports("thread/read")) setConversationReady(requestScope)
                     publishTimeline(loaded = true)
+                    cacheChanged()
                     try {
-                        if (history.recoverLatestTurn()) publishTimeline(loaded = true)
-                    } catch (_: RemoteException) {
-                        // Keep regular history available on desktops without turn-scoped paging.
+                        history.recoverLatestTurn(::publishBatch)
+                    } catch (failure: RemoteException) {
+                        // Older desktops may not support turn-scoped cursors. Continue
+                        // the ordinary scan, but keep actual transport errors visible.
+                        if (supports(SessionHistory.CONVERSATION)) {
+                            publishTimeline(error = failure.message?.take(800).orEmpty().ifBlank { "最新消息未同步完整" })
+                        }
                     }
                 }
                 history.loadAllEarlier {
@@ -653,6 +666,8 @@ class ChatViewModel(
                 cacheChanged()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
+                if (requestGeneration != generation || repository.peerScope() != requestScope) return@launch
+                cacheChanged()
                 val hasCached = timeline.hasNativeItems() || uiState.value.rows.isNotEmpty()
                 publishTimeline(loaded = if (hasCached) true else null, error = failure.message?.take(800) ?: "无法读取原会话。")
             } finally {

@@ -376,6 +376,15 @@ internal fun ChatScreen(
                 modifier = Modifier.padding(horizontal = CodexSpacing.pageHorizontal),
             )
         }
+        if (state.tab == SessionTab.CONVERSATION && state.history.error.isNotBlank() &&
+            !state.history.loading && state.rows.isNotEmpty() && state.ready) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("消息可能未同步完整", Modifier.weight(1f),
+                    style = CodexTypography.captionMeta, color = colors.statusPending)
+                androidx.compose.material3.TextButton(onClick = viewModel::refresh) { Text("重新同步") }
+            }
+        }
         if (state.uncertainOperationId != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal),
                 verticalAlignment = Alignment.CenterVertically) {

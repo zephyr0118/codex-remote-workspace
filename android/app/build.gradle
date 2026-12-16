@@ -11,8 +11,8 @@ android {
         applicationId 'local.codex.remote'
         minSdk 26
         targetSdk 35
-        versionCode 66
-        versionName '3.4.8'
+        versionCode 67
+        versionName '3.4.9'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         manifestPlaceholders.put('applicationLabel', '远程工作台')
     }

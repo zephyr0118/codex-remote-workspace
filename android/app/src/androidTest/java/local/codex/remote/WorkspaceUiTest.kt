@@ -263,6 +263,52 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun reopenLongTurnAfterInterruptedSync() {
+        val timeline = Timeline()
+        timeline.syncLatestTurn(Json.of("id", "long", "status", "completed"), 0)
+        val counts = listOf(4, 2, 3, 1, 3, 2, 4, 3, 1, 1, 2, 1, 4, 1, 1, 1, 2, 3)
+        var interrupted = true
+        val history = SessionHistory("test", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            val i = args.optInt("cursor", 0)
+            if (i == 7 && interrupted) throw local.codex.remote.data.remote.RemoteException("offline")
+            val rows = org.json.JSONArray()
+            repeat(counts[i]) { offset ->
+                val n = 38 - counts.take(i).sum() - offset
+                val item = when (n) {
+                    0 -> Json.of("id", "prompt", "type", "userMessage", "content",
+                        org.json.JSONArray().put(Json.of("type", "text", "text", "检查月度与年度统计")))
+                    38 -> Json.of("id", "final", "type", "agentMessage", "phase", "final_answer", "text", "月度与年度统计已核对完成。")
+                    else -> Json.of("id", "step-$n", "type", "agentMessage", "phase", "commentary", "text", "正在核对第 $n 组数据")
+                }
+                rows.put(Json.of("item", item, "turnId", "long", "completedAtMs", 1))
+            }
+            Json.of("data", rows, "nextCursor", if (i < counts.lastIndex) (i + 1).toString() else "")
+        }
+        kotlinx.coroutines.runBlocking {
+            assertTrue(runCatching { history.recoverLatestTurn() }.exceptionOrNull() is local.codex.remote.data.remote.RemoteException)
+            assertEquals("final", timeline.view().rows().last().id())
+            interrupted = false
+            history.recoverLatestTurn()
+        }
+        val reopened = Timeline().apply { restore(timeline.conversationSnapshot()) }
+        val rows = reopened.view().rows()
+        assertEquals(listOf("prompt") + (1..37).map { "step-$it" } + "final", rows.map { it.id() })
+        val session = SessionUiState("test", "测试会话", connection = ConnectionState(), rows = rows,
+            latestTurn = "long", history = HistoryUiState(loaded = true))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        ChatMessageList(session, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}),
+                            Modifier.safeDrawingPadding())
+                    }
+                }
+            }
+            await("月度与年度统计已核对完成", exact = false)
+            capture("long-reopened")
+        }
+    }
+
     @Test fun recoverMissingProcessPagesInOrder() {
         val timeline = Timeline()
         timeline.accept("turn/started", Json.of("turn", Json.of("id", "live")))
