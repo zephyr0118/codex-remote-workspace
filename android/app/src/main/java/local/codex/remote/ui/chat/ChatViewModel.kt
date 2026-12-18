@@ -112,6 +112,7 @@ class ChatViewModel(
     private var historyJob: Job? = null
     private var verificationJob: Job? = null
     private var lastLiveUpdate = 0L
+    private var lastFallbackRefresh = 0L
     private var renderJob: Job? = null
     private var firstTextTurn = ""
     private val firstTextItems = mutableSetOf<String>()
@@ -191,6 +192,7 @@ class ChatViewModel(
                 val features = capabilities.features?.toJson()
                 mutableState.update { state -> state.copy(connection = connection,
                     ready = status.ready && verifiedConversationScope == current, methods = methods,
+                    sidecar = capabilities.sidecar,
                     threadSyncError = if (resuming || !status.ready) "" else state.threadSyncError,
                     attachmentLimits = attachmentLimits(features, methods),
                     speedControl = features?.optBoolean("serviceTiers") == true,
@@ -211,7 +213,14 @@ class ChatViewModel(
                 if (SystemClock.elapsedRealtime() - lastLiveUpdate < 2_000 &&
                     (turn.isEmpty() || !history.needsTurnScan(turn))) continue
                 if (turn.isEmpty()) {
-                    if (Timeline.isRunningStatus(threadStatus) && historyJob?.isActive != true) refresh()
+                    // An independent server receives no events from the desktop writer.
+                    val now = SystemClock.elapsedRealtime()
+                    val poll = uiState.value.sidecar && threadStatus == "notLoaded" &&
+                        now - lastFallbackRefresh >= 10_000
+                    if ((Timeline.isRunningStatus(threadStatus) || poll) && historyJob?.isActive != true) {
+                        if (poll) lastFallbackRefresh = now
+                        refresh()
+                    }
                     continue
                 }
                 historyScope = scope

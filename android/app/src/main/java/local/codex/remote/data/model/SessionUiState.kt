@@ -180,6 +180,7 @@ data class SessionUiState(
     val rows: List<Timeline.RenderRow> = emptyList(),
     val activeTurn: String = "",
     val threadRunning: Boolean = false,
+    val sidecar: Boolean = false,
     val latestTurn: String = "",
     val latestStatus: String = "",
     val responseStartedAt: Long? = null,

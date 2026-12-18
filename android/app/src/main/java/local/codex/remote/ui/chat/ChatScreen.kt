@@ -164,7 +164,7 @@ internal fun ChatScreen(
     val changedFiles = state.diffDocument.files.size
     val running = state.activeTurn.isNotEmpty() || state.threadRunning || Timeline.isRunningStatus(state.latestStatus)
     val readyToSend = state.ready && state.connection.state == RemoteLink.State.ONLINE
-    val connection = chatConnectionStatus(state.connection.state, readyToSend, running)
+    val connection = chatConnectionStatus(state.connection.state, readyToSend, running, state.sidecar)
 
     val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -562,11 +562,12 @@ internal enum class ChatConnectionStatus(val label: String, val draftHint: Strin
     REJECTED("连接验证失败", "连接验证失败，草稿会保存在手机。"),
     UNPAIRED("未连接电脑", "未连接电脑，草稿会保存在手机。"),
     SYNCING("正在同步"),
+    LIMITED("备用连接", "桌面正在使用的会话可能无法发送，请等任务结束后重启 Codex。"),
     CONNECTED("桌面已连接"),
     RUNNING("执行中"),
 }
 
-internal fun chatConnectionStatus(state: RemoteLink.State, ready: Boolean, running: Boolean) = when (state) {
+internal fun chatConnectionStatus(state: RemoteLink.State, ready: Boolean, running: Boolean, sidecar: Boolean = false) = when (state) {
     RemoteLink.State.NO_NETWORK -> ChatConnectionStatus.PHONE_OFFLINE
     RemoteLink.State.RETRYING -> ChatConnectionStatus.RECONNECTING
     RemoteLink.State.CONNECTING -> ChatConnectionStatus.CONNECTING
@@ -576,6 +577,7 @@ internal fun chatConnectionStatus(state: RemoteLink.State, ready: Boolean, runni
     RemoteLink.State.ONLINE -> when {
         !ready -> ChatConnectionStatus.SYNCING
         running -> ChatConnectionStatus.RUNNING
+        sidecar -> ChatConnectionStatus.LIMITED
         else -> ChatConnectionStatus.CONNECTED
     }
 }

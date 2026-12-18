@@ -386,7 +386,8 @@ fun ChatMessageList(
     }
     val thinking = state.responseStartedAt != null && !rowIndex.hasActiveText
     val turnOutcome = if (state.activeTurn.isNotEmpty() || thinking) null else when (state.latestStatus) {
-        "interrupted", "cancelled" -> "本轮已停止"
+        "interrupted" -> interruptedOutcome(state.sidecar)
+        "cancelled" -> "本轮已停止"
         "failed", "systemError" -> "本轮执行失败"
         else -> null
     }
@@ -1096,3 +1097,6 @@ private fun InlineQuestionSheet(
         }
     }
 }
+
+internal fun interruptedOutcome(sidecar: Boolean) =
+    if (sidecar) "备用连接无法确认本轮是否结束" else "本轮已停止"

@@ -38,7 +38,7 @@ data class ConnectionTransition(val timeMs: Long, val state: RemoteLink.State, v
 
 data class SynchronizationState(val epoch: String = "", val sequence: Long = 0, val ready: Boolean = false)
 
-data class RemoteCapabilities(val methods: Set<String> = emptySet(), val features: JsonSnapshot? = null)
+data class RemoteCapabilities(val methods: Set<String> = emptySet(), val features: JsonSnapshot? = null, val sidecar: Boolean = false)
 
 data class OperationReceipt(val operationId: String, val result: JSONObject)
 
@@ -52,6 +52,19 @@ private val readMethods = setOf("remote/file/open", "remote/file/chunk", "model/
     "project/read", "remote/sidebar/get", "remote/pending/list", "remote/operation/status", "remote/workspace/list",
     "remote/project/files", "remote/project/file/read", "remote/project/git/status", "remote/project/git/diff",
     "remote/image/info", "remote/image/read", "remote/image/chunk", "remote/account/list", "remote/account/switch/status")
+internal fun rejectionReason(method: String, sidecar: Boolean, failure: RemoteException?): String {
+    val detail = failure?.message.orEmpty()
+    return when {
+        detail.contains("already has an active writer", ignoreCase = true) ->
+            "桌面端正在使用这个会话，消息未发送。请等任务结束后重启 Codex，再从草稿发送。"
+        sidecar && method == "turn/start" && (failure == null || failure.code == "-32600") ->
+            "备用连接未能接入这个会话。请等桌面任务结束后重启 Codex，再从草稿发送。"
+        failure?.code in setOf("REQUEST_FAILED", "INVALID_PARAMS", "ACCOUNT_THREAD_UNAVAILABLE") && detail.isNotBlank() ->
+            detail.take(300)
+        else -> "电脑未接受这项操作，请刷新会话后重试。"
+    }
+}
+
 private val definiteFailures = setOf("NOT_SENT", "LOCAL_BUSY", "BRIDGE_BUSY", "INVALID_PARAMS", "ACCOUNT_BUSY", "ACCOUNT_CHANGED")
 private const val operationStatus = "remote/operation/status"
 
@@ -260,7 +273,8 @@ class RemoteRepository internal constructor(private val application: Context) : 
                 if (method.isNotEmpty()) methods.add(method)
             }
         }
-        available.value = RemoteCapabilities(Collections.unmodifiableSet(methods), result.optJSONObject("features")?.let { JsonSnapshot.capture(it) })
+        available.value = RemoteCapabilities(Collections.unmodifiableSet(methods), result.optJSONObject("features")?.let { JsonSnapshot.capture(it) },
+            sidecar = result.optString("bridgeMode") == "sidecar")
     }
 
     @MainThread
@@ -384,7 +398,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
                             journal.reconcile(operation.id)
                             throw failure
                         }
-                        awaitReceipt(scope, operation, request, allowOriginalSend = true)
+                        awaitReceipt(scope, operation, request, allowOriginalSend = true, failure = failure)
                     }
                 if (!journal.reconcile(operation.id)) {
                     throw OutcomeUnknown("电脑已接收操作，但手机无法更新回执记录。请先核对原会话。", operation.id)
@@ -407,7 +421,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
     }
 
     private suspend fun awaitReceipt(scope: PeerScope, operation: OutboundOperation, payload: JSONObject,
-        allowOriginalSend: Boolean): JSONObject {
+        allowOriginalSend: Boolean, failure: RemoteException? = null): JSONObject {
         val unknown = OutcomeUnknown("电脑可能已收到操作。请先核对原会话，或用相同内容重新查询回执。", operation.id)
         if (scope != peerScope()) throw unknown
         if (!synchronization.value.ready) {
@@ -420,10 +434,10 @@ class RemoteRepository internal constructor(private val application: Context) : 
             val receipt = try { request(scope, operationStatus, query) } catch (_: RemoteException) { throw unknown }
             when (receipt.optString("state")) {
                 "accepted" -> return receipt.optJSONObject("receipt") ?: JSONObject().put("reconciled", true)
-                "rejected" -> throw RemoteException("电脑确认这项操作已拒绝。", "OPERATION_REJECTED")
+                "rejected" -> throw RemoteException(rejectionReason(operation.method, capabilities.value.sidecar, failure), "OPERATION_REJECTED")
                 "missing" -> if (allowOriginalSend) {
                     return try { request(scope, operation.method, payload, operation.id) }
-                    catch (_: RemoteException) { awaitReceipt(scope, operation, payload, allowOriginalSend = false) }
+                    catch (retry: RemoteException) { awaitReceipt(scope, operation, payload, allowOriginalSend = false, failure = retry) }
                 } else throw unknown
                 "pending" -> if (attempt < 3) delay(450L * (attempt + 1))
                 else -> throw unknown

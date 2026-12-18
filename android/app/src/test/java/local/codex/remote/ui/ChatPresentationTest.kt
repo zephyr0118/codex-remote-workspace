@@ -2,6 +2,9 @@ package local.codex.remote.ui
 
 import kotlinx.coroutines.runBlocking
 import local.codex.remote.Json
+import local.codex.remote.ui.chat.interruptedOutcome
+import local.codex.remote.data.remote.rejectionReason
+import local.codex.remote.data.remote.RemoteException
 import local.codex.remote.RemoteLink
 import local.codex.remote.Timeline
 import local.codex.remote.ui.chat.ChatConnectionStatus
@@ -89,6 +92,14 @@ class ChatPresentationTest {
         assertEquals(ChatConnectionStatus.SYNCING, chatConnectionStatus(RemoteLink.State.ONLINE, ready = false, running = true))
         assertEquals(ChatConnectionStatus.RUNNING, chatConnectionStatus(RemoteLink.State.ONLINE, ready = true, running = true))
         assertEquals(ChatConnectionStatus.CONNECTED, chatConnectionStatus(RemoteLink.State.ONLINE, ready = true, running = false))
+        assertEquals(ChatConnectionStatus.LIMITED, chatConnectionStatus(RemoteLink.State.ONLINE, true, false, true))
+        assertEquals(ChatConnectionStatus.RUNNING, chatConnectionStatus(RemoteLink.State.ONLINE, true, true, true))
+        assertEquals(ChatConnectionStatus.SYNCING, chatConnectionStatus(RemoteLink.State.ONLINE, false, false, true))
+        assertEquals("本轮已停止", interruptedOutcome(false))
+        assertEquals("备用连接无法确认本轮是否结束", interruptedOutcome(true))
+        val conflict = RemoteException("thread 123 already has an active writer", "-32600")
+        assertTrue(rejectionReason("turn/start", true, conflict).contains("桌面端正在使用"))
+        assertTrue(rejectionReason("turn/start", true, RemoteException("invalid", "-32600")).contains("备用连接"))
     }
     @Test fun `conversation search keeps all matches in reverse order and skips hidden directives`() = runBlocking {
         val timeline = Timeline()

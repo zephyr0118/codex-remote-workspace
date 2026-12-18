@@ -172,7 +172,7 @@ internal fun ChatComposer(
         composer.sending -> "正在等待电脑确认"
         !ready && connection == ChatConnectionStatus.SYNCING ->
             if (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) "正在完成同步，稍候即可发送" else ""
-        !ready -> connection.draftHint
+        !ready || connection == ChatConnectionStatus.LIMITED -> connection.draftHint
         running && !canSteer && steerSupported &&
             (composer.text.isNotBlank() || composer.attachments.isNotEmpty()) ->
             if (canQueue) "正在核对当前轮，可以先排队。" else "正在核对当前轮。"
