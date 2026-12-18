@@ -16,6 +16,9 @@ export function isAppServerRpc(args) {
       if (args[++index] !== "stdio://") return false;
     } else if (argument.startsWith("--listen=")) {
       if (argument !== "--listen=stdio://") return false;
+    } else if (argument === "--mcp-launch-cwd" || argument === "--plugin-mcp-launch-cwd") {
+      if (index + 3 >= args.length) return false;
+      index += 3;
     } else if (valueOptions.has(argument)) {
       index += 1;
     } else if (argument !== "proxy" && !argument.startsWith("-")) {

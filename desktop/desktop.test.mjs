@@ -74,6 +74,32 @@ test("connects after the desktop's successful initialize response without a noti
   }
 });
 
+test("fallback enables once on its own successful initialization and acknowledges it", (t) => {
+  let connections = 0;
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() { super(); connections++; }
+    close() {}
+  };
+  t.after(() => { globalThis.WebSocket = original; });
+  const child = { stdin: new PassThrough(), stdout: new PassThrough() };
+  const close = wireDesktop(child, {
+    streams: { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() },
+    bridgeMode: "sidecar",
+    config: { relayUrl: "wss://example.invalid", token: "synthetic-role-token-for-testing",
+      key: randomBytes(32).toString("base64") },
+  });
+  try {
+    const reply = { id: "codex-remote-sidecar-init", result: {} };
+    child.stdout.write(JSON.stringify({ ...reply, id: "other" }) + "\n");
+    assert.equal(connections, 0);
+    child.stdout.write(JSON.stringify(reply) + "\n");
+    child.stdout.write(JSON.stringify(reply) + "\n");
+    assert.equal(connections, 1);
+    assert.deepEqual(JSON.parse(child.stdin.read().toString()), { method: "initialized" });
+  } finally { close(); }
+});
+
 test("a reopened desktop takes ownership once the previous bridge releases it", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "codex-bridge-owner-test-"));
   t.after(() => rm(folder, { recursive: true, force: true }));

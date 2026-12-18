@@ -96,6 +96,12 @@ func isAppServerRPC(args []string) bool {
 			if i >= len(args) || args[i] != "stdio://" {
 				return false
 			}
+		case "--mcp-launch-cwd", "--plugin-mcp-launch-cwd":
+			// Desktop sends a triple for each MCP launch directory.
+			if i+3 >= len(args) {
+				return false
+			}
+			i += 3
 		case "-c", "--config", "--enable", "--disable", "--startup-client-info",
 			"--cloud-skills-snapshot", "--code-mode-host", "--ws-auth", "--ws-token-file",
 			"--ws-token-sha256", "--ws-shared-secret-file", "--ws-issuer", "--ws-audience",

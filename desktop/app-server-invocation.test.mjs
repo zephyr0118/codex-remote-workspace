@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { isAppServerRpc } from "./app-server-invocation.mjs";
 
 test("only stdio servers and stdio proxies enter the desktop bridge", () => {
+  assert.equal(isAppServerRpc(["app-server", "--analytics-default-enabled", "-c", "a=b", "--plugin-mcp-launch-cwd", "p", "m", "C:/one two", "--mcp-launch-cwd", "server", "C:/root", "C:/cwd"]), true);
+  assert.equal(isAppServerRpc(["app-server", "--analytics-default-enabled", "-c", "a=b", "--plugin-mcp-launch-cwd", "p", "m", "C:/one two", "--mcp-launch-cwd", "server", "C:/root", "C:/cwd", "daemon", "stop"]), false);
   assert.equal(isAppServerRpc(["app-server"]), true);
   assert.equal(isAppServerRpc(["app-server", "--listen", "stdio://"]), true);
   assert.equal(isAppServerRpc(["app-server", "proxy", "--sock", "C:/temp/control.sock"]), true);

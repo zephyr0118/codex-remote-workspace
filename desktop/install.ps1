@@ -33,18 +33,20 @@ if ($UpdateOnly) {
     if ([IO.Path]::IsPathRooted($queue)) {
         $workerHome = $queue + '-worker'
         if (Test-Path -LiteralPath (Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1') -PathType Leaf) {
-            # The running worker reads this script on each activation. No worker restart is needed.
-            $script = 'Start-InstalledCodex.ps1'
-            $target = Join-Path $workerHome $script
-            $staged = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
-            $backup = $staged + '.previous'
-            try {
-                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $staged
-                if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
-                else { [IO.File]::Move($staged, $target) }
-            } finally {
-                foreach ($file in $staged, $backup) {
-                    if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+            # The activation helper is read on each switch. The supervisor
+            # itself is reloaded on the next Windows sign-in.
+            foreach ($script in 'Start-InstalledCodex.ps1','Start-CockpitSwitchWorker.ps1') {
+                $target = Join-Path $workerHome $script
+                $staged = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+                $backup = $staged + '.previous'
+                try {
+                    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $staged
+                    if (Test-Path -LiteralPath $target -PathType Leaf) { [IO.File]::Replace($staged, $target, $backup) }
+                    else { [IO.File]::Move($staged, $target) }
+                } finally {
+                    foreach ($file in $staged, $backup) {
+                        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+                    }
                 }
             }
         }
@@ -55,9 +57,15 @@ if ($UpdateOnly) {
             throw "The Windows release is missing $name."
         }
     }
+    # The Go launcher also classifies app-server invocations. Updating just
+    # the JavaScript modules leaves old launchers bypassing the bridge.
+    $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $arch = if ($cpu -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $launcher = Join-Path $PSScriptRoot "$arch/codex-remote-launcher.exe"
+    if (Test-Path -LiteralPath $launcher -PathType Leaf) { $modules = @($modules) + 'codex-remote-launcher.exe' }
     foreach ($dir in $targets) {
         foreach ($name in $modules) {
-            $source = Join-Path $PSScriptRoot $name
+            $source = if ($name -eq 'codex-remote-launcher.exe') { $launcher } else { Join-Path $PSScriptRoot $name }
             $target = Join-Path $dir $name
             $staged = Join-Path $dir ('.update-' + [Guid]::NewGuid().ToString('N'))
             $backup = $staged + '.previous'

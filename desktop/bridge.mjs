@@ -301,9 +301,10 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
   let statusTimer;
   let ownerRetryTimer;
   let release;
-  let desktopExperimental = false;
+  let desktopExperimental = bridgeMode === "sidecar";
   let desktopInitialized = false;
-  let initializeRequestId;
+  // The standalone initialize request goes directly to the child, bypassing pipeFrames.
+  let initializeRequestId = desktopExperimental ? "codex-remote-sidecar-init" : undefined;
   let isolatedDiff = false;
   let codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   let finished = false;
@@ -432,6 +433,7 @@ export function wireDesktop(child, { config, lockFolder, streams = process, logg
     if (!desktopInitialized && initializeRequestId !== undefined && frame?.id === initializeRequestId &&
         !frame.method && !frame.error && frame.result && typeof frame.result === "object") {
       if (typeof frame.result.codexHome === "string" && isAbsolute(frame.result.codexHome)) codexHome = frame.result.codexHome;
+      if (bridgeMode === "sidecar") child.stdin.write('{"method":"initialized"}\n');
       markInitialized();
     }
     const consumed = controller?.desktopOutput(frame) === true;
@@ -529,6 +531,20 @@ function main() {
     wireCleanup();
   };
   if (sidecar && capture) {
+    const owner = Number(process.env.CODEX_REMOTE_DESKTOP_PID);
+    if (Number.isSafeInteger(owner) && owner > 0) {
+      // A fallback must not outlive the desktop session or hold its relay on switch.
+      const monitor = setInterval(() => {
+        try {
+          process.kill(owner, 0);
+          if (existsSync(join(bridgeDir, "account-switch.enabled"))) return;
+        } catch {}
+        clearInterval(monitor);
+        cleanup();
+        child.kill();
+      }, 1000);
+      monitor.unref();
+    }
     child.stdin.write(JSON.stringify({
       id: "codex-remote-sidecar-init",
       method: "initialize",

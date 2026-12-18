@@ -36,9 +36,9 @@ if ($Action -eq 'Disable') {
 } elseif ($Action -eq 'Enable') {
     if ($CockpitCliPath) {
         if (![IO.Path]::IsPathRooted($CockpitCliPath) -or
-            [IO.Path]::GetFileName($CockpitCliPath) -ine 'cockpit-cli.exe' -or
+            [IO.Path]::GetFileName($CockpitCliPath) -notin @('cockpit-cli.exe','cockpit-cli-bundled.exe') -or
             !(Test-Path -LiteralPath $CockpitCliPath -PathType Leaf)) {
-            throw 'Specify the absolute path to the official cockpit-cli.exe.'
+            throw 'Specify the absolute path to the official cockpit-cli.exe or cockpit-cli-bundled.exe.'
         }
         if (!(Test-Path -LiteralPath $startup -PathType Container)) { throw 'The Windows user Startup folder is missing.' }
         # MSIX redirects writes under LocalAppData. Explorer needs the same files outside that redirect.
@@ -68,25 +68,12 @@ if ($Action -eq 'Disable') {
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut($workerLink)
         $shortcut.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $shortcut.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -QueueDirectory "{1}" -NodePath "{2}"' -f $bootstrap, $queueDirectory, $node
+        $shortcut.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -QueueDirectory "{1}" -NodePath "{2}"' -f $bootstrap, $queueDirectory, $node
         $shortcut.WorkingDirectory = $workerHome
         $shortcut.Description = 'Starts the independent Codex Remote Cockpit switch worker.'
         $shortcut.Save()
-        # An AppsFolder shortcut with the official AppID can resolve to itself repeatedly.
-        $linkFolders = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('DesktopDirectory'),
-            (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))
-        foreach ($folder in $linkFolders) {
-            $path = Join-Path $folder 'Codex.lnk'
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $link = $shell.CreateShortcut($path)
-            if ([IO.Path]::GetFileName($link.TargetPath) -ine 'explorer.exe' -or
-                $link.Arguments.Trim() -ine 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App') { continue }
-            $link.TargetPath = $shortcut.TargetPath
-            $link.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $launcher
-            $link.WorkingDirectory = $workerHome
-            $link.WindowStyle = 7
-            $link.Save()
-        }
+        # The worker owns only its own startup entry. Never rewrite desktop,
+        # Start menu or pinned shortcuts for the official Windows app.
         try {
             # Launch in the interactive Explorer process so closing Codex cannot stop the worker.
             $explorer = New-Object -ComObject Shell.Application

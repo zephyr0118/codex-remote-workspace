@@ -42,7 +42,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ConfigFil
 powershell.exe -NoProfile -File .\Set-CockpitAccountSwitch.ps1 -Action Enable
 ```
 
-手机的账号选择器显示所选电脑的账号。Codex 已保存并可核实身份的登录可由 Codex 原生切换。若要通过 Cockpit 1.5.5 添加额外可切换的账号，需要与已安装 Cockpit 兼容的官方 `cockpit-cli.exe` Windows 构建。启用时可用 `-CockpitCliPath` 指定本机路径，切号组件随后随当前 Windows 用户登录启动。Cockpit 的桌面账号自动化须处于可用状态。只有能核实目标身份的账号可用于远程切换。用 `-Action Status` 查看组件就绪状态。用 `-Action Disable` 取消后续远程切号授权，下次打开 Codex 时生效。
+手机的账号选择器显示所选电脑的账号。Codex 已保存并可核实身份的登录可由 Codex 原生切换。要使用 Cockpit 的账号列表，请指定官方 `cockpit-cli.exe` 或安装目录中的 `cockpit-cli-bundled.exe`。例如 `./Set-CockpitAccountSwitch.ps1 -Action Enable -CockpitCliPath 'D:\Program Files\Cockpit Tools\cockpit-cli-bundled.exe'`。启用时可用 `-CockpitCliPath` 指定本机路径，切号组件随后随当前 Windows 用户登录启动。Cockpit 的桌面账号自动化须处于可用状态。只有能核实目标身份的账号可用于远程切换。用 `-Action Status` 查看组件就绪状态。用 `-Action Disable` 取消后续远程切号授权，下次打开 Codex 时生效。
+
+旧版自动更新仅替换 JavaScript 模块。需要更新启动器时，完全退出 Codex，在新版 Windows 安装包解压目录运行 `./install.ps1 -UpdateOnly`，然后重新登录 Windows 以加载新版切号组件。
+
+启用组件只管理自己的登录启动项，不改动 Codex 快捷方式。正常情况下使用桌面内置桥接。若 Cockpit 重开桌面后直接启动官方 App Server，组件会等待 10 秒并在没有桥接占用时启动独立连接。桌面进程结束后，该连接也会退出。独立连接能读取持久化会话，但无法保证看到桌面进程内尚未保存的任务和审批。切号前请确认电脑没有执行中的任务。
 
 Windows 如果没有所需的 CLI 构建，可以从 Cockpit 的相应发布标签用 Rust MSVC 工具链和 Visual Studio C++ Build Tools 编译，例如在 Cockpit v1.5.5 源码根目录执行 `cargo build --locked --release --package cockpit-cli`。在每台电脑上启用时，用 `-CockpitCliPath` 指向与该电脑架构兼容的 `target\release\cockpit-cli.exe`。安装脚本按当前 Windows 用户定位桥接和启动目录，电脑继续使用自己的配对。 [Cockpit Tools v1.5.5](https://github.com/jlcodes99/cockpit-tools/tree/v1.5.5)
 

@@ -8,6 +8,8 @@ func TestAppServerInvocation(t *testing.T) {
 		args []string
 		rpc  bool
 	}{
+		{"desktop MCP directories", []string{"app-server", "--analytics-default-enabled", "-c", "a=b", "--plugin-mcp-launch-cwd", "p", "m", "C:/one two", "--mcp-launch-cwd", "server", "C:/root", "C:/cwd"}, true},
+		{"maintenance after MCP directories", []string{"app-server", "--analytics-default-enabled", "-c", "a=b", "--plugin-mcp-launch-cwd", "p", "m", "C:/one two", "--mcp-launch-cwd", "server", "C:/root", "C:/cwd", "daemon", "stop"}, false},
 		{"regular desktop", []string{"app-server"}, true},
 		{"stdio flag", []string{"app-server", "--listen", "stdio://"}, true},
 		{"daemon proxy", []string{"app-server", "proxy", "--sock", "C:/temp/control.sock"}, true},
