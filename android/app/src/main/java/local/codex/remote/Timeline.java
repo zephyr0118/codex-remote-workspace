@@ -560,7 +560,7 @@ public final class Timeline {
                 boolean insertHere = anchored || item.id.equals(before) ||
                     (before.isEmpty() && anchorToHistory && (livePage
                         ? item.turn.equals(activeTurn) && head.type.equals("userMessage")
-                        : !item.nativeSeen));
+                        : !item.nativeSeen && !head.turn.equals(latestTurn)));
                 if (insertHere) {
                     // Leave a phone prompt or steer ahead of new output from its turn.
                     while (!pending.isEmpty()) {
@@ -576,11 +576,36 @@ public final class Timeline {
             merged.put(item.id, item);
         }
         for (Item next : pending) merged.put(next.id, next);
+        if (!changed && !new ArrayList<>(items.keySet()).equals(new ArrayList<>(merged.keySet()))) changed = true;
         items.clear();
         items.putAll(merged);
         changedOrder = true;
         boundRetainedImageData();
         return new Merge(fetched.keySet().iterator().next(), overlap, fetched.size(), changed);
+    }
+
+    // Replace only slots covered by a contiguous desktop scan. Local prompts,
+    // live deltas and tool rows outside the scan retain their positions.
+    public boolean orderConversation(Set<String> newestFirst) {
+        ArrayDeque<Item> ordered = new ArrayDeque<>();
+        for (String id : newestFirst) {
+            Item item = items.get(id);
+            if (item != null && item.chat()) ordered.addFirst(item);
+        }
+        if (ordered.size() < 2) return false;
+        boolean moved = false;
+        LinkedHashMap<String, Item> result = new LinkedHashMap<>();
+        for (Item item : items.values()) {
+            Item next = item.chat() && newestFirst.contains(item.id) ? ordered.removeFirst() : item;
+            moved |= next != item;
+            result.put(next.id, next);
+        }
+        if (moved) {
+            items.clear();
+            items.putAll(result);
+            changedOrder = true;
+        }
+        return moved;
     }
 
     public boolean mergeUpdates(List<JSONObject> entries, long requested) {

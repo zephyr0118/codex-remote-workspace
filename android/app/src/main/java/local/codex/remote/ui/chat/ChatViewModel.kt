@@ -412,6 +412,32 @@ class ChatViewModel(
         verifyConversation()
         loadHistory(earlier = false)
     }
+    suspend fun watchVisibleHistory() {
+        var force = true
+        while (!closed) {
+            val scope = repository.peerScope()
+            if (!cacheReady || scope != verifiedConversationScope || !repository.synchronization.value.ready) {
+                delay(500)
+                continue
+            }
+            val owner = generation
+            try {
+                history.recheckVisibleTurn(force) {
+                    if (!closed && owner == generation && scope == repository.peerScope()) {
+                        publishTimeline(loaded = true)
+                        cacheChanged()
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: RemoteException) {
+                delay(4_000)
+                continue
+            }
+            force = false
+            do { delay(30_000) } while (!closed && timeline.activeTurn().isNotEmpty())
+        }
+    }
+
     fun loadEarlier() { loadHistory(earlier = true) }
     fun loadEarlierForSearch() = loadEarlier()
 

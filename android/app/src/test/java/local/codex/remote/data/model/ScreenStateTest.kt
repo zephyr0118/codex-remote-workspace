@@ -426,6 +426,55 @@ class ScreenStateTest {
         assertTrue(visible)
     }
 
+    @Test fun visibleCachedTurnRecoversTwoPagesAndPublishesPureReordering() = runTest {
+        val timeline = Timeline()
+        timeline.mergeEntries(listOf(entry("p2"), entry("p1")), "", 0)
+        val newest = listOf("final", "p6", "p5", "p4", "p3")
+        val history = SessionHistory("chat", timeline, { true }) { method, args ->
+            when {
+                method == "thread/turns/list" -> page("", Json.of("id", "turn", "status", "completed"))
+                args.has("cursor") -> page("", entry("p2"), entry("p1"))
+                else -> page("older", *newest.map(::entry).toTypedArray())
+            }
+        }
+        val expected = listOf("p1", "p2") + newest.reversed()
+        repeat(2) {
+            history.recheckVisibleTurn {}
+            assertEquals(expected, timeline.view().rows().map { it.id() })
+        }
+        assertTrue(timeline.mergeLiveTail(expected.map(::entry), timeline.revision()))
+        assertTrue(history.recoverLatestTurn())
+        assertEquals(expected, timeline.view().rows().map { it.id() })
+    }
+
+    @Test fun desktopPagesRestoreScrambledCachedTurnsWithEmptyToolPage() = runTest {
+        val timeline = Timeline()
+        val expected = listOf("a1", "a2", "b1", "b2", "c1", "c2")
+        fun message(id: String) = entry(id).put("turnId", id.take(1))
+        timeline.mergeEntries(listOf("a1","c2","b1","c1","b2","a2").map(::message), "", 0)
+        val history = SessionHistory("chat", timeline, { it == SessionHistory.CONVERSATION }) { _, args ->
+            when (args.optString("cursor")) {
+                "" -> page("tools", message("c2"), message("c1"))
+                "tools" -> page("middle")
+                "middle" -> page("start", message("b2"), message("b1"))
+                else -> page("", message("a2"), message("a1"))
+            }
+        }
+        history.restoreCheckpoint(Json.of("needOlderCursor", true))
+        history.refresh()
+        history.loadAllEarlier()
+        assertEquals(expected, timeline.view().rows().map { it.id() })
+    }
+
+    @Test fun repeatedDesktopScansKeepLocalSteerAndReorderKnownMessagesOnly() {
+        val timeline = Timeline()
+        timeline.mergeEntries(listOf(entry("p1"), entry("p2")), "", 0)
+        timeline.sent("local", "turn", "补充说明", emptyList(), false, "p2")
+        assertTrue(timeline.orderConversation(linkedSetOf("p2", "p1")))
+        assertEquals(listOf("p1", "local", "p2"), timeline.view().rows().map { it.id() })
+        assertFalse(timeline.orderConversation(linkedSetOf("p2", "p1")))
+    }
+
     private fun entry(id: String): JSONObject = Json.of("turnId", "turn", "completedAtMs", 1, "item",
         Json.of("id", id, "type", "agentMessage", "text", id))
 

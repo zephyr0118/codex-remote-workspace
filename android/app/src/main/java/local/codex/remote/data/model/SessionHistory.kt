@@ -26,6 +26,9 @@ internal class SessionHistory(
     private var legacy = false
     private var needOlder = false
     private var reachedStart = false
+    private val desktopOrder = linkedSetOf<String>()
+    private var continuation = ""
+    private var generation = 0
     private var deferSupported = true
 
     // Only a scan reaching the start of this turn proves there are no holes behind
@@ -38,6 +41,9 @@ internal class SessionHistory(
     val hasGap: Boolean get() = gap != null
 
     fun reset() {
+        generation++
+        desktopOrder.clear()
+        continuation = ""
         checkedTurn = null
         older = null
         gap = null
@@ -139,6 +145,22 @@ internal class SessionHistory(
         turn.isNotEmpty() && scanTurn(turn, live = false, full = true, onBatch = onBatch)
     }
 
+    // Reopening a retained screen does not imply a transport reconnect. Check
+    // the newest turn without waiting for a long older-history download.
+    suspend fun recheckVisibleTurn(force: Boolean = true, onBatch: () -> Unit) = scanLock.withLock {
+        val owner = generation
+        if (!supports(CONVERSATION)) return@withLock
+        synchronizeLatest(timeline.activeTurn().isNotEmpty())
+        if (owner != generation) return@withLock
+        val turn = timeline.latestTurn()
+        if (!force && turn.isNotEmpty() && checkedTurn?.turn == turn && timeline.activeTurn().isEmpty() &&
+            timeline.view().rows().lastOrNull()?.let { it.turnId() == turn && it.phase() == "final_answer" } == true) {
+            return@withLock
+        }
+        if (turn.isNotEmpty()) scanTurn(turn, live = false, full = true, onBatch = onBatch)
+        if (owner == generation) onBatch()
+    }
+
     private suspend fun scanTurn(turn: String, live: Boolean, full: Boolean, onBatch: (() -> Unit)?): Boolean {
         if (!supportsItemPages()) return false
         val revision = timeline.revision()
@@ -158,7 +180,8 @@ internal class SessionHistory(
         }
         var cursor: Any = ""
         val active = timeline.activeTurn()
-        fun stillCurrent() = turn == timeline.latestTurn() && active == timeline.activeTurn()
+        val owner = generation
+        fun stillCurrent() = owner == generation && turn == timeline.latestTurn() && active == timeline.activeTurn()
         do {
             val limit = if ((live && cursor == "") || !supports(CONVERSATION)) 24 else 80
             val page = itemPage(cursor, "desc", limit, turn)
@@ -185,6 +208,7 @@ internal class SessionHistory(
     suspend fun loadEarlier() {
         if (needOlder) {
             needOlder = false
+            gap = null
             try {
                 if (legacy || !supportsItemPages()) loadLegacy(null)
                 else loadDescending(null, catchUp = false)
@@ -214,7 +238,9 @@ internal class SessionHistory(
     private suspend fun synchronizeLatest(protectRunningTurn: Boolean) {
         if (!supports(TURNS)) return
         val revision = timeline.revision()
+        val owner = generation
         val response = call(TURNS, Json.of("threadId", threadId, "limit", 1, "itemsView", "notLoaded", "sortDirection", "desc"))
+        if (owner != generation) return
         val latest = Json.rows(response.optJSONArray("data")).firstOrNull()
         // A partial or empty summary is not proof of deletion. Explicit reverts
         // reset the timeline in ChatViewModel before requesting fresh pages.
@@ -277,12 +303,20 @@ internal class SessionHistory(
                 if (start != null) timeline.view().rows().firstOrNull()?.id().orEmpty() else ""
             }.orEmpty()
             val batch = timeline.mergeEntries(pageRows, effectiveAnchor, revision)
+            // Native cursors define order even across empty tool-only pages.
+            // Never join an unrelated cached cursor to the current page chain.
+            if (token.isEmpty() || token != continuation) desktopOrder.clear()
+            continuation = nextToken
+            for (entry in pageRows) {
+                Json.string(entry.optJSONObject("item"), "id").takeIf { it.isNotEmpty() }?.let(desktopOrder::add)
+            }
+            val reordered = pageRows.isNotEmpty() && timeline.orderConversation(desktopOrder)
             val anchor = batch.oldest().ifEmpty { cursor?.anchor.orEmpty() }
             val next = nextToken.takeIf { it.isNotEmpty() }?.let { Cursor(it, anchor) }
             if (start == null && pass == 0) forward = Json.string(response, "backwardsCursor")
             if (!catchUp || (older == null && !reachedStart && batch.overlap()) || next == null) older = next
             if (next == null) reachedStart = true
-            if (pass == 0 && batch.changed()) onNewest()
+            if (batch.changed() || reordered) onNewest()
             if (!catchUp) {
                 if (next == null || chatMessagesLoaded >= 1) return
                 cursor = next
@@ -415,6 +449,6 @@ internal class SessionHistory(
         const val CONVERSATION = "remote/history/conversation"
         // Retain existing messages but revisit older pages once, as older checkpoints
         // could mark a conversation complete even when its middle was missing.
-        const val CACHE_SCHEMA_VERSION = 5
+        const val CACHE_SCHEMA_VERSION = 6
     }
 }
