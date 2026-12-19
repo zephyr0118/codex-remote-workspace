@@ -71,6 +71,7 @@ data class HomeUiState(
         get() {
             val source = if (filter == HomeFilter.ARCHIVED) archivedThreads else threads
             val term = query.trim()
+            if (term.isEmpty() && selectedProject.isEmpty() && filter != HomeFilter.UNREAD && filter != HomeFilter.RUNNING) return source
             return source.filter { thread ->
                 (filter != HomeFilter.RUNNING || thread.running) &&
                     (filter != HomeFilter.UNREAD || hasUnreadResult(thread)) &&

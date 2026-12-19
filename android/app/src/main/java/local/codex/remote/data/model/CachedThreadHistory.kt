@@ -6,7 +6,7 @@ import org.json.JSONObject
 /** Keeps the bounded message snapshot separate from the small pagination envelope. */
 internal class CachedThreadHistory(header: JSONObject, val snapshot: Timeline.Snapshot) {
     private val envelope = header.toString()
-    val retainedCharacters: Long get() = envelope.length + snapshot.retainedCharacters()
+    val retainedCharacters: Long = envelope.length + snapshot.retainedCharacters()
 
     fun header(): JSONObject = JSONObject(envelope)
 

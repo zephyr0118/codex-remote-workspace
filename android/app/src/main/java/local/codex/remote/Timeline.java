@@ -245,6 +245,22 @@ public final class Timeline {
         }
     }
 
+    /** Immutable snapshots share unchanged chunks. Never infer equality from IDs or text length. */
+    public static boolean sameRowPrefix(List<RenderRow> left, List<RenderRow> right, int length) {
+        if (length < 0 || length > left.size() || length > right.size()) return false;
+        if (left == right) return true;
+        int offset = 0;
+        if (left instanceof RowView a && right instanceof RowView b) {
+            while (offset + RowView.CHUNK_SIZE <= length) {
+                int index = offset / RowView.CHUNK_SIZE;
+                if (a.chunks.get(index) != b.chunks.get(index)) return false;
+                offset += RowView.CHUNK_SIZE;
+            }
+        }
+        for (; offset < length; offset++) if (left.get(offset) != right.get(offset)) return false;
+        return true;
+    }
+
     public boolean accept(String method, JSONObject params) {
         return apply(method, params) != null;
     }

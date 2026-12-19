@@ -118,6 +118,10 @@ jobs:
           set -euo pipefail
           TAG="v${{ steps.sign.outputs.version_name }}"
           NOTES="${RELEASE_NOTES}"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == "$TAG" ]]; then
+            SUMMARY="$(git tag -l --format='%(contents:subject)' "$TAG")"
+            NOTES="${SUMMARY:-$NOTES}"
+          fi
           BODY=$(cat <<BODYEOF
           ### 发布说明
           - ${NOTES}

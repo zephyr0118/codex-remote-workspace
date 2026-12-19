@@ -14,6 +14,8 @@
 *.key
 *.log
 local.properties
+/android/.kotlin/
+/desktop/resolved-codex.json
 .gradle/
 build/
 artifacts/

@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -129,10 +130,12 @@ private fun MarkdownBlockContent(block: MarkdownBlock, partial: Boolean) {
                 1 -> CodexTypography.displayTitle
                 2 -> CodexTypography.screenTitle
                 else -> CodexTypography.bodyChat.copy(fontWeight = FontWeight.SemiBold)
-            }, modifier = Modifier.semantics { heading() })
+            }, modifier = Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp).semantics { heading() })
         is MarkdownBlock.Quote -> StyledText(block.text, partial,
-            modifier = Modifier.fillMaxWidth().background(colors.surfaceElevated, CodexShapes.card)
-                .padding(horizontal = 14.dp, vertical = 10.dp), color = colors.textSecondary)
+            modifier = Modifier.fillMaxWidth().drawBehind {
+                drawLine(colors.accentPrimary.copy(alpha = .55f), androidx.compose.ui.geometry.Offset.Zero,
+                    androidx.compose.ui.geometry.Offset(0f, size.height), strokeWidth = 3.dp.toPx())
+            }.padding(start = 14.dp, top = 3.dp, bottom = 3.dp), color = colors.textSecondary)
         is MarkdownBlock.Callout -> MarkdownCallout(block, partial)
         is MarkdownBlock.ListItems -> Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid)) {
             block.entries.forEachIndexed { position, entry ->

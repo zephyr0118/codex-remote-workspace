@@ -22,12 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.MarkChatUnread
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.HorizontalDivider
@@ -125,10 +121,11 @@ internal fun HomeSessionRow(
             add(archive)
         }
     }
+    val hideProject = state.selectedProject.isNotEmpty() && state.selectedProject == thread.projectId
     if (available.isEmpty()) {
-        SessionCard(thread, now, pendingKind, open, modifier, selected, unread)
+        SessionCard(thread, now, pendingKind, open, modifier, selected, unread, hideProject)
     } else {
-        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected, unread)
+        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected, unread, hideProject)
     }
 }
 
@@ -143,6 +140,7 @@ private fun SwipeSessionCard(
     modifier: Modifier,
     selected: Boolean,
     unread: Boolean,
+    hideProject: Boolean,
 ) {
     val density = LocalDensity.current
     val width = with(density) { (swipeActionWidth * actions.size).toPx() }
@@ -198,7 +196,7 @@ private fun SwipeSessionCard(
             onOpen = { if (exposed) close() else onOpen() },
             modifier = Modifier.offset { IntOffset(drag.offset.takeIf(Float::isFinite)?.roundToInt() ?: 0, 0) }.then(semantics),
             selected = selected,
-            unread = unread,
+            unread = unread, hideProject = hideProject,
         )
     }
 }
@@ -212,6 +210,7 @@ private fun SessionCard(
     modifier: Modifier,
     selected: Boolean,
     unread: Boolean,
+    hideProject: Boolean,
 ) {
     val colors = CodexTheme.colors
     val time = remember(thread.updatedAt, now) { relativeTime(thread.updatedAt, now) }
@@ -226,25 +225,11 @@ private fun SessionCard(
         unread -> "新结果"
         else -> ""
     }
-    val icon = when {
-        pending -> Icons.Rounded.HourglassTop
-        thread.running -> Icons.Rounded.PlayArrow
-        unread -> Icons.Rounded.MarkChatUnread
-        thread.pinned -> Icons.Rounded.PushPin
-        thread.archived -> Icons.Rounded.Archive
-        else -> Icons.Rounded.ChatBubbleOutline
-    }
     val tint = when {
         pending -> colors.statusPending
         thread.running -> colors.statusRunning
-        unread || thread.pinned -> colors.accentPrimary
+        unread -> colors.accentPrimary
         else -> colors.textSecondary
-    }
-    val tile = when {
-        pending -> colors.statusPendingBg
-        thread.running -> colors.statusRunning.copy(alpha = .10f)
-        unread || thread.pinned -> colors.accentSoftBg
-        else -> colors.surfaceElevated
     }
     Surface(
         onClick = onOpen, modifier = modifier.fillMaxWidth().heightIn(min = 68.dp),
@@ -254,28 +239,25 @@ private fun SessionCard(
         Column {
             Row(Modifier.padding(vertical = 12.dp, horizontal = if (selected) 8.dp else 0.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.padding(top = 2.dp).size(36.dp).background(tile, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center) {
-                    Icon(icon, if (thread.pinned && status.isEmpty()) "已置顶" else null, Modifier.size(19.dp), tint = tint)
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (thread.pinned && status.isNotEmpty()) {
+                        if (thread.pinned) {
                             Icon(Icons.Rounded.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.accentPrimary)
                         }
+                        if (unread && !pending) StatusDot(colors.accentPrimary, false, 7.dp)
                         Text(remember(thread.title) { compactPreview(thread.title) }, Modifier.weight(1f), color = colors.textPrimary,
                             style = CodexTypography.listTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (time.isNotEmpty()) Text(time, color = colors.textTertiary, style = CodexTypography.captionMeta, maxLines = 1)
                     }
                     if (thread.preview.isNotBlank() && thread.preview != thread.title) {
                         Text(thread.preview, color = colors.textSecondary, style = CodexTypography.preview,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            maxLines = if (pending || thread.running || unread) 2 else 1, overflow = TextOverflow.Ellipsis)
                     }
-                    if (project.isNotBlank() || status.isNotEmpty()) {
+                    if (project.isNotBlank() && !hideProject || status.isNotEmpty()) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (project.isNotBlank()) {
+                            if (project.isNotBlank() && !hideProject) {
                                 Icon(Icons.Rounded.Folder, null, Modifier.size(14.dp), tint = colors.textTertiary)
                                 Text(project, Modifier.weight(1f), color = colors.textTertiary, style = CodexTypography.captionMeta,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -288,7 +270,7 @@ private fun SessionCard(
                     }
                 }
             }
-            HorizontalDivider(Modifier.padding(start = 48.dp), thickness = CodexSpacing.hairline, color = colors.borderSubtle)
+            HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         }
     }
 }

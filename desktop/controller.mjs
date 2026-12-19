@@ -54,6 +54,10 @@ const deltaMethods = new Set([
 
 const nativePrefix = "codex-remote-bridge:";
 const replyBudget = 600_000;
+// A page must fit even without gzip, with room for Base64 and the response wrapper.
+const sidebarPageBytes = 384 * 1024;
+const sidebarMaxBytes = 8 * 1024 * 1024;
+const replayPageBudget = replyBudget - 8192;
 const activityBudget = 2_000_000;
 const eventLimit = 3000;
 const sidebarTtl = 30_000;
@@ -134,6 +138,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
     directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
   }) : undefined;
   const sidebarHistory = new Map();
+  // Keep one encoded snapshot per revision at most. The weak keys expire with sidebarHistory.
+  const sidebarBuffers = new WeakMap();
   const stopPreferenceWatch = sidebarHome ? watchSidebarPreferences(sidebarHome, (ownerChanged) => {
     if (ownerChanged) observeAccount();
     else invalidateSidebar();
@@ -247,6 +253,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
     const revision = sidebarRevision;
     const promise = getSidebar(sidebarHome, rpc, readMetadata, rendererSidebarFile, loadSidebarCatalog).then((data) => {
       if (revision === sidebarRevision) {
+        // A metadata refresh can rebuild an identical directory while a phone reads
+        // its next page. Keep the original object (and its encoded bytes) in that case.
+        data = sidebarHistory.get(data.revision) ?? data;
         sidebarCache = { time: Date.now(), data };
         sidebarHistory.delete(data.revision);
         sidebarHistory.set(data.revision, data);
@@ -260,7 +269,25 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return promise;
   }
 
+  function sidebarPage(snapshot, offset, initial) {
+    if (!snapshot || !Number.isSafeInteger(offset) || offset < 0 || offset % sidebarPageBytes !== 0) {
+      throw new Error("目录版本已过期或位置无效，请刷新");
+    }
+    let buffer = sidebarBuffers.get(snapshot);
+    if (!buffer && initial) {
+      buffer = Buffer.from(initial);
+      if (buffer.length > sidebarMaxBytes) throw new Error("目录过大，请使用搜索查找会话");
+      sidebarBuffers.set(snapshot, buffer);
+    }
+    if (!buffer || offset >= buffer.length) throw new Error("目录分块已过期，请刷新");
+    return { sidebarPage: 1, revision: snapshot.revision, offset, bytes: buffer.length,
+      data: buffer.subarray(offset, offset + sidebarPageBytes).toString("base64") };
+  }
+
   async function sidebar(params) {
+    if (params.paged === true && Object.hasOwn(params, "pageRevision")) {
+      return sidebarPage(sidebarHistory.get(params.pageRevision), params.offset);
+    }
     const revision = typeof params.revision === "string" && /^[\w-]{1,80}$/u.test(params.revision) ? params.revision : undefined;
     const owner = accountRevision;
     let timer;
@@ -278,7 +305,13 @@ export function createController({ send, deliver, experimental = false, sidebarH
           else if (Array.isArray(item?.children)) nodes.push(...item.children);
         }
       }
-      return sidebarResponse(data, revision, sidebarHistory.get(revision));
+      const value = sidebarResponse(data, revision, sidebarHistory.get(revision));
+      if (params.paged !== true || value.unchanged) return value;
+      const encoded = JSON.stringify(value);
+      if (Buffer.byteLength(encoded) <= replayPageBudget) return value;
+      // Always page a full snapshot, never a patch whose base could expire mid-transfer.
+      const pinned = sidebarHistory.get(data.revision);
+      return sidebarPage(pinned, 0, value === data ? encoded : JSON.stringify(data));
     } finally { clearTimeout(timer); }
   }
 
@@ -318,7 +351,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   function publishEvent(method, params) {
     const message = { type: "event", method, params: removeUnpublishedDetails(params), seq: ++seq, epoch };
     const bytes = encodeSize(message);
-    if (bytes > replyBudget) {
+    if (bytes > replayPageBudget) {
       const replacement = { type: "event", method: "remote/reload", params: { threadId: params?.threadId }, seq, epoch };
       replay.push({ message: replacement, bytes: encodeSize(replacement) });
       replayBytes += replay.at(-1).bytes;
@@ -491,7 +524,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (complete) for (const entry of replay) {
       if (entry.message.seq <= after) continue;
       if (entry.message.seq > target) break;
-      if (bytes + entry.bytes > replyBudget - 8192) break;
+      if (bytes + entry.bytes > replayPageBudget) break;
       bytes += entry.bytes + 1;
       messages.push(entry.message);
     }
@@ -592,7 +625,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
       features: { serviceTiers: true, compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
-        sidebar: { incremental: true, threadMetadata: true }, wakeNotifications: true,
+        sidebar: { incremental: true, threadMetadata: true, paged: true }, wakeNotifications: true,
         ...(accountSwitch ? { accountSwitch: true } : {}) },
       };
     }

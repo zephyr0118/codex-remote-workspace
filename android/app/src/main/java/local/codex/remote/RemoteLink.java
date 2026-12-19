@@ -111,6 +111,9 @@ public final class RemoteLink {
     private long lastFrameAt;
     private int failures;
     private String epoch;
+    private boolean pagedSidebar;
+
+    void setPagedSidebar(boolean supported) { pagedSidebar = supported; }
 
     public RemoteLink(Listener listener) {
         this.listener = listener;
@@ -529,6 +532,68 @@ public final class RemoteLink {
     }
 
     public Runnable request(String method, JSONObject params, String operationId, boolean cancellable, DetailedResult complete) {
+        if (!pagedSidebar || !DesktopSidebar.GET.equals(method) || operationId != null) {
+            return requestFrame(method, params, operationId, cancellable, complete);
+        }
+        JSONObject options = Json.of("paged", true, "revision", Json.string(params, "revision"));
+        SidebarRead read = new SidebarRead(complete);
+        read.fetch(options);
+        return read::cancel;
+    }
+
+    private static final ExecutorService DIRECTORY = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "codex-sidebar-pages");
+        worker.setDaemon(true);
+        return worker;
+    });
+
+    private final class SidebarRead {
+        private final SidebarPages pages = new SidebarPages();
+        private final DetailedResult callback;
+        private final WebSocket owner = socket;
+        private final String version = epoch;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private Runnable current;
+
+        SidebarRead(DetailedResult callback) { this.callback = callback; }
+
+        void cancel() {
+            cancelled.set(true);
+            main.post(() -> { if (current != null) current.run(); });
+        }
+
+        void fetch(JSONObject options) {
+            if (cancelled.get()) return;
+            current = requestFrame(DesktopSidebar.GET, options, null, true, (value, error, code) -> {
+                if (cancelled.get()) return;
+                if (error != null || value == null || !value.has("sidebarPage")) {
+                    if (error == null && options.has("pageRevision")) fail();
+                    else callback.done(value, error, code);
+                    return;
+                }
+                DIRECTORY.execute(() -> {
+                    if (cancelled.get()) return;
+                    try {
+                        JSONObject result = pages.append(value);
+                        main.post(() -> {
+                            if (cancelled.get()) return;
+                            if (owner != socket || !java.util.Objects.equals(version, epoch)) fail();
+                            else if (result == null) fetch(pages.next());
+                            else callback.done(result, null, null);
+                        });
+                    } catch (Exception invalid) {
+                        main.post(this::fail);
+                    }
+                });
+            });
+        }
+
+        void fail() {
+            if (!cancelled.get()) callback.done(null, "目录分块失效，请刷新重试。", "SIDEBAR_CHANGED");
+        }
+    }
+
+    private Runnable requestFrame(String method, JSONObject params, String operationId, boolean cancellable, DetailedResult complete) {
         Runnable noCancellation = () -> {};
         if (socket == null || state != State.ONLINE || !ready || config == null) {
             complete.done(null, "连接尚未就绪。", "NOT_SENT");

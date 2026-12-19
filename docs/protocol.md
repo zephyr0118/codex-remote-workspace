@@ -14,6 +14,12 @@
 
 `remote/sidebar/get` 可传 `revision`。目录一致时返回 `unchanged: true`。桥接仍保留客户端版本时，返回 `baseRevision` 和 `patches`。每项补丁按 `path` 定位父目录，以 `order` 重排子项，并从 `nodes` 应用新增与变更项。客户端无法校验版本或完整应用时，重新请求目录。会话历史可在已知轮次和条目后继续读取，流式事件仍在长连接中实时到达。
 
+#### 大目录分块与兼容
+
+只有桥接声明 `features.sidebar.paged` 后，新客户端才在首个目录请求上附带 `paged: true`。未变化、普通全量、较小补丁保留原格式。若选定响应编码后超过 591,808 字节，桥接固定同一 revision 的完整 UTF-8 快照，再按 384 KiB 切片。分块以 `sidebarPage: 1`、`revision`、`bytes`、`offset`、`data` 返回，偏移和总长都按原始字节计，最后一项为标准 Base64。后续请求带 `paged: true`、`pageRevision` 和下一个 `offset`，不依赖最新目录的排序。传输仍经过原有认证、加密和帧上限检查。
+
+首块必须从零开始。客户端仅在收到完整快照且版本、长度、顺序、UTF-8、目录结构及连接世代均有效时更新目录。单次组装上限为 8 MiB，解析仍限制 20,000 个节点、32 层。快照过期、换线、缺块等情况放弃本次读取，刷新时重新协商。旧端不启用分块。单条回放事件超过同一页预算时，桥接保留序号并用 `remote/reload` 引导重新读取，防止回放游标原地循环。
+
 带有 `updatedAt` 的会话目录项可按 Unix 毫秒排序。缺少该字段时，客户端可沿用目录顺序。
 
 若 `remote/status` 宣布 `remote/project/create`，手机可以给该方法传入 `{name}`。Windows 目录选择器打开后，桥接返回 `{pending:true, requestId}`。通过同一个 `requestId` 关联后续 `remote/project/create/result` 事件，其参数包含 `ok`，并在成功时带回 `project`，取消时包含 `cancelled`，失败时附带 `error`。只有 Windows 用户选择的目录会提交给 App Server。项目列表更新仍走目录修订号和同步流程。

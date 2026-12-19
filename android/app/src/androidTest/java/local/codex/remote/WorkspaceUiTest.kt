@@ -356,6 +356,50 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun expandedProgressDoesNotInvalidateTheFollowingReply() {
+        val timeline = Timeline()
+        fun reply(id: String, phase: String, body: String) {
+            timeline.accept("item/completed", Json.of("turnId", "turn", "item",
+                Json.of("type", "agentMessage", "phase", phase, "id", id, "text", body)))
+        }
+        for (i in 1..17) reply("step-$i", "commentary", "已核对 **第 $i 步** 的改动。")
+        reply("result", "final_answer", "## 检查结果\n\n目录和会话均已核对完成。\n\n- 历史顺序正确\n- 草稿已保留")
+        val session = SessionUiState("test", "测试会话", connection = ConnectionState(),
+            rows = timeline.view().rows(), latestTurn = "turn", history = HistoryUiState(loaded = true))
+        val jump = mutableStateOf(false)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        ChatMessageList(session, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}),
+                            Modifier.safeDrawingPadding(), jumpToLatest = jump.value,
+                            onJumpHandled = { jump.value = false })
+                    }
+                }
+            }
+            await("检查结果")
+            tap("展开过程消息")
+            await("收起过程消息")
+            scenario.onActivity { jump.value = true }
+            await("收起第 17 条过程消息")
+            await("引用回复")
+            SystemClock.sleep(1_500)
+            val draws = java.util.concurrent.atomic.AtomicInteger()
+            val observer = android.view.ViewTreeObserver.OnDrawListener { draws.incrementAndGet() }
+            scenario.onActivity { it.window.decorView.viewTreeObserver.addOnDrawListener(observer) }
+            try {
+                SystemClock.sleep(2_000)
+            } finally {
+                scenario.onActivity { it.window.decorView.viewTreeObserver.removeOnDrawListener(observer) }
+            }
+            android.util.Log.i("ProgressReplyQA", "idleDrawsInTwoSeconds=" + draws.get())
+            capture("expanded-progress-reply")
+            assertTrue("Unrequested redraw loop: " + draws.get(), draws.get() < 10)
+            assertTrue(findNow("检查结果") != null)
+            assertTrue(findNow("收起第 17 条过程消息") != null)
+        }
+    }
+
     @Test fun collapsingOneProcessMessageKeepsItsNeighborsAndFollowUpInOrder() {
         val timeline = Timeline()
         fun progress(id: String, text: String) {
@@ -1209,10 +1253,10 @@ class WorkspaceUiTest {
         assumeTrue(file == "codex-local-format-qa.json")
         ActivityScenario.launch(MainActivity::class.java).use {
             tap("打开导航")
-            val settings = await("连接设置")
-            assertTrue(generateSequence(settings) { it.parent }.any {
-                it.isClickable && it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            })
+            val settings = awaitNode("连接入口") {
+                it.isVisibleToUser && (matches(it, "连接设置", true) || matches(it, "连接电脑", true))
+            }
+            tapNode(settings)
             await("连接电脑")
             scrollUntil("选择配对文件", towardStart = false)
             tap("选择配对文件")
@@ -1220,8 +1264,10 @@ class WorkspaceUiTest {
                 val roots = findNow("Show roots") ?: findNow("显示根目录")
                 if (roots != null) {
                     tapNode(roots)
-                    tap("Android SDK built for x86_64")
-                    tap("Download")
+                    tapNode(awaitNode("Downloads") {
+                        it.isVisibleToUser && (matches(it, "Downloads", true) || matches(it, "下载", true))
+                    })
+                    if (findNow("List view") != null) tap("List view")
                 }
             }
             tap(file)
@@ -1513,8 +1559,22 @@ class WorkspaceUiTest {
 
     private fun sendFixture(prompt: String, end: String) {
         enterFixturePrompt(prompt)
-        await(end, exact = false)
-        await("引用回复")
+        // Manual reading is intentional. Long replies can put the marker and the
+        // reply toolbar beyond the LazyColumn composition window, even on a fresh turn.
+        val until = SystemClock.uptimeMillis() + 50_000L
+        while (SystemClock.uptimeMillis() < until) {
+            if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+            val root = automation.rootInActiveWindow
+            if (root != null) {
+                if (find(root) { it.isVisibleToUser && matches(it, end, false) } != null &&
+                    find(root) { it.isVisibleToUser && matches(it, "引用回复", true) } != null) return
+                val jump = find(root) { it.isVisibleToUser &&
+                    (matches(it, "有新回复", true) || matches(it, "回到最新", true)) }
+                if (jump != null) tapNode(jump)
+            }
+            SystemClock.sleep(320L)
+        }
+        throw AssertionError("Missing visible response marker or reply toolbar after navigating to $end")
     }
 
     private fun scrollUntil(label: String, towardStart: Boolean, alternative: String? = null) {

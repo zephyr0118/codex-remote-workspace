@@ -23,6 +23,41 @@ class ChatRowIndexTest {
         settled, false, false, false, 0L, 7L, emptyList(), answers, fallback, text, null, emptyList(), emptyList(), phase,
     )
 
+    @Test fun reuseChecksEarlierChangesAndHiddenOutput() {
+        val prefix = List(160) { row("old-$it") }
+        val projector = ChatRowProjector()
+        val answer = ConversationQuestions.Reply("call", 2, "是否继续", "否")
+        val amended = prefix.toMutableList().apply { set(63, row("answer", answers = listOf(answer))) }
+        for ((position, text) in listOf("首字", "继续", "更改", "::done{}", "最后", "").withIndex()) {
+            val rows = (if (position < 2) prefix else amended) + row("live", turn = "now", text = text, settled = false)
+            val expected = indexChatRows(rows, "now", "past")
+            val actual = projector.update(rows, "now", "past")
+            assertSame(expected.latestReply, actual.latestReply)
+            assertSame(expected.resultReply, actual.resultReply)
+            assertEquals(expected.answers, actual.answers)
+            assertEquals(expected.replyMark, actual.replyMark)
+            assertEquals(expected.runningReplies, actual.runningReplies)
+            assertEquals(expected.hasActiveText, actual.hasActiveText)
+            assertEquals(listOf("live"), projector.requests(emptyMap()).map { it.rowId })
+        }
+        assertTrue(projector.update(prefix, "", null).runningReplies.isEmpty())
+        assertTrue(projector.requests(emptyMap()).isEmpty())
+    }
+
+    @Test fun processStreamingStaysOutOfTheSharedReplyCache() {
+        val projector = ChatRowProjector()
+        val progress = List(40) { i ->
+            row("progress-$i", turn = "now", phase = listOf("commentary", "partial_answer", "partialAnswer")[i % 3],
+                settled = false)
+        }
+        val index = projector.update(progress + row("result", turn = "now", settled = false), "now", null)
+        assertTrue(index.hasActiveText)
+        assertEquals(41, index.runningReplies.size)
+        assertEquals(listOf("result"), projector.requests(emptyMap()).map { it.rowId })
+        projector.update(progress, "now", null)
+        assertTrue(projector.requests(emptyMap()).isEmpty())
+    }
+
     @Test fun readsEachRowOnceEvenWithoutAnUnreadTurn() {
         val old = row("old")
         val live = row("live", turn = "now", settled = false)

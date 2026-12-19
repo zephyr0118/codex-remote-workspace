@@ -131,10 +131,10 @@ internal fun ChatHistorySearchSheet(
                 else -> "未找到匹配消息"
             }
             Text(status, Modifier.weight(1f), color = colors.textSecondary, style = CodexTypography.captionMeta)
-            if (history.canLoadEarlier && ready && history.error.isNotEmpty()) {
+            if (history.canLoadEarlier && ready && term.isNotEmpty()) {
                 TextButton(onClick = { keyboard?.hide(); onLoadEarlier() }, enabled = !history.loading,
                     modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text("重试载入")
+                    Text(if (history.error.isNotEmpty()) "重试载入" else "查找更早")
                 }
             }
         }
@@ -148,15 +148,24 @@ internal fun ChatHistorySearchSheet(
             verticalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
         ) {
             items(matches.orEmpty(), key = { it.row.id() }) { hit ->
-                Surface(onClick = { keyboard?.hide(); onOpen(hit.row) }, shape = CodexShapes.card,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), color = colors.surfaceElevated) {
+                Surface(onClick = { keyboard?.hide(); onOpen(hit.row) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), color = colors.surfaceBase) {
                     val label = buildAnnotatedString {
                         append(hit.snippet)
                         addStyle(SpanStyle(color = colors.accentPrimary, fontWeight = FontWeight.SemiBold),
                             hit.match.first, hit.match.last + 1)
                     }
-                    Text(label, Modifier.padding(CodexSpacing.compact), style = CodexTypography.bodyDefault,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    androidx.compose.foundation.layout.Column {
+                        androidx.compose.material3.HorizontalDivider(color = colors.borderSubtle, thickness = CodexSpacing.hairline)
+                        val source = when {
+                            hit.row.type() == "userMessage" -> "你"
+                            hit.row.phase() in listOf("commentary", "partial_answer", "partialAnswer") -> "执行过程"
+                            else -> "Codex"
+                        }
+                        Text(source, Modifier.padding(top = 10.dp), color = colors.textSecondary, style = CodexTypography.captionMeta)
+                        Text(label, Modifier.padding(top = 4.dp, bottom = 10.dp), style = CodexTypography.bodyDefault,
+                            maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

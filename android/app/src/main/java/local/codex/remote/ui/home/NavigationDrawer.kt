@@ -173,10 +173,7 @@ private fun DrawerContent(
     }
     var showAllMatches by remember(search) { mutableStateOf(false) }
     val matchingThreads = remember(state.threads, search) {
-        if (search.isEmpty()) emptyList() else state.threads.filter {
-            it.title.contains(search, ignoreCase = true) || it.projectName.contains(search, ignoreCase = true) ||
-                it.workingDirectory.contains(search, ignoreCase = true)
-        }
+        if (search.isEmpty()) emptyList() else state.threads.filter { it.matchesLocal(search) }
     }
     fun navigate(action: () -> Unit) {
         focus.clearFocus()

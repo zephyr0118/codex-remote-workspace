@@ -31,7 +31,10 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -77,6 +80,17 @@ import local.codex.remote.ui.theme.CodexTypography
 private val chatItemTypes = setOf("agentMessage", "userMessage")
 internal fun Timeline.RenderRow.isChatMessage(): Boolean = type() in chatItemTypes
 
+internal enum class ActivityFilter(val label: String) {
+    ALL("全部"), COMMANDS("命令"), FILES("文件"), FAILED("失败");
+
+    fun matches(row: Timeline.RenderRow) = when (this) {
+        ALL -> true
+        COMMANDS -> row.type() == "commandExecution"
+        FILES -> row.type() == "fileChange"
+        FAILED -> row.exitCode()?.let { it != 0 } == true || row.status().substringBefore(" · ") == "failed"
+    }
+}
+
 @Composable
 fun ChatActivityList(
     state: SessionUiState,
@@ -85,11 +99,17 @@ fun ChatActivityList(
     focusRowId: String? = null,
     onFocusConsumed: () -> Unit = {},
 ) {
-    val activities = remember(state.rows) { state.rows.filterNot { it.isChatMessage() || isInternalDirectiveOnly(it.text()) } }
-    val list = rememberLazyListState()
+    val all = remember(state.rows) { state.rows.filterNot { it.isChatMessage() || isInternalDirectiveOnly(it.text()) } }
+    var filter by rememberSaveable(state.threadId) { mutableStateOf(ActivityFilter.ALL) }
+    val visible = if (focusRowId != null) ActivityFilter.ALL else filter
+    val activities = remember(all, visible) {
+        if (visible == ActivityFilter.ALL) all else all.filter(visible::matches)
+    }
+    val list = key(visible) { rememberLazyListState() }
     val historyOffset = if (state.history.hasEarlierMessagesControl()) 1 else 0
     LaunchedEffect(focusRowId, activities, historyOffset) {
         if (focusRowId != null) {
+            filter = ActivityFilter.ALL
             val target = activities.indexOfFirst { it.id() == focusRowId }
             if (target >= 0) {
                 list.scrollToItem(target + historyOffset)
@@ -97,19 +117,34 @@ fun ChatActivityList(
             }
         }
     }
-    if (activities.isEmpty() && state.history.loaded && !state.history.loading && !state.history.canLoadEarlier &&
+    if (all.isEmpty() && state.history.loaded && !state.history.loading && !state.history.canLoadEarlier &&
         state.history.error.isEmpty()) {
         Box(modifier.fillMaxSize().padding(CodexSpacing.pageHorizontal), contentAlignment = Alignment.Center) {
             Text("当前会话暂无执行过程", style = CodexTypography.bodyDefault, color = CodexTheme.colors.textSecondary)
         }
-    } else LazyColumn(state = list, modifier = modifier.fillMaxSize().background(CodexTheme.colors.bgCanvas),
-        contentPadding = PaddingValues(horizontal = CodexSpacing.pageHorizontal, vertical = CodexSpacing.compact),
-        verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
-        if (historyOffset != 0) item(key = "activity-history") { EarlierMessages(state.history, actions) }
-        items(activities, key = { it.id() }, contentType = { it.type() }) { row ->
-            Surface(Modifier.fillMaxWidth(), shape = CodexShapes.card, color = CodexTheme.colors.surfaceBase,
-                border = BorderStroke(CodexSpacing.hairline, CodexTheme.colors.borderSubtle)) {
+    } else Column(modifier.fillMaxSize()) {
+        val colors = CodexTheme.colors
+        if (all.size > 1 || filter != ActivityFilter.ALL) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (choice in ActivityFilter.entries) {
+                    val count = remember(all, choice) { all.count(choice::matches) }
+                    FilterChip(selected = filter == choice, onClick = { filter = choice },
+                        enabled = count > 0 || choice == ActivityFilter.ALL,
+                        label = { Text("${choice.label} $count", style = CodexTypography.captionMeta) },
+                        shape = CodexShapes.pill)
+                }
+            }
+        }
+        LazyColumn(state = list, modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(bottom = CodexSpacing.compact)) {
+            if (historyOffset != 0) item(key = "activity-history") { EarlierMessages(state.history, actions) }
+            if (activities.isEmpty() && filter != ActivityFilter.ALL) item {
+                Text("已载入记录中没有匹配项", Modifier.padding(16.dp), color = colors.textSecondary)
+            }
+            items(activities, key = { it.id() }, contentType = { it.type() }) { row ->
                 ActivityItem(row, state.activeTurn, actions)
+                HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = CodexSpacing.hairline, color = colors.borderSubtle)
             }
         }
     }
@@ -138,7 +173,7 @@ internal fun ProcessMessages(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Rounded.ViewList, null, Modifier.size(20.dp), tint = colors.textSecondary)
+            Icon(Icons.AutoMirrored.Rounded.ViewList, null, Modifier.size(20.dp), tint = colors.textSecondary)
             Text("过程消息（${group.rows.size}）", Modifier.weight(1f),
                 style = CodexTypography.tabLabel, color = colors.textSecondary, maxLines = 1)
             if (!expanded && running && group.rows.any { !it.settled() }) {
@@ -263,7 +298,9 @@ private fun ActivityItem(row: Timeline.RenderRow, activeTurn: String, actions: C
                     Modifier.size(16.dp), tint = colors.textTertiary)
             }
         }
-        val detailText = if (type == "commandExecution") compactCommandDisplay(row.detail()) else compactPreview(row.detail())
+        val detailText = remember(type, row.detail()) {
+            if (type == "commandExecution") compactCommandDisplay(row.detail()) else compactPreview(row.detail())
+        }
         if (detailText.isNotBlank()) Text(detailText, style = if (type == "commandExecution") CodexTypography.codeBlock else CodexTypography.captionMeta,
             color = colors.textSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
         if ((type == "reasoning" || type == "plan" || type == "agentMessage") && row.text().isNotBlank()) {

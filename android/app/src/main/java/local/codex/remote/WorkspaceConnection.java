@@ -420,6 +420,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private void readFeatures(JSONObject features) {
         JSONObject sidebar = features == null ? null : features.optJSONObject("sidebar");
         sidebarHasThreadMetadata = sidebar != null && sidebar.optBoolean("threadMetadata");
+        link.setPagedSidebar(sidebar != null && sidebar.optBoolean("paged"));
     }
 
     private void replay(int connection, ReplayWindow window, int page) {

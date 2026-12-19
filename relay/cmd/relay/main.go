@@ -515,7 +515,9 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 			s.close(closeCode, closeReason)
 			return
 		}
-		if frame == websocket.TextMessage && len(data) <= 256 {
+		// A compact sealed frame cannot be a control frame. Still validate the
+		// entire envelope below before forwarding even a single byte.
+		if frame == websocket.TextMessage && len(data) <= 256 && !bytes.HasPrefix(data, []byte(`{"sealed":"`)) {
 			if kind, ok := decodeField(data, "type"); ok && kind == "ping" {
 				select {
 				case s.appPong <- struct{}{}:
@@ -642,6 +644,14 @@ func validEnvelope(raw []byte) bool {
 	return ok && validBase64(value)
 }
 
+var base64Alphabet = func() [256]bool {
+	var allowed [256]bool
+	for _, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") {
+		allowed[c] = true
+	}
+	return allowed
+}()
+
 func validBase64[T ~[]byte | ~string](value T) bool {
 	// A sealed message always contains a 12-byte nonce and a 16-byte authentication tag.
 	if len(value) < 40 || len(value)%4 != 0 {
@@ -652,8 +662,7 @@ func validBase64[T ~[]byte | ~string](value T) bool {
 		end--
 	}
 	for i := range end {
-		c := value[i]
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
+		if !base64Alphabet[value[i]] {
 			return false
 		}
 	}

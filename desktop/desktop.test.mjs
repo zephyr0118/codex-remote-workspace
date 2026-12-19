@@ -1454,3 +1454,73 @@ test("sidebar refreshes threads while reusing the project catalog until it chang
     await rm(folder, { force: true, recursive: true });
   }
 });
+
+test("an event just below the wire budget never stalls a replay cursor", async () => {
+  const bridge = fixture();
+  try {
+    const { epoch } = (await bridge.request("remote/status")).result;
+    const threadId = randomUUID();
+    bridge.controller.desktopOutput({ method: "turn/diff/updated", params: { threadId, diff: "x".repeat(595000) } });
+    const { result } = await bridge.request("remote/sync", { epoch, after: 0 });
+    assert.equal(result.nextAfter, 1);
+    assert.equal(result.events[0].method, "remote/reload");
+    assert.equal(result.events[0].params.threadId, threadId);
+    assert.equal(result.hasMore, false);
+  } finally { bridge.controller.close(); }
+});
+
+test("large mobile catalog pins a bounded full snapshot across page requests", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "codex-remote-pages-"));
+  const threads = Array.from({ length: 5000 }, (_, i) => ({ id: randomUUID(), name: "项目测试".repeat(9) + i }));
+  const pending = new Map();
+  const controller = createController({
+    sidebarHome: folder,
+    readMetadata: async () => ({ preferences: { complete: true, global: {}, owner: {}, expanded: {} },
+      placement: { complete: true, threads: [] } }),
+    send({ id, method, params }) {
+      const start = Number(params.cursor ?? 0);
+      const data = method === "thread/list" ? threads.slice(start, start + 150) : [];
+      const nextCursor = data.length === 150 ? String(start + 150) : null;
+      queueMicrotask(() => controller.desktopOutput({ id, result: { data, nextCursor } }));
+    },
+    deliver(message) { pending.get(message.id)?.(message); },
+  });
+  const request = params => new Promise(resolve => {
+    const id = randomUUID();
+    pending.set(id, resolve);
+    controller.receive({ id, method: "remote/sidebar/get", params });
+  });
+  try {
+    const { result: first } = await request({ paged: true });
+    assert.equal(first.sidebarPage, 1);
+    assert.equal(first.offset, 0);
+    const page = { paged: true, pageRevision: first.revision };
+    assert.equal((await request({ ...page, offset: 42 })).ok, false);
+    assert.equal((await request({ ...page, pageRevision: "missing", offset: 0 })).ok, false);
+    const bytes = [Buffer.from(first.data, "base64")];
+    controller.desktopOutput({ method: "project/changed", params: {} });
+    const same = await request({ paged: true, revision: first.revision });
+    assert.equal(same.result.unchanged, true);
+    assert.equal((await request({ ...page, offset: bytes[0].length })).result.revision, first.revision);
+    threads[0].name = "new";
+    controller.desktopOutput({ method: "project/changed", params: {} });
+    assert.notEqual((await request({ paged: true })).result.revision, first.revision);
+    for (let offset = bytes[0].length; offset < first.bytes;) {
+      const response = await request({ ...page, offset });
+      assert(Buffer.byteLength(JSON.stringify(response)) < 600000);
+      assert.equal(response.result.revision, first.revision);
+      assert.equal(response.result.offset, offset);
+      const data = Buffer.from(response.result.data, "base64");
+      assert(data.length);
+      bytes.push(data);
+      offset += data.length;
+    }
+    const all = JSON.parse(Buffer.concat(bytes));
+    assert.equal(all.roots[0].children.length, threads.length);
+    assert.notEqual(all.roots[0].children[0].label, "new");
+    assert.equal(all.revision, first.revision);
+  } finally {
+    controller.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});

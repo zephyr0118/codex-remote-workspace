@@ -36,7 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -187,7 +187,7 @@ internal fun ChatComposer(
     var expanded by rememberSaveable(threadId) { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val border by animateColorAsState(if (focused) colors.accentPrimary.copy(alpha = .65f) else colors.borderStrong, tween(180), label = "输入框轮廓")
+    val border by animateColorAsState(if (focused) colors.accentPrimary.copy(alpha = .65f) else colors.borderSubtle, tween(180), label = "输入框轮廓")
     val keyboard = LocalSoftwareKeyboardController.current
     var editor by remember(threadId) { mutableStateOf(TextFieldValue(composer.text, TextRange(composer.text.length))) }
     LaunchedEffect(composer.text, threadId) {
@@ -219,8 +219,8 @@ internal fun ChatComposer(
     Surface(
         modifier = modifier.fillMaxWidth()
             .padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = 10.dp),
-        shape = CodexShapes.composer, color = colors.surfaceBase,
-        border = BorderStroke(1.dp, border), shadowElevation = 1.dp,
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp), color = colors.bgCanvas,
+        border = BorderStroke(1.dp, border),
     ) {
         Column {
             val hasInputNow = editor.text.isNotBlank() || composer.attachments.isNotEmpty()
@@ -297,7 +297,7 @@ internal fun ChatComposer(
                         if (editor.text.isEmpty()) {
                             Text(
                                 "给 Codex 发消息…",
-                                color = colors.textSecondary, style = CodexTypography.bodyDefault,
+                                color = colors.textSecondary, style = CodexTypography.bodyChat,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -373,6 +373,10 @@ internal fun ChatComposer(
                     Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.compact, bottom = CodexSpacing.grid),
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
                 ) {
+                    if (canQueue && steerSupported && canSteer && LocalDensity.current.fontScale <= 1.1f) {
+                        Text("本轮仍在执行", Modifier.weight(1f), style = CodexTypography.captionMeta,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     if (canQueue) OutlinedButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
@@ -457,7 +461,7 @@ private fun ComposerTools(
         BoxWithConstraints(Modifier.weight(1f)) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val iconOnly = maxWidth < 64.dp * scale
-            val showSparkle = maxWidth >= 156.dp * scale
+            val showSettings = maxWidth >= 156.dp * scale
             val showArrow = canChoose && maxWidth >= 104.dp * scale
             val summary = if (settings.isBlank()) modelName else "$modelName · $settings"
             Row(
@@ -465,13 +469,12 @@ private fun ComposerTools(
                     .clickable(enabled = canChoose, role = Role.Button,
                         onClickLabel = "选择模型与推理强度", onClick = actions.onChooseModel)
                     .padding(end = CodexSpacing.grid, top = CodexSpacing.grid, bottom = CodexSpacing.grid)
-                    .background(colors.surfaceElevated, CodexShapes.card)
                     .padding(horizontal = CodexSpacing.small, vertical = CodexSpacing.grid),
                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (showSparkle || iconOnly) {
-                    Icon(Icons.Rounded.AutoAwesome, if (iconOnly) summary else null,
+                if (showSettings || iconOnly) {
+                    Icon(Icons.Rounded.Tune, if (iconOnly) summary else null,
                         Modifier.size(18.dp), tint = if (canChoose) colors.accentPrimary else colors.textSecondary)
                 }
                 if (!iconOnly) Column(Modifier.weight(1f)) {

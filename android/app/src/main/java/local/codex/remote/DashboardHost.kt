@@ -426,7 +426,7 @@ internal class DashboardHost(
         val state = home.uiState.value
         if (state.synchronization.epoch != repository.synchronization.value.epoch) return
         val thread = if (state.connection.profileId == workspace.pairing()?.id()) {
-            (state.threads + state.archivedThreads).firstOrNull { it.id == id }
+            state.threads.firstOrNull { it.id == id } ?: state.archivedThreads.firstOrNull { it.id == id }
         } else null
         val seed = thread?.threadRecord() ?: Json.of("id", id)
         showChat(seed, thread?.archived == true, pending, requestId)
@@ -664,7 +664,11 @@ internal class DashboardHost(
                 inbox.turns[thread]?.let { turn -> repository.markResultSeen(profile, thread, turn) }
             }
         },
-        onPending = { showThread(it, pending = true) },
+        onPending = { thread, request ->
+            if (home.uiState.value.pending.any { it.id == request && it.threadId == thread }) {
+                showThread(thread, pending = true, requestId = request)
+            }
+        },
         onLoadOlderArchive = { home.loadArchive(earlier = true) },
         onDrawerQuery = home::editQuery,
         onInspector = { openInspector(it) },
@@ -727,6 +731,7 @@ internal class DashboardHost(
         val activeChat by navigation.chat.collectAsStateWithLifecycle()
         val accountState by accounts.uiState.collectAsStateWithLifecycle()
         val accountScope by repository.accountScope.collectAsStateWithLifecycle()
+        val synchronization by repository.synchronization.collectAsStateWithLifecycle()
         val showChat = activeChat != null
         val modal by sheet.collectAsStateWithLifecycle()
         val focus = LocalFocusManager.current
@@ -741,7 +746,7 @@ internal class DashboardHost(
         val recentChatKeys = remember { mutableListOf<String>() }
         val chatKey = activeChat?.key
         activeChat?.takeIf { currentChat(it) && it.desktopProfile == state.connection.profileId &&
-            it.accountScope == accountScope.orEmpty() && state.synchronization.epoch == repository.synchronization.value.epoch
+            it.accountScope == accountScope.orEmpty() && state.synchronization.epoch == synchronization.epoch
         }?.let { opened ->
             val context by opened.viewModel.projectContext.collectAsStateWithLifecycle()
             val id = opened.viewModel.threadId
@@ -772,6 +777,10 @@ internal class DashboardHost(
             }
         }
         val homeScope = "home/$accountKey"
+        androidx.lifecycle.compose.LifecycleStartEffect(home, showChat, state.destination) {
+            home.setPrefetchVisible(!showChat && state.destination == HomeDestination.HOME)
+            onStopOrDispose { home.setPrefetchVisible(false) }
+        }
         val accountAction = if (accountState.profile == state.connection.profileId &&
             (accountSwitchMethod in state.methods || accountState.pending != null)) ::openAccounts else null
         val accountLabel = accountState.catalog?.current?.label.orEmpty()
@@ -990,6 +999,16 @@ internal class DashboardHost(
             onConsumeRequest = { navigation.consumeRequest(opened.viewModel.threadId, opened.openRequest) },
             onBack = ::showHome,
             onNewThread = ::createThread,
+            sessionPicker = { dismiss ->
+                val catalog by home.uiState.collectAsStateWithLifecycle()
+                if (currentChat(opened) && catalog.connection.profileId == opened.desktopProfile) {
+                    val recent = navigation.recentSessions(opened)
+                    local.codex.remote.ui.home.SessionSwitcher(catalog, threadId, recent.keys.toList(),
+                        recent.filterValues { it }.keys, dismiss) { id ->
+                        if (currentChat(opened) && home.uiState.value.threads.any { it.id == id }) showThread(id)
+                    }
+                }
+            },
             onOpenThread = { thread ->
                 if (currentChat(opened)) {
                     workspace.appendThread(thread)
@@ -1062,6 +1081,14 @@ internal class WorkspaceNavigation : ViewModel() {
 
     // Sessions can still be uploading after the user returns to the drawer.
     fun hasActiveTransfer() = blocksPeerChange(sessions.values.asSequence().map { it.model.uiState.value.composer })
+
+    fun recentSessions(opened: Chat): Map<String, Boolean> = buildMap {
+        for ((key, saved) in sessions.entries.toList().asReversed()) {
+            if (key.profile != opened.desktopProfile || key.generation != opened.peerGeneration) continue
+            val draft = saved.model.uiState.value.composer
+            put(key.thread, draft.text.isNotBlank() || draft.quote.isNotBlank() || draft.attachments.isNotEmpty())
+        }
+    }
 
     fun advance() { revision++ }
 

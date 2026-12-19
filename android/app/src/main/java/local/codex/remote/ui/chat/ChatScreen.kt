@@ -29,6 +29,8 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -96,6 +98,7 @@ private sealed interface ChatOverlay {
     data object Export : ChatOverlay
     data object Queue : ChatOverlay
     data object Pending : ChatOverlay
+    data object Switch : ChatOverlay
     data object Search : ChatOverlay
     data object Rename : ChatOverlay
     data object Project : ChatOverlay
@@ -116,6 +119,7 @@ internal fun ChatScreen(
     onBack: () -> Unit,
     onNewThread: () -> Unit,
     onOpenThread: (JSONObject) -> Unit,
+    sessionPicker: @Composable (() -> Unit) -> Unit,
     onCamera: () -> Unit,
     onGallery: () -> Unit,
     onDocuments: () -> Unit,
@@ -343,7 +347,8 @@ internal fun ChatScreen(
                 jumpToLatest = true
                 viewModel.selectTab(SessionTab.CONVERSATION)
             }) { openSheet(ChatOverlay.More) }
-        ChatTabs(state.tab, running, changedFiles, viewModel::selectTab)
+        ChatTabs(state.tab, running, changedFiles, viewModel::selectTab,
+            onSearch = { openSheet(ChatOverlay.Search) }, onSwitch = { openSheet(ChatOverlay.Switch) })
         androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             tabs.SaveableStateProvider(state.tab.name) {
@@ -432,6 +437,7 @@ internal fun ChatScreen(
     }
 
     when (val current = sheet) {
+        ChatOverlay.Switch -> sessionPicker(::closeSheet)
         ChatOverlay.More -> {
             fun action(kind: ChatActionKind, label: String, method: String? = null, idle: Boolean = false, run: () -> Unit): ChatAction {
                 val enabled = (method == null || state.ready && method in state.methods) && (!idle || !running)
@@ -621,17 +627,16 @@ internal fun ChatTopBar(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                     Row(
-                        Modifier.background(dotColor.copy(alpha = .11f), CodexShapes.pill)
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
                     ) {
                         StatusDot(dotColor, status == ChatConnectionStatus.RUNNING, 6.dp)
                         Text(status.label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            style = CodexTypography.captionMeta, color = colors.textPrimary,
+                            style = CodexTypography.captionMeta, color = colors.textSecondary,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (projectName.isNotBlank()) {
+                        Text("·", style = CodexTypography.captionMeta, color = colors.textTertiary)
                         Text(projectName, Modifier.weight(1f), style = CodexTypography.captionMeta,
                             color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                     }
@@ -646,29 +651,42 @@ internal fun ChatTopBar(
 }
 
 @Composable
-private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit) {
+private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit,
+                     onSearch: () -> Unit, onSwitch: () -> Unit) {
     val colors = CodexTheme.colors
-    Row(Modifier.selectableGroup().fillMaxWidth().background(colors.surfaceBase)) {
-        SessionTab.entries.forEach { tab ->
-            val title = when (tab) {
-                SessionTab.CONVERSATION -> "对话"
-                SessionTab.ACTIVITY -> "执行过程"
-                SessionTab.DIFF -> "文件变更"
+    val scale = LocalDensity.current.fontScale
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val showSearch = maxWidth >= 316.dp * scale.coerceAtLeast(1f)
+        Row(Modifier.fillMaxWidth().background(colors.surfaceBase), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onSwitch) {
+                Icon(Icons.Rounded.SwapHoriz, "切换会话", Modifier.size(21.dp), tint = colors.textSecondary)
             }
-            WorkspaceTab(
-                label = title, selected = active == tab, onClick = { onSelect(tab) },
-                modifier = Modifier.weight(1f),
-                leading = {
-                    if (tab == SessionTab.ACTIVITY && running) StatusDot(colors.statusRunning, true, 6.dp)
-                },
-                trailing = {
-                    if (tab == SessionTab.DIFF && files > 0 && LocalDensity.current.fontScale <= 1.15f) {
-                        Text(if (files > 99) "99+" else files.toString(),
-                            Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp, vertical = 1.dp),
-                            style = CodexTypography.captionMeta, color = colors.accentPrimary, maxLines = 1)
+            Row(Modifier.selectableGroup().weight(1f)) {
+                SessionTab.entries.forEach { tab ->
+                    val title = when (tab) {
+                        SessionTab.CONVERSATION -> "对话"
+                        SessionTab.ACTIVITY -> "执行过程"
+                        SessionTab.DIFF -> "文件变更"
                     }
-                },
-            )
+                    WorkspaceTab(
+                        label = title, selected = active == tab, onClick = { onSelect(tab) },
+                        modifier = Modifier.weight(1f),
+                        leading = {
+                            if (tab == SessionTab.ACTIVITY && running) StatusDot(colors.statusRunning, true, 6.dp)
+                        },
+                        trailing = {
+                            if (tab == SessionTab.DIFF && files > 0 && LocalDensity.current.fontScale <= 1.15f) {
+                                Text(if (files > 99) "99+" else files.toString(),
+                                    Modifier.background(colors.accentSoftBg, CodexShapes.badge).padding(horizontal = 5.dp, vertical = 1.dp),
+                                    style = CodexTypography.captionMeta, color = colors.accentPrimary, maxLines = 1)
+                            }
+                        },
+                    )
+                }
+            }
+            if (showSearch) IconButton(onClick = onSearch) {
+                Icon(Icons.Rounded.Search, "在对话中查找", Modifier.size(20.dp), tint = colors.textSecondary)
+            }
         }
     }
 }

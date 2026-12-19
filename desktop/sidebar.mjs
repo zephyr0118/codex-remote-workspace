@@ -22,7 +22,11 @@ const array = (value) => Array.isArray(value) ? value : [];
 const label = (value, fallback) => typeof value === "string" && value.trim() ? value.trim().slice(0, 240) : fallback;
 const rankIndex = (values) => new Map(values.map((value, index) => [value, index]));
 const relativeRank = (rank, a, b) => (rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity);
-const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("base64url").slice(0, 24);
+const digest = (json) => createHash("sha256").update(json).digest("base64url").slice(0, 24);
+const hash = (value) => digest(JSON.stringify(value));
+// The serialized payload is a lower bound on the full snapshot including version and revision.
+// Keep only its size, never another copy of the desktop tree.
+const payloadBytes = new WeakMap();
 const millis = (value) => Number.isFinite(value) ? value * (value < 100_000_000_000 ? 1000 : 1) : 0;
 let sqlite;
 
@@ -352,10 +356,24 @@ export function projectSidebar(catalog, metadata) {
     ...(degradedReason ? { degradedReason } : {}),
   };
   const payload = { roots, source, ...(warning ? { warning } : {}), ...provenance };
-  return { version: 1, revision: hash(payload), ...payload };
+  const encoded = JSON.stringify(payload);
+  const snapshot = { version: 1, revision: digest(encoded), ...payload };
+  payloadBytes.set(snapshot, Buffer.byteLength(encoded));
+  return snapshot;
 }
 
 const nodeKey = (node) => node.kind === "folder" ? node.key : `thread:${node.threadId}`;
+
+// The key and kind were checked by the caller. Compare all remaining fields,
+// including future scalar properties. Only nested status needs structural comparison.
+function sameLeaf(left, right) {
+  for (const key in left) {
+    if (left[key] === right[key]) continue;
+    if (key !== "status" || JSON.stringify(left.status) !== JSON.stringify(right.status)) return false;
+  }
+  for (const key in right) if (!Object.hasOwn(left, key)) return false;
+  return true;
+}
 
 function differences(before, after, path = []) {
   const old = new Map(before.map((node) => [nodeKey(node), node]));
@@ -371,7 +389,7 @@ function differences(before, after, path = []) {
     } else if (node.kind === "folder") {
       if (previous.label !== node.label || previous.expanded !== node.expanded) nodes.push(node);
       else nested.push(...differences(previous.children, node.children, [...path, key]));
-    } else if (JSON.stringify(previous) !== JSON.stringify(node)) nodes.push(node);
+    } else if (!sameLeaf(previous, node)) nodes.push(node);
   }
   changed ||= nodes.length > 0;
   return changed ? [{ path, order, nodes }, ...nested] : nested;
@@ -383,7 +401,9 @@ export function sidebarResponse(current, revision, previous) {
   const { roots, ...metadata } = current;
   const patches = differences(previous.roots, roots);
   const delta = { ...metadata, baseRevision: revision, patches };
-  return Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(current)) ? delta : current;
+  const size = Buffer.byteLength(JSON.stringify(delta));
+  if (size < payloadBytes.get(current)) return delta;
+  return size < Buffer.byteLength(JSON.stringify(current)) ? delta : current;
 }
 
 export async function listNativePages(rpc, method, params = {}) {

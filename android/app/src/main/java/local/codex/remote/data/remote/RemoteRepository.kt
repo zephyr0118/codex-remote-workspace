@@ -199,6 +199,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         }
         pairing = config
         peerGeneration++
+        clearPeerMemory()
         outbox = null
         accountCache = null
         activeAccountScope.value = null
@@ -277,6 +278,10 @@ class RemoteRepository internal constructor(private val application: Context) : 
             sidecar = result.optString("bridgeMode") == "sidecar")
     }
 
+    // WorkspaceConnection publishes a new immutable JSON object only on a directory change.
+    private var directorySource: JSONObject? = null
+    private var directorySnapshot: JsonSnapshot? = null
+
     @MainThread
     fun publishCatalog(
         snapshot: JSONObject?,
@@ -289,7 +294,11 @@ class RemoteRepository internal constructor(private val application: Context) : 
         error: String,
         limited: Boolean,
     ) {
-        val sidebar = snapshot?.let { JsonSnapshot.capture(it) }
+        if (directorySource !== snapshot) {
+            directorySnapshot = snapshot?.let { JsonSnapshot.capture(it) }
+            directorySource = snapshot
+        }
+        val sidebar = directorySnapshot
         val old = catalogState.value
         val verifiedAt = if (verified && syncState.value.ready && (!old.verified || sidebar != old.snapshot))
             System.currentTimeMillis() else old.lastVerifiedAt
@@ -308,6 +317,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         accountCache = cache
         if (changed) {
             peerGeneration++
+            clearPeerMemory()
             if (activeAccountScope.value == "" && scope == "") resultInbox.clear()
             catalogState.value = CatalogState()
             pendingRequests.value = emptyList()
@@ -488,9 +498,13 @@ class RemoteRepository internal constructor(private val application: Context) : 
     private data class CachedModels(val scope: PeerScope, val items: List<ModelOptionUiState>, val savedAtMs: Long)
     private val memoryLock = Any()
     private data class MemoryThreadKey(val scope: PeerScope, val threadId: String)
-    private val memoryThreads = object : LinkedHashMap<MemoryThreadKey, CachedThreadHistory>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<MemoryThreadKey, CachedThreadHistory>?): Boolean =
-            size > 16
+    private val memoryThreads = LinkedHashMap<MemoryThreadKey, CachedThreadHistory>(24, 0.75f, true)
+
+    private fun clearPeerMemory() {
+        synchronized(memoryLock) { memoryThreads.clear() }
+        cachedModels = null
+        directorySnapshot = null
+        directorySource = null
     }
     @Volatile private var cachedModels: CachedModels? = null
 
@@ -501,8 +515,20 @@ class RemoteRepository internal constructor(private val application: Context) : 
 
     @MainThread
     internal fun putMemoryThreadCache(scope: PeerScope, threadId: String, record: CachedThreadHistory) {
-        if (threadId.isEmpty() || scope != peerScope() || record.retainedCharacters > 1_200_000) return
-        synchronized(memoryLock) { memoryThreads[MemoryThreadKey(scope, threadId)] = record }
+        if (threadId.isEmpty() || scope != peerScope()) return
+        synchronized(memoryLock) {
+            val key = MemoryThreadKey(scope, threadId)
+            // An oversized replacement must invalidate the older, now stale memory hit.
+            memoryThreads.remove(key)
+            if (record.retainedCharacters > 1_200_000) return
+            memoryThreads[key] = record
+            var retained = memoryThreads.values.sumOf { it.retainedCharacters }
+            val oldest = memoryThreads.entries.iterator()
+            while (memoryThreads.size > 16 || retained > 4_000_000) {
+                retained -= oldest.next().value.retainedCharacters
+                oldest.remove()
+            }
+        }
     }
 
     fun getCachedModels(scope: PeerScope, maxAgeMs: Long = 600_000L): List<ModelOptionUiState>? {

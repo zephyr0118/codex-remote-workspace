@@ -118,6 +118,7 @@ import local.codex.remote.ui.components.MarkdownRenderer
 import local.codex.remote.ui.components.SelectableMarkdownBlock
 import local.codex.remote.ui.components.SelectableMarkdownReply
 import local.codex.remote.ui.components.StreamPulse
+import local.codex.remote.ui.components.StreamingMarkdownDocument
 import local.codex.remote.ui.components.StyledText
 import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexShapes
@@ -171,6 +172,9 @@ private fun hiddenInternalReply(row: Timeline.RenderRow): Boolean =
 
 private val processPhases = setOf("commentary", "partial_answer", "partialAnswer")
 
+private fun Timeline.RenderRow.isProcessMessage() =
+    type() == "agentMessage" && phase() in processPhases && !questionFallback() && questions().isEmpty()
+
 internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<ConversationEntry> {
     val result = mutableListOf<ConversationEntry>()
     val groupKeys = mutableSetOf<String>()
@@ -185,9 +189,7 @@ internal fun conversationEntries(rows: List<Timeline.RenderRow>): List<Conversat
     }
     for (row in rows) {
         if (!row.isChatMessage() || hiddenInternalReply(row)) continue
-        val process = row.type() == "agentMessage" && row.phase() in processPhases &&
-            !row.questionFallback() && row.questions().isEmpty()
-        if (process) {
+        if (row.isProcessMessage()) {
             if (pending.isNotEmpty() && (row.turnId().isEmpty() || pending.first().turnId() != row.turnId())) flushProcess()
             pending += row
         } else {
@@ -217,7 +219,7 @@ internal class ConversationEntryProjector {
         val canReuse = activeTurn == publishedTurn && tail != null && oldTail != null &&
             tail.id() == oldTail.id() && tail.phase() == oldTail.phase() && tail.isStreamingReply(activeTurn) && oldTail.isStreamingReply(activeTurn) &&
             oldTail === publishedRows.lastOrNull() && rows.size == publishedRows.size &&
-            samePrefixByIdentity(rows, publishedRows, rows.lastIndex) && !hiddenInternalReply(tail)
+            Timeline.sameRowPrefix(rows, publishedRows, rows.lastIndex) && !hiddenInternalReply(tail)
         val next = if (canReuse) {
             val entry = if (previousEntry is ConversationEntry.Group) {
                 previousEntry.copy(rows = JoinedChatList(previousEntry.rows.withoutTail(), listOf(tail)))
@@ -270,9 +272,79 @@ internal fun indexChatRows(rows: List<Timeline.RenderRow>, activeTurn: String, r
             row.phase() !in processPhases && !row.questionFallback() && stripInternalDirectives(row.text()).isNotBlank()
         ) resultReply = row
     }
-    val mark = lastVisible?.let { "${it.id()}:${it.revision()}:${it.text().length}" }.orEmpty()
+    val mark = lastVisible?.let(::replyStamp).orEmpty()
     return ChatRowIndex(runningReplies, answers, hasActiveText, latestReply, mark, resultReply)
 }
+
+// Cache only an immutable prefix. Any earlier change (including an answer arriving
+// while a reply streams) rebuilds the index and its ordered Markdown candidates.
+internal class ChatRowProjector {
+    private var previous = emptyList<Timeline.RenderRow>()
+    private var turn = ""
+    private var unread: String? = null
+    private var index: ChatRowIndex? = null
+    private var positions = emptyMap<String, Int>()
+
+    fun update(rows: List<Timeline.RenderRow>, active: String, result: String?): ChatRowIndex {
+        val cached = index
+        val last = rows.lastOrNull()
+        val old = previous.lastOrNull()
+        val reusable = cached != null && active == turn && unread == result && last != null && old != null &&
+            last.id() == old.id() && old.isStreamingReply(active) && last.isStreamingReply(active) &&
+            last.phase() == old.phase() && old.questionReplies() == last.questionReplies() &&
+            !last.questionFallback() && !old.questionFallback() && !hiddenInternalReply(last) &&
+            old.text().isNotBlank() && last.text().isNotBlank() && cached.replyMark == replyStamp(old) &&
+            result != active && previous.size == rows.size && Timeline.sameRowPrefix(previous, rows, rows.lastIndex)
+        val next = if (reusable) {
+            ChatRowIndex(cached.runningReplies, cached.answers, true,
+                if (cached.latestReply === old) last else cached.latestReply, replyStamp(last), cached.resultReply)
+        } else {
+            positions = rows.indices.associateBy { rows[it].id() }
+            indexChatRows(rows, active, result)
+        }
+        previous = rows
+        turn = active
+        unread = result
+        index = next
+        return next
+    }
+
+    fun requests(documents: Map<String, PreparedReply>): List<MarkdownRequest> {
+        val ids = documents.keys + index?.runningReplies.orEmpty()
+        return ids.mapNotNull(positions::get).sorted().mapNotNull { position ->
+            val row = previous[position]
+            if (row.isProcessMessage()) return@mapNotNull null
+            val cleaned = stripInternalDirectives(row.text())
+            if (documents[row.id()]?.source == cleaned) null else MarkdownRequest(row.id(), cleaned)
+        }
+    }
+}
+
+// An expanded group is ONE lazy item. Its children must not compete for the
+// bounded list-level reply cache: evicting a still-composed card restarts its
+// loader, which evicts another card and repeatedly replaces the final reply.
+private val processParserDispatcher = Dispatchers.Default.limitedParallelism(2)
+
+@Composable
+private fun ProcessReply(row: Timeline.RenderRow, streaming: Boolean) {
+    val text = remember(row.text()) { stripInternalDirectives(row.text()) }
+    if (text.isBlank()) return
+    val latest by rememberUpdatedState(text)
+    // ProcessMessages keys each card by row ID. Closing it cancels the work and
+    // releases its document. Keep a single incremental parser through deltas.
+    val parsed by produceState<PreparedReply?>(null, row.id()) {
+        val parser = StreamingMarkdownDocument()
+        snapshotFlow { latest }.conflate().collect { source ->
+            val blocks = withContext(processParserDispatcher) { parser.update(source) }
+            value = PreparedReply(source, blocks)
+        }
+    }
+    val ready = parsed?.takeIf { it.source == text && it.blocks.isNotEmpty() }
+    if (ready == null) StyledText(text, streaming)
+    else SelectableMarkdownReply(ready.blocks, streaming)
+}
+
+private fun replyStamp(row: Timeline.RenderRow) = "${row.id()}:${row.revision()}:${row.text().length}"
 
 private data class QuestionTarget(val item: String, val question: ConversationQuestions.Question, val option: String?) {
     val key: QuestionKey get() = QuestionKey(item, question.index(), question.title())
@@ -323,26 +395,21 @@ fun ChatMessageList(
     val list = rememberLazyListState(initialFirstVisibleItemIndex = (listItems.lastIndex + historyOffset).coerceAtLeast(0))
     val scrollScope = rememberCoroutineScope()
     val readableResult = unreadTurn?.takeIf { it != state.activeTurn }
-    val rowIndex = remember(state.rows, state.activeTurn, readableResult) {
-        indexChatRows(state.rows, state.activeTurn, readableResult)
+    val rowProjector = remember(entryProjector) { ChatRowProjector() }
+    val rowIndex = remember(rowProjector, state.rows, state.activeTurn, readableResult) {
+        rowProjector.update(state.rows, state.activeTurn, readableResult)
     }
     val runningReplies by rememberUpdatedState(rowIndex.runningReplies)
-    val markdownRequests by rememberUpdatedState(remember(state.rows, runningReplies, documents) {
-        state.rows.mapNotNull { row ->
-            val loaded = documents[row.id()]
-            if (loaded == null && row.id() !in runningReplies) return@mapNotNull null
-            val cleanedText = stripInternalDirectives(row.text())
-            if (loaded?.source != cleanedText) MarkdownRequest(row.id(), cleanedText) else null
-        }
+    val markdownRequests by rememberUpdatedState(remember(rowIndex, documents) {
+        rowProjector.requests(documents)
     })
     suspend fun prepareReply(request: MarkdownRequest) {
         markdown.prepare(request) { id ->
             if (id in runningReplies) true else {
                 val anchor = replyAnchor(id)
-                val group = entries.firstOrNull { it is ConversationEntry.Group && it.rows.any { row -> row.id() == id } }
                 list.layoutInfo.visibleItemsInfo.any { item ->
                     val key = item.key as? String ?: return@any false
-                    key == anchor || key.startsWith("$anchor/") || key == group?.key
+                    key == anchor || key.startsWith("$anchor/")
                 }
             }
         }
@@ -468,12 +535,15 @@ fun ChatMessageList(
         if (target != null && target.key in answers) pendingQuestion = null
     }
 
-    Box(modifier.fillMaxSize().padding(bottom = 6.dp)) {
+    BoxWithConstraints(modifier.fillMaxSize().padding(bottom = 6.dp)) {
+        // Reserve space outside the scrolling content. Derive the threshold from
+        // the parent so adding the controls cannot oscillate the viewport size.
+        val showReadingBar = !nearEnd && maxHeight > 240.dp && entries.isNotEmpty()
         PullToRefreshBox(isRefreshing = pulledToRefresh && state.history.loading && state.history.loaded,
             onRefresh = {
                 pulledToRefresh = true
                 if (state.history.canLoadEarlier) actions.onLoadEarlier() else actions.onRetryHistory()
-            }, modifier = Modifier.fillMaxSize()) {
+            }, modifier = Modifier.fillMaxSize().padding(bottom = if (showReadingBar) 48.dp else 0.dp)) {
             val restoring = !jumpToLatest && restoreIndex >= 0 && focusRowId == null
             LazyColumn(state = list, userScrollEnabled = !restoring,
                 modifier = Modifier.fillMaxSize().alpha(if (restoring) 0f else 1f),
@@ -518,20 +588,7 @@ fun ChatMessageList(
                         is ConversationListItem.Original -> when (val entry = item.entry) {
                             is ConversationEntry.Group -> ProcessMessages(entry, state.activeTurn, focusedActivity,
                                 onFocusHandled = { focusedActivity = null }) { row ->
-                                val cleanText = remember(row.text()) { stripInternalDirectives(row.text()) }
-                                val parsed = documents[row.id()]?.takeIf { it.blocks.isNotEmpty() && it.source == cleanText }
-                                val streaming = row.isStreamingReply(state.activeTurn)
-                                if (!streaming && cleanText.isNotBlank() && parsed == null) {
-                                    LaunchedEffect(markdown, row.id(), cleanText) {
-                                        prepareReply(MarkdownRequest(row.id(), cleanText))
-                                    }
-                                }
-                                if (parsed != null) {
-                                    SelectableMarkdownReply(parsed.blocks, streaming)
-                                } else if (cleanText.isNotBlank()) {
-                                    // Keep the message together while its latest Markdown is prepared.
-                                    StyledText(cleanText, streaming)
-                                }
+                                ProcessReply(row, row.isStreamingReply(state.activeTurn))
                             }
                             is ConversationEntry.Message -> {
                                 val row = entry.row
@@ -567,21 +624,20 @@ fun ChatMessageList(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact),
             ) {
-                Text("开始和 Codex 对话", style = CodexTypography.screenTitle, color = colors.textPrimary)
-                Text("选择一条指令填入草稿，或直接输入消息", style = CodexTypography.captionMeta, color = colors.textSecondary)
+                Text("开始和 Codex 对话", Modifier.fillMaxWidth(), style = CodexTypography.displayTitle, color = colors.textPrimary)
+                Text("选择一条指令填入草稿，或直接输入消息", Modifier.fillMaxWidth(), style = CodexTypography.captionMeta, color = colors.textSecondary)
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(top = CodexSpacing.grid),
-                    verticalArrangement = Arrangement.spacedBy(CodexSpacing.small),
                 ) {
                     builtInPrompts.take(4).forEach { template ->
+                        androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
                         Surface(
                             onClick = { actions.onStarterPrompt(template.prompt) },
                             modifier = Modifier.fillMaxWidth(),
                             shape = CodexShapes.card,
                             color = colors.surfaceBase,
-                            border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                         ) {
-                            Row(Modifier.padding(CodexSpacing.compact), verticalAlignment = Alignment.CenterVertically,
+                            Row(Modifier.padding(vertical = 14.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Text(template.title, style = CodexTypography.bodyDefault, color = colors.textPrimary)
@@ -600,17 +656,11 @@ fun ChatMessageList(
             entries.asSequence().filterIsInstance<ConversationEntry.Message>()
                 .filter { it.row.type() == "userMessage" }.take(3).count() == 3
         }
-        // With a large IME the floating buttons can cover the only readable line.
-        // The title remains a shortcut to the latest message.
-        val compactViewport by remember(list, threshold) {
-            derivedStateOf { list.layoutInfo.viewportSize.height in 1..(threshold * 3) }
-        }
-        if (!nearEnd && !compactViewport && entries.isNotEmpty()) {
+        if (showReadingBar) {
             val hasUnreadReply = seenReply != replyMark
             Row(
-                modifier = Modifier.align(Alignment.BottomEnd)
-                    .padding(end = CodexSpacing.pageHorizontal, bottom = CodexSpacing.small),
-                horizontalArrangement = Arrangement.spacedBy(CodexSpacing.grid),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = CodexSpacing.small),
+                horizontalArrangement = if (hasOutline) Arrangement.SpaceBetween else Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (hasOutline) {
@@ -619,8 +669,7 @@ fun ChatMessageList(
                         color = colors.surfaceBase,
                         contentColor = colors.textPrimary,
                         shape = CodexShapes.pill,
-                        shadowElevation = 2.dp,
-                        border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
+                        shadowElevation = 0.dp,
                     ) {
                         Row(
                             Modifier.heightIn(min = 48.dp).padding(horizontal = CodexSpacing.compact),
@@ -637,11 +686,9 @@ fun ChatMessageList(
                         reading.pending = null
                         scrollScope.launch { list.moveToEnd() }
                     },
-                    color = if (hasUnreadReply) colors.accentSoftBg else colors.surfaceBase,
+                    color = colors.surfaceBase,
                     contentColor = colors.accentPrimary,
                     shape = CodexShapes.pill,
-                    shadowElevation = 2.dp,
-                    border = BorderStroke(CodexSpacing.hairline, colors.borderSubtle),
                 ) {
                     Row(
                         Modifier.heightIn(min = 48.dp).padding(horizontal = CodexSpacing.compact),

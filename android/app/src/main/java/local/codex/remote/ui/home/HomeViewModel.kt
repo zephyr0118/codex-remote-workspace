@@ -66,7 +66,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     private var refreshJob: Job? = null
     private var prefetchJob: Job? = null
     private val prefetchQueue = linkedMapOf<String, ThreadUiState>()
-    private val prefetchedAt = mutableMapOf<String, Long>()
+    private var prefetchVisible = false
+    private val prefetchedAt = linkedMapOf<String, Long>()
     private var peerGeneration = repository.peerScope().generation
 
     private val outputPreviews = HomeOutputPreviews()
@@ -86,8 +87,12 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 Triple(connection, sync, capabilities.methods)
             }.collect { (connection, sync, methods) ->
                 if (connection.profileId != repository.connection.value.profileId) return@collect
+                val old = uiState.value
                 updateConnection(connection, sync, methods)
-                if (sync.ready) scheduleSilentPrefetch(uiState.value.threads + uiState.value.archivedThreads)
+                if (!sync.ready || old.synchronization.epoch != sync.epoch) stopPrefetch()
+                if (sync.ready && (!old.synchronization.ready || old.synchronization.epoch != sync.epoch ||
+                    old.methods != methods || old.connection.lanMode != connection.lanMode ||
+                    old.connection.fallbackActive != connection.fallbackActive)) scheduleSilentPrefetch()
             }
         }
         viewModelScope.launch {
@@ -125,7 +130,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         loading = catalog.loading, verifiedCatalog = catalog.verified, warning = parsed?.warning().orEmpty(),
                         catalogError = catalog.error.orEmpty(), catalogLimited = catalog.limited, lastVerifiedAt = catalog.lastVerifiedAt)
                 }
-                scheduleSilentPrefetch(normalized.active + normalized.archived)
+                scheduleSilentPrefetch()
             }
         }
         viewModelScope.launch {
@@ -192,13 +197,15 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
 
     fun selectFilter(filter: HomeFilter) {
         mutableState.update { it.copy(filter = filter, selectedProject = "", drawerOpen = false) }
+        scheduleSilentPrefetch()
         if (filter == HomeFilter.ARCHIVED && fetchedArchive == null) loadArchive()
         if (filter == HomeFilter.RUNNING) refreshCatalog()
     }
 
     fun selectProject(id: String, filter: HomeFilter = HomeFilter.ALL) {
-        val scope = if (filter == HomeFilter.RUNNING) filter else HomeFilter.ALL
+        val scope = if (filter == HomeFilter.RUNNING || filter == HomeFilter.UNREAD) filter else HomeFilter.ALL
         mutableState.update { it.copy(selectedProject = id, filter = scope, drawerOpen = false) }
+        scheduleSilentPrefetch()
     }
 
     fun showDrawer(open: Boolean) { mutableState.update { it.copy(drawerOpen = open) } }
@@ -210,11 +217,23 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
     fun editQuery(query: String) { mutableState.update { it.copy(query = query) } }
 
 
-    private fun scheduleSilentPrefetch(threads: List<ThreadUiState>) {
-        if (!readyFor("thread/items/list") || threads.isEmpty()) return
+    fun setPrefetchVisible(visible: Boolean) {
+        prefetchVisible = visible
+        if (visible) scheduleSilentPrefetch() else stopPrefetch()
+    }
+
+    private fun stopPrefetch() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        prefetchQueue.clear()
+    }
+
+    private fun scheduleSilentPrefetch() {
+        if (!prefetchVisible || !readyFor("thread/items/list")) return
         val scope = repository.peerScope()
-        val epoch = repository.synchronization.value.epoch
-        for (row in threads.sortedWith(compareBy<ThreadUiState> { it.archived }.thenByDescending { it.updatedAt })) {
+        val epoch = scope.epoch
+        prefetchQueue.clear()
+        for (row in warmupCandidates(uiState.value)) {
             if (prefetchedAt[row.id] != row.updatedAt) prefetchQueue[row.id] = row
         }
         if (prefetchQueue.isEmpty() || prefetchJob?.isActive == true) return
@@ -227,6 +246,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 prefetchQueue.remove(thread.id)
                 if (prefetchedAt[thread.id] == thread.updatedAt) continue
                 try {
+                    if (repository.getMemoryThreadCache(scope, thread.id) != null) continue
                     val storage = repository.accountCache
                     val key = "chat-${thread.id}"
                     val (disk, modified) = if (storage == null) null to -1L else
@@ -235,28 +255,22 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                                 if (continuation.isActive) continuation.resume(entry to stamp)
                             }
                         }
-                    val memory = repository.getMemoryThreadCache(scope, thread.id)
-                    val previous = memory ?: disk
-                    val header = previous?.header()
-                    val methods = repository.capabilities.value.methods
-                    val legacyCanUpgrade = header?.optBoolean("legacyHistory") == true && SessionHistory.CONVERSATION in methods
-                    if (header?.optLong("catalogUpdatedAt", -1L) == thread.updatedAt && !legacyCanUpgrade) {
-                        if (memory == null && disk != null) repository.putMemoryThreadCache(scope, thread.id, disk)
-                        prefetchedAt[thread.id] = thread.updatedAt
+                    // Never replace a previously opened thread with a partial background read.
+                    if (scope != repository.peerScope()) return@launch
+                    if (repository.getMemoryThreadCache(scope, thread.id) != null) continue
+                    if (disk != null) {
+                        repository.putMemoryThreadCache(scope, thread.id, disk)
+                        markPrefetched(thread)
                         continue
                     }
+                    val methods = repository.capabilities.value.methods
                     val record = withContext(Dispatchers.Default) {
                         val timeline = Timeline()
-                        if (previous != null) timeline.restore(previous.snapshot.conversationOnly())
                         val history = SessionHistory(thread.id, timeline, methods::contains) { method, args ->
                             repository.readForPeer(scope, method, args)
                         }
-                        if (header != null) {
-                            if (header.optInt("schemaVersion") < SessionHistory.CACHE_SCHEMA_VERSION) header.put("needOlderCursor", true)
-                            history.restoreCheckpoint(header)
-                        }
+                        // Persist the first batch with its cursor. Only the opened chat fills older pages.
                         history.refresh()
-                        history.loadAllEarlier()
                         val snapshot = timeline.conversationSnapshot()
                         CachedThreadHistory(history.checkpoint(snapshot)
                             .put("version", 1).put("threadId", thread.id).put("title", thread.title)
@@ -265,11 +279,11 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                     }
                     if (scope != repository.peerScope() || !isCurrentDesktop(scope.profileId, epoch) ||
                         !repository.synchronization.value.ready) return@launch
-                    if (repository.getMemoryThreadCache(scope, thread.id) === memory) {
+                    if (record.snapshot.retainedCharacters() > 0 && repository.getMemoryThreadCache(scope, thread.id) == null) {
                         repository.putMemoryThreadCache(scope, thread.id, record)
                         storage?.writePrefetchedChat(key, modified, record::diskRecord)
                     }
-                    prefetchedAt[thread.id] = thread.updatedAt
+                    markPrefetched(thread)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -278,6 +292,11 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 delay(150L)
             }
         }
+    }
+
+    private fun markPrefetched(thread: ThreadUiState) {
+        prefetchedAt[thread.id] = thread.updatedAt
+        if (prefetchedAt.size > 64) prefetchedAt.remove(prefetchedAt.keys.first())
     }
 
     fun clearActionError() { mutableState.update { it.copy(actionError = "") } }
@@ -291,13 +310,17 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
             if (!isCurrentDesktop(profile, epoch)) return@launch
             mutableState.update { it.copy(refreshing = true, actionError = "") }
             try {
-                val response = withTimeout(8_000L) { repository.call(DesktopSidebar.GET) }
-                if (!isCurrentDesktop(profile, epoch)) return@launch
+                val base = sidebar
                 val catalog = repository.catalog.value
+                val response = withTimeout(32_000L) {
+                    repository.call(DesktopSidebar.GET, base?.let { Json.of("revision", it.revision()) } ?: JSONObject())
+                }
+                if (!isCurrentDesktop(profile, epoch)) return@launch
+                if (catalog !== repository.catalog.value || sidebar !== base) return@launch
                 val initialPending = uiState.value.pending
                 val archive = fetchedArchive
                 val (current, normalized) = withContext(Dispatchers.Default) {
-                    val parsed = DesktopSidebar.parse(response)
+                    val parsed = DesktopSidebar.apply(base, response)
                     parsed to normalize(parsed, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
                         catalog.projects.map { it.toJson() }, initialPending, archive, catalog.threadStatuses)
                 }
@@ -338,7 +361,6 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val combined = ((if (earlier) fetchedArchive.orEmpty() else emptyList()) + rows).distinctBy { it.id }
                 fetchedArchive = combined
                 mutableState.update { it.copy(archivedThreads = combined, hasOlderArchive = archiveCursor.isNotEmpty()) }
-                scheduleSilentPrefetch(rows)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { if (isCurrentDesktop(profile, epoch)) fail(failure, "无法读取已归档的会话。") }
             finally { if (profile == repository.connection.value.profileId) mutableState.update { it.copy(loadingArchive = false) } }

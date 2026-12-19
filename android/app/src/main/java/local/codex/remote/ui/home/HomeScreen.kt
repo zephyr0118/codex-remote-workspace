@@ -118,7 +118,7 @@ data class HomeActions(
     val onPin: (String, Boolean) -> Unit,
     val onArchive: (String, Boolean) -> Unit,
     val onMarkRead: (profile: String, thread: String) -> Unit,
-    val onPending: (String) -> Unit,
+    val onPending: (String, String) -> Unit,
     val onLoadOlderArchive: () -> Unit,
     val onDrawerQuery: (String) -> Unit,
     val onManageProject: (String) -> Unit,
@@ -143,9 +143,14 @@ fun HomeScreen(
 ) {
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
-    val visible = state.visibleThreads
-    val threads = remember(visible) { visible.sortedByDescending { it.pinned } }
-    val threadsById = remember(state.threads) { state.threads.associateBy { it.id } }
+    val source = if (archived) state.archivedThreads else state.threads
+    val threads = remember(source, state.filter, state.query, state.selectedProject, state.unreadResultIds) {
+        val visible = state.visibleThreads
+        if (visible.none { it.pinned }) visible else {
+            val (pins, rest) = visible.partition { it.pinned }
+            pins + rest
+        }
+    }
     val savedLists = rememberSaveableStateHolder()
     val recentLists = rememberSaveable { arrayListOf<String>() }
     val listKey = if (state.query.isNotBlank()) "query" else "${state.filter.name}/${state.selectedProject}"
@@ -159,6 +164,9 @@ fun HomeScreen(
     val directoryRows = remember(directory, state.desktopFolders, folderExpansion) {
         if (directory) visibleDirectory(state.desktopFolders, folderExpansion) else emptyList()
     }
+    val threadsById = remember(directory, state.threads) {
+        if (directory) state.threads.associateBy { it.id } else emptyMap()
+    }
     val loading = if (archived) state.loadingArchive else state.loading ||
         (state.connection.state == RemoteLink.State.ONLINE && !state.synchronization.ready)
     val skeleton = loading && threads.isEmpty() && directoryRows.isEmpty()
@@ -170,7 +178,7 @@ fun HomeScreen(
     }
 
     val unpaired = state.connection.state == RemoteLink.State.UNPAIRED && state.threads.isEmpty() && state.archivedThreads.isEmpty()
-    val showProjects = state.filter in setOf(HomeFilter.ALL, HomeFilter.RUNNING) && state.projects.isNotEmpty()
+    val showProjects = state.filter in setOf(HomeFilter.ALL, HomeFilter.RUNNING, HomeFilter.UNREAD) && state.projects.isNotEmpty()
     Column(modifier.fillMaxSize().background(colors.surfaceBase).windowInsetsPadding(WindowInsets.safeDrawing)) {
         HomeTopBar(state, actions, computer, accountLabel, onSwitchAccount)
         AppUpdateBanner(state.connection.endpoint)
@@ -211,6 +219,11 @@ fun HomeScreen(
                 ) {
                     if (showProjects) item("project-filters", contentType = "projects") {
                         RecentProjects(state, actions)
+                    }
+                    if (threads.isNotEmpty() && !directory && state.query.isBlank()) {
+                        item("scope-summary", contentType = "summary") {
+                            SessionSummary(state, threads, actions)
+                        }
                     }
                     if (state.query.isNotBlank()) {
                         item("query", contentType = "banner") {
@@ -331,7 +344,10 @@ private fun HostSwitcherStrip(
 @Composable
 private fun RecentProjects(state: HomeUiState, actions: HomeActions) {
     val projects = remember(state.projects, state.threads, state.selectedProject) {
-        val recent = state.threads.groupBy { it.projectId }.mapValues { (_, threads) -> threads.maxOf { it.updatedAt } }
+        val recent = HashMap<String, Long>()
+        for (row in state.threads) {
+            if (row.updatedAt > (recent[row.projectId] ?: 0L)) recent[row.projectId] = row.updatedAt
+        }
         state.projects.sortedWith(compareByDescending<local.codex.remote.data.model.ProjectUiState> { it.id == state.selectedProject }
             .thenByDescending { recent[it.id] ?: 0L }).take(8)
     }
@@ -435,7 +451,7 @@ private fun HomeTopBar(
             if (!unpaired) IconButton(onClick = actions.onSearch) {
                 Icon(Icons.Rounded.Search, "搜索会话", Modifier.size(22.dp), tint = colors.textPrimary)
             }
-            if (!unpaired) FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = CodexShapes.pill) {
+            if (!unpaired) FilledIconButton(onClick = actions.onNewThread, enabled = state.supportsAction("thread/start"), shape = RoundedCornerShape(13.dp)) {
                 Icon(Icons.Rounded.Add, "新建会话", Modifier.size(22.dp))
             }
         }
@@ -445,15 +461,15 @@ private fun HomeTopBar(
 @Composable
 private fun ProjectChip(label: String, all: Boolean, selected: Boolean, onClick: () -> Unit) {
     val colors = CodexTheme.colors
-    val tint = if (selected) colors.accentPrimary else colors.textSecondary
+    val tint = if (selected) colors.surfaceBase else colors.textSecondary
     Box(Modifier.widthIn(max = 184.dp).heightIn(min = 48.dp).clip(CodexShapes.card)
         .selectable(selected, role = Role.RadioButton, onClick = onClick), contentAlignment = Alignment.Center) {
         Row(
-            Modifier.background(if (selected) colors.accentSoftBg else colors.surfaceElevated, CodexShapes.badge)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+            Modifier.background(if (selected) colors.textPrimary else colors.surfaceElevated, CodexShapes.pill)
+                .padding(horizontal = 13.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(if (all) Icons.Rounded.FolderCopy else Icons.Rounded.Folder, null, Modifier.size(15.dp), tint = tint)
+            if (all) Icon(Icons.Rounded.FolderCopy, null, Modifier.size(15.dp), tint = tint)
             Text(label, style = CodexTypography.captionMeta, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -462,12 +478,18 @@ private fun ProjectChip(label: String, all: Boolean, selected: Boolean, onClick:
 @Composable
 private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
     val resultCount = remember(state.threads, state.unreadResultIds) { state.threads.count(state::hasUnreadResult) }
+    val runningCount = remember(state.threads) { state.threads.count { it.running } }
     val colors = CodexTheme.colors
     Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp, vertical = 4.dp)) {
         for (filter in HomeFilter.entries) {
             val selected = filter == state.filter
             val tint = if (selected) colors.accentPrimary else colors.textSecondary
-            val label = if (filter == HomeFilter.UNREAD && resultCount > 0) "${filter.label} $resultCount" else filter.label
+            val count = when (filter) {
+                HomeFilter.UNREAD -> resultCount
+                HomeFilter.RUNNING -> runningCount
+                else -> 0
+            }
+            val label = if (count > 0) "${filter.label} $count" else filter.label
             Column(
                 Modifier.weight(1f).clip(CodexShapes.card)
                     .selectable(selected, role = Role.Tab) { actions.onFilter(filter) }
@@ -475,10 +497,10 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Box(Modifier.size(52.dp, 30.dp).background(
-                    if (selected) colors.accentSoftBg else colors.surfaceBase, CodexShapes.pill),
-                    contentAlignment = Alignment.Center) {
-                    Icon(filter.icon, null, Modifier.size(21.dp), tint = tint)
+                Box(Modifier.size(52.dp, 30.dp), contentAlignment = Alignment.Center) {
+                    Icon(filter.icon, null, Modifier.size(22.dp), tint = tint)
+                    if (count > 0) Box(Modifier.align(Alignment.TopEnd).padding(end = 6.dp, top = 2.dp)
+                        .size(7.dp).background(colors.accentPrimary, CodexShapes.pill))
                 }
                 Text(label, color = tint, style = CodexTypography.captionMeta, maxLines = 2,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, textAlign = TextAlign.Center)
@@ -491,6 +513,8 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
 private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
     val colors = CodexTheme.colors
     val first = state.pending.first()
+    var expanded by remember(state.connection.profileId, state.synchronization.epoch) { mutableStateOf(false) }
+    if (expanded) PendingInbox(state, actions) { expanded = false }
     val thread = (state.threads.asSequence() + state.archivedThreads.asSequence()).firstOrNull { it.id == first.threadId }
     val project = thread?.projectName.orEmpty()
     val name = thread?.title ?: "Codex 会话"
@@ -498,7 +522,7 @@ private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
     val waiting = if (first.kind == PendingRequestKind.QUESTION) "正在等待你的回答" else "正在等待你的审批"
     val otherCount = state.pending.size - 1
     Surface(
-        onClick = { actions.onPending(first.threadId) }, modifier = Modifier.fillMaxWidth(),
+        onClick = { if (otherCount > 0) expanded = true else actions.onPending(first.threadId, first.id) }, modifier = Modifier.fillMaxWidth(),
         shape = CodexShapes.field, color = colors.statusPendingBg,
     ) {
         Row(
@@ -566,7 +590,7 @@ private fun LoadingSessions() {
 private fun HomeEmpty(state: HomeUiState, actions: HomeActions) {
     val copy = when {
         state.connection.state == RemoteLink.State.UNPAIRED -> HomeEmptyContent(
-            Icons.Rounded.Computer, "在手机上继续工作", "连接电脑，查看项目、发送消息，随时跟进执行结果。", "连接电脑", actions.onPairing,
+            Icons.Rounded.Computer, "在手机上继续工作", "打开电脑上的 Codex 会话，跟进任务、\n查看代码变更，随时处理审批。", "连接电脑", actions.onPairing,
         )
         state.connection.state == RemoteLink.State.NO_NETWORK -> HomeEmptyContent(
             Icons.Rounded.Computer, "手机网络已断开", "恢复网络后会自动连接并同步会话。",
