@@ -73,6 +73,7 @@ import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.HomeDestination
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.data.model.ProjectUiState
 import local.codex.remote.data.remote.ControlEvent
 import local.codex.remote.data.remote.PeerScope
 import local.codex.remote.ui.chat.ChatScreen
@@ -739,6 +740,25 @@ internal class DashboardHost(
         val chatState = rememberSaveableStateHolder()
         val recentChatKeys = remember { mutableListOf<String>() }
         val chatKey = activeChat?.key
+        activeChat?.takeIf { currentChat(it) && it.desktopProfile == state.connection.profileId &&
+            it.accountScope == accountScope.orEmpty() && state.synchronization.epoch == repository.synchronization.value.epoch
+        }?.let { opened ->
+            val context by opened.viewModel.projectContext.collectAsStateWithLifecycle()
+            val id = opened.viewModel.threadId
+            val leaf = workspace.verifiedSidebarThread(id)
+            val row = state.threads.firstOrNull { it.id == id } ?: state.archivedThreads.firstOrNull { it.id == id }
+            val project = resolveChatProject(state.projects, leaf?.projectId(),
+                row?.projectId.orEmpty().ifBlank { context.first }.ifBlank { Json.string(opened.record, "projectId") },
+                context.second.ifBlank { row?.workingDirectory.orEmpty() }.ifBlank { Json.string(opened.record, "cwd") })
+            LaunchedEffect(opened, project) {
+                if (navigation.chat.value !== opened || !currentChat(opened)) return@LaunchedEffect
+                opened.viewModel.updateProjectName(project.second)
+                if (project.first != Json.string(opened.record, "projectId")) {
+                    val record = JSONObject(opened.record.toString()).put("projectId", project.first)
+                    navigation.chat.value = opened.copy(record = record)
+                }
+            }
+        }
         val accountKey = "${state.connection.profileId}/${accountScope.orEmpty()}/"
         LaunchedEffect(chatKey, accountKey) {
             recentChatKeys.filter { !it.startsWith(accountKey) }.forEach {
@@ -959,7 +979,7 @@ internal class DashboardHost(
         if (!currentChat(opened)) return
         val unread by repository.unreadResults.collectAsStateWithLifecycle()
         val threadId = opened.viewModel.threadId
-        val operations = remember(opened.viewModel) { SessionThreadActions(workspace, opened.record) }
+        val operations = remember(opened.viewModel, opened.record) { SessionThreadActions(workspace, opened.record) }
         val projectId = Json.string(opened.record, "projectId")
         ChatScreen(
             viewModel = opened.viewModel,
@@ -1097,3 +1117,19 @@ else PairingValues(endpoint, token, encodedKey(), isLanEndpoint, fallbackEndpoin
 
 private fun ThreadUiState.threadRecord() =
     Json.of("id", id, "name", title, "projectId", projectId, "cwd", workingDirectory, "updatedAt", updatedAt)
+
+// A missing sidebar row is different from a verified row with no project.
+// A directory match supplies a label only, never authority for file actions.
+internal fun resolveChatProject(projects: List<ProjectUiState>, sidebarId: String?, fallbackId: String,
+                                cwd: String): Pair<String, String> {
+    val id = sidebarId ?: fallbackId
+    if (sidebarId == "") return "" to "未归入项目"
+    projects.firstOrNull { it.id == id && id.isNotBlank() }?.let { return id to it.title }
+    fun path(raw: String): String {
+        val value = raw.replace('\\', '/').trimEnd('/')
+        return if (value.getOrNull(1) == ':' || value.startsWith("//")) value.lowercase() else value
+    }
+    val directory = path(cwd)
+    val match = projects.filter { project -> directory.isNotEmpty() && project.roots.any { path(it) == directory } }.singleOrNull()
+    return id to (match?.title ?: if (id.isEmpty()) "正在同步项目" else "正在同步项目名称")
+}

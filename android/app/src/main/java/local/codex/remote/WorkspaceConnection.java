@@ -935,6 +935,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             Json.first(leaf == null ? "" : leaf.label(), threadName(record)));
     }
 
+    DesktopSidebar.Thread verifiedSidebarThread(String id) {
+        return sidebarVerified && desktopSidebar != null ? desktopSidebar.thread(id) : null;
+    }
+
     String projectName(JSONObject thread) {
         String id = Json.string(thread, "projectId");
         JSONObject project = projects.get(id);
@@ -943,7 +947,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             String label = desktopSidebar.projectLabel(id);
             if (!label.isEmpty()) return label;
         }
-        return "未归入项目";
+        return "";
     }
 
     private String projectTitle(String id) {

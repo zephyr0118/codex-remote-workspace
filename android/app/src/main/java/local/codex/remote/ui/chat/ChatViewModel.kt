@@ -105,6 +105,12 @@ class ChatViewModel(
         connection = repository.connection.value, composer = ComposerUiState(text = initialDraft)))
     val uiState = mutableState.asStateFlow()
 
+    internal val projectContext = MutableStateFlow("" to "")
+
+    internal fun updateProjectName(label: String) {
+        mutableState.update { if (it.projectName == label) it else it.copy(projectName = label) }
+    }
+
     private var epoch = ""
     private var openedEpoch = ""
     private var seenSequence = 0L
@@ -732,6 +738,7 @@ class ChatViewModel(
                     throw RemoteException("电脑未返回当前会话状态。")
                 }
                 if (scope != repository.peerScope() || closed) return@launch
+                projectContext.value = Json.string(thread, "projectId") to Json.string(thread, "cwd")
                 if (requestedTitle == titleRevision) {
                     val name = Json.string(thread, "name")
                     val preview = Json.string(thread, "preview")

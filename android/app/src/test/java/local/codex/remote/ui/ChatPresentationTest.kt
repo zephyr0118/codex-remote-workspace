@@ -47,6 +47,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatPresentationTest {
+    @Test fun projectLabelFollowsDesktopAfterOpeningFromAnIncompleteCache() {
+        val project = local.codex.remote.data.model.ProjectUiState("p", "mahjong-helper", 1, listOf("D:/Work/mahjong-helper"))
+        val cwd = "d:/work/MAHJONG-helper/"
+        fun resolve(sidebar: String?, catalog: List<local.codex.remote.data.model.ProjectUiState>) =
+            local.codex.remote.resolveChatProject(catalog, sidebar, "stale", cwd)
+        assertEquals("正在同步项目名称", resolve(null, emptyList()).second)
+        assertEquals("mahjong-helper", resolve(null, listOf(project)).second)
+        assertEquals("p" to "mahjong-helper", resolve("p", listOf(project)))
+        assertEquals("p" to "新名称", resolve("p", listOf(project.copy(title = "新名称"))))
+        assertEquals("" to "未归入项目", resolve("", listOf(project)))
+        assertEquals("正在同步项目名称", resolve(null, listOf(project, project.copy(id = "other"))).second)
+    }
+
     @Test fun `a visible reply can be read above its footer before Markdown preparation`() {
         val timeline = Timeline()
         timeline.accept("item/completed", Json.of("turnId", "pending", "item", Json.of(
