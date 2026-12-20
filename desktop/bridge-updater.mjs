@@ -12,9 +12,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 
-export const BRIDGE_VERSION = "3.6.1";
+export const BRIDGE_VERSION = "3.6.3";
 
 const sha256HexPattern = /^[0-9a-f]{64}$/iu;
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -91,6 +92,16 @@ export function stageMjsModulesFromDir(extractedDir, targetDir) {
   return entries;
 }
 
+// Refresh only an existing, opted-in worker. Do not restart a running process.
+export function stageWorkerFiles(extractedDir, bridgeDir, directory) {
+  if (!directory || !isAbsolute(directory) || !existsSync(join(bridgeDir, "account-switch.enabled"))) return;
+  const home = directory + "-worker";
+  if (!existsSync(join(home, "Start-CockpitSwitchWorker.ps1"))) return;
+  const names = ["cockpit-adapter.mjs", "cockpit-switch-worker.mjs", "Start-CockpitSwitchWorker.ps1"];
+  if (names.some(name => !existsSync(join(extractedDir, name)))) throw new Error("Incomplete switch worker update");
+  for (const name of names) atomicCopyFile(join(extractedDir, name), join(home, name));
+}
+
 export async function checkAndStageBridgeUpdate({
   relayUrl,
   bridgeDir,
@@ -156,6 +167,7 @@ export async function checkAndStageBridgeUpdate({
     mkdirSync(extractDir, { recursive: true });
     await extractZip(zipPath, extractDir);
     const updatedFiles = stageMjsModulesFromDir(extractDir, bridgeDir);
+    if (process.platform === "win32") stageWorkerFiles(extractDir, bridgeDir, resolveCockpitSwitchDirectory());
     writeFileSync(
       markerPath,
       JSON.stringify({ version: remoteVersion, appliedAt: new Date().toISOString(), files: updatedFiles.length }) + "\n",

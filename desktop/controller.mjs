@@ -134,7 +134,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const checkingThreads = new Map();
   const accountSwitch = accountSwitchEnabled ? createAccountSwitch({
     rpc: (method, params, guard) => rpc(method, params, method, guard),
-    checkIdle, onOwnerChange: resetAccountViews,
+    checkIdle, activity: () => ({ running: activeThreads.size, approvals: pending.size }), onOwnerChange: resetAccountViews,
     directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
   }) : undefined;
   const sidebarHistory = new Map();
@@ -166,34 +166,47 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return Boolean(needsOwnerVerification || accountReadBarrier || accountSwitch?.committing);
   }
 
-  function desktopBusy() {
+  function desktopBusy(allowRunning) {
     for (const [key, started] of nativeMutations) {
       if (Date.now() - started > 30_000) nativeMutations.delete(key);
     }
-    return pending.size > 0 || activeThreads.size > 0 || nativeMutations.size > 0 ||
+    return pending.size > 0 || (!allowRunning && activeThreads.size > 0) || nativeMutations.size > 0 ||
       remoteMutations.size > 0 || Boolean(projectSelection);
   }
 
-  async function checkIdle() {
-    const busy = () => operationError("电脑仍有活动任务，或暂时无法确认任务状态", "ACCOUNT_BUSY");
-    if (desktopBusy() || needsOwnerVerification || accountReadBarrier || closed) throw busy();
+  async function checkIdle(allowRunning = false) {
+    const busy = () => operationError("电脑有未完成的操作，或暂时无法确认任务状态", "ACCOUNT_BUSY");
     const revision = nativeActivityRevision;
-    const loaded = await rpc("thread/loaded/list", { limit: 80 });
-    if (!Array.isArray(loaded?.data) || loaded.nextCursor || loaded.data.length > 80 ||
-        loaded.data.some((id) => typeof id !== "string" || !uuid.test(id))) throw busy();
-    for (let offset = 0; offset < loaded.data.length; offset += 8) {
-      await Promise.all(loaded.data.slice(offset, offset + 8).map(async (threadId) => {
-        const result = await rpc("thread/read", { threadId, includeTurns: false });
-        const status = result?.thread?.status?.type;
-        if (status === "idle" || status === "systemError") return;
-        if (status !== "notLoaded") throw busy();
-        const turns = await rpc("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" });
-        if (!Array.isArray(turns?.data) || turns.data.some((turn) => typeof turn?.status !== "string" || activeStatus.has(turn.status))) {
-          throw busy();
-        }
-      }));
-    }
-    return () => !closed && !needsOwnerVerification && !accountReadBarrier && revision === nativeActivityRevision && !desktopBusy();
+    const safe = () => !closed && !needsOwnerVerification && !accountReadBarrier &&
+      revision === nativeActivityRevision && !desktopBusy(allowRunning);
+    if (!safe()) throw busy();
+    const cursors = new Set();
+    let cursor;
+    do {
+      const loaded = await rpc("thread/loaded/list", { limit: 80, ...(cursor ? { cursor } : {}) });
+      if (!Array.isArray(loaded?.data) || loaded.data.length > 80 ||
+          loaded.data.some((id) => typeof id !== "string" || !uuid.test(id))) throw busy();
+      for (let offset = 0; offset < loaded.data.length; offset += 8) {
+        if (!safe()) throw busy();
+        await Promise.all(loaded.data.slice(offset, offset + 8).map(async (threadId) => {
+          const result = await rpc("thread/read", { threadId, includeTurns: false });
+          const status = result?.thread?.status;
+          if (status?.type === "idle" || status?.type === "systemError") return;
+          // Active flags can indicate an outstanding approval or user-input request
+          // that predates this bridge. Never bypass those, even with explicit consent.
+          if (allowRunning && activeStatus.has(status?.type) &&
+              (status.activeFlags === undefined || Array.isArray(status.activeFlags) && !status.activeFlags.length)) return;
+          if (status?.type !== "notLoaded") throw busy();
+          const turns = await rpc("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded", sortDirection: "desc" });
+          if (!Array.isArray(turns?.data) || turns.data.some((turn) => typeof turn?.status !== "string" ||
+              activeStatus.has(turn.status))) throw busy();
+        }));
+      }
+      cursor = loaded.nextCursor;
+      if (cursor && (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 31)) throw busy();
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    return safe;
   }
 
   function resetAccountViews() {

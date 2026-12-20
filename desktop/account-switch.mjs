@@ -96,18 +96,19 @@ function createReceipts(directory, now) {
 
 const messages = {
   ACCOUNT_CHANGED: "桌面账号已改变，请刷新后再选账号",
-  ACCOUNT_BUSY: "电脑上还有任务、审批或未确认的操作，请完成后再切换",
+  ACCOUNT_BUSY: "电脑有待处理请求、未确认的操作或任务状态已变化，请核对后重试",
   ACCOUNT_TARGET_UNAVAILABLE: "当前电脑无法验证这个账号的身份",
   ACCOUNT_SWITCH_REJECTED: "桌面未能应用目标账号，请检查该账号是否仍已登录",
   ACCOUNT_VERIFICATION_PENDING: "等待电脑确认目标账号",
   ACCOUNT_RESTART_REQUIRED: "等待 Codex 桌面重连并确认目标账号",
   ACCOUNT_COCKPIT_UNAVAILABLE: "本机 Cockpit 切换组件未就绪，请检查是否已启动",
   ACCOUNT_COCKPIT_UNVERIFIED: "未能确认 Codex 已切到目标账号，请在电脑端核对",
-  ACCOUNT_NOT_SENT: "电脑中断时切换仍在检查，未提交切号",
+  ACCOUNT_LOGIN_REQUIRED: "Cockpit 提示此账号需要在电脑上重新登录",
+  ACCOUNT_NOT_SENT: "切换请求已过期或被中断，未执行。请刷新后重新确认",
   ACCOUNT_RECEIPT_UNAVAILABLE: "无法保存本机切号记录，请在电脑确认当前账号",
 };
 
-export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, namespace = directory,
+export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onOwnerChange, directory, namespace = directory,
   provider, queue, now = Date.now, wait = sleep }) {
   const { records, save } = createReceipts(directory, now);
   const hash = (kind, ...values) => createHash("sha256").update(JSON.stringify([
@@ -214,13 +215,23 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
 
   async function targets(native) {
     let external = [];
+    let service;
     try {
       const result = (await provider?.list())?.accounts;
       if (Array.isArray(result)) external = result;
-    } catch {}
+      else if (provider) service = "COCKPIT_UNAVAILABLE";
+    } catch (error) {
+      service = error?.code === "COCKPIT_CLI_UNAVAILABLE" ? "CLI_MISSING"
+        : error?.code === "COCKPIT_VERSION" ? "COCKPIT_VERSION" : "COCKPIT_UNAVAILABLE";
+    }
     const combined = new Map(native.accounts);
     const selected = external.length ? await selectedSource(native) : undefined;
-    const workerAvailable = !!external.length && await queue?.ready().catch(() => false);
+    if (external.length) {
+      try {
+        const health = queue?.health ? await queue.health() : await queue?.ready() ? "READY" : "WORKER_OFFLINE";
+        if (health !== "READY") service = health;
+      } catch { service = "QUEUE_ERROR"; }
+    }
     for (const item of external.slice(0, 100)) {
       if (!text(item.sourceId)) continue;
       const knownOwner = owner(item.userId, item.workspaceId);
@@ -229,12 +240,15 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
       const id = ownerId(knownOwner) ?? (matched.length === 1 ? matched[0].id :
         selected === item.sourceId && mailbox(item.email) === mailbox(native.email) ? native.accountId : hash("cockpit", item.sourceId));
       const entry = combined.get(id);
+      const reason = matched.length > 1 ? "AMBIGUOUS"
+        : !cockpitSelector.test(item.sourceId) ? "UNSUPPORTED_ID"
+        : !/^[^|\s@]+@[^|\s@]+$/u.test(text(item.email).trim()) ? "MISSING_EMAIL"
+        : service;
       combined.set(id, { ...entry, id, label: label(item.label) || entry?.label || "Cockpit 账号",
         workspace: label(item.workspace) || entry?.workspace, owner: entry?.owner ?? knownOwner,
-        sourceId: item.sourceId, quota: safeQuota(item.quota), external: workerAvailable === true &&
-          matched.length < 2 && cockpitSelector.test(item.sourceId) && /^[^|\s@]+@[^|\s@]+$/u.test(text(item.email).trim()) });
+        sourceId: item.sourceId, quota: safeQuota(item.quota), external: !reason, reason });
     }
-    return combined;
+    return { combined, service: native.verified ? service : "IDENTITY_UNVERIFIED" };
   }
 
   function receipt(value) {
@@ -292,7 +306,9 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
           return;
         }
         if (result.state === "failed") {
-          change(pending, "failed", result.code === "COCKPIT_IDENTITY_MISMATCH"
+          change(pending, "failed", result.code === "COCKPIT_NOT_SENT" ? "ACCOUNT_NOT_SENT"
+            : result.code === "COCKPIT_AUTH_REQUIRED" ? "ACCOUNT_LOGIN_REQUIRED"
+            : result.code === "COCKPIT_IDENTITY_MISMATCH"
             ? "ACCOUNT_COCKPIT_UNVERIFIED" : "ACCOUNT_COCKPIT_UNAVAILABLE");
           return;
         }
@@ -344,7 +360,7 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
   async function list() {
     const native = await snapshot(true);
     const generation = readGeneration;
-    const combined = await targets(native);
+    const { combined, service } = await targets(native);
     const liveQuotaQuery = native.accountId ? rpc("account/rateLimits/read", {}).then(safeQuota, () => undefined) : undefined;
     const entries = [...combined.values()];
     const deadline = new AbortController();
@@ -353,22 +369,24 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
       sleep(3_000, undefined, { signal: deadline.signal, ref: false })]);
     deadline.abort();
     if (generation !== readGeneration) throw newFault("ACCOUNT_CHANGED", messages.ACCOUNT_CHANGED);
-    return { ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
+    return { runningSwitch: true, ...activity(), ...(service ? { service } : {}), ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
       let quota = entry.quota ?? cockpitQuotas.get(entry.sourceId)?.quota;
       if (entry.id === native.accountId && liveQuota) {
         if (liveQuota.windows.some((window) => Number.isFinite(window.usedPercent)) || !quota) quota = liveQuota;
         else if (typeof liveQuota.ordinaryUsageAllowed === "boolean") quota = { ...quota, ordinaryUsageAllowed: liveQuota.ordinaryUsageAllowed };
       }
+      const available = native.verified && (!!entry.owner && !!entry.sessionId || entry.external === true);
+      const reason = !native.verified ? "IDENTITY_UNVERIFIED" : entry.reason ?? "NO_SESSION";
       return {
         id: entry.id, label: entry.label, ...(entry.workspace ? { workspace: entry.workspace } : {}),
-        current: entry.id === native.accountId,
-        available: native.verified && (!!entry.owner && !!entry.sessionId || entry.external === true),
+        current: entry.id === native.accountId, viaCockpit: available && !entry.sessionId,
+        available, ...(!available && entry.id !== native.accountId ? { reason } : {}),
         ...(quota ? { quota } : {}),
       };
     }) };
   }
 
-  async function run(value) {
+  async function run(value, allowRunning, viaCockpit) {
     let submitted = false;
     try {
       const initial = await snapshot(true);
@@ -380,13 +398,17 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
         change(value, "succeeded");
         return;
       }
-      const target = (await targets(initial)).get(value.targetId);
+      const target = (await targets(initial)).combined.get(value.targetId);
       const nativeTarget = target?.owner && target.sessionId;
       if (!nativeTarget && !target?.external) {
-        change(value, "failed", "ACCOUNT_TARGET_UNAVAILABLE");
+        change(value, "failed", target?.reason?.startsWith("WORKER_") ? "ACCOUNT_COCKPIT_UNAVAILABLE" : "ACCOUNT_TARGET_UNAVAILABLE");
         return;
       }
-      const stillIdle = await checkIdle();
+      if (viaCockpit !== undefined && viaCockpit !== !nativeTarget) {
+        change(value, "failed", "ACCOUNT_CHANGED");
+        return;
+      }
+      const stillIdle = await checkIdle(allowRunning);
       const latest = await snapshot(true);
       if (closed) return;
       if (!latest.verified || latest.accountId !== initial.accountId) {
@@ -452,7 +474,7 @@ export function createAccountSwitch({ rpc, checkIdle, onOwnerChange, directory, 
         now() - value.createdAt < receiptLifetime)) throw newFault("ACCOUNT_BUSY", messages.ACCOUNT_BUSY);
     const value = { requestId, targetId, expectedAccountId, phase: "checking", createdAt: now() };
     save(value);
-    job = Promise.resolve().then(() => run(value)).catch(() => {
+    job = Promise.resolve().then(() => run(value, params.allowRunning === true, params.viaCockpit)).catch(() => {
       const stored = records.get(requestId);
       if (stored?.phase === "checking") records.set(requestId, { ...stored, phase: "failed", code: "ACCOUNT_RECEIPT_UNAVAILABLE" });
     }).finally(() => { job = undefined; });

@@ -360,6 +360,50 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun accountWorkerRecoveryRefreshesWithoutSubmitting() {
+        val offline = mutableStateOf(true)
+        val dark = mutableStateOf(false)
+        val refreshes = java.util.concurrent.atomic.AtomicInteger()
+        val submits = java.util.concurrent.atomic.AtomicInteger()
+        fun account(id: String, reason: String = "") = DesktopAccount(id, id + "***@example.org", "",
+            reason.isEmpty(), "available", true, listOf(QuotaWindow(0, 10080, null)), reason)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = dark.value) {
+                        val reason = if (offline.value) "WORKER_OFFLINE" else ""
+                        val catalog = DesktopAccounts("r", listOf(account("r"), account("d", reason).copy(viaCockpit = true),
+                            account("s"), account("c", "UNSUPPORTED_ID")), reason, runningSwitch = true, running = 2)
+                        local.codex.remote.ui.home.CockpitAccountDialog("开发电脑",
+                            AccountSwitchUiState("demo", catalog, readyToSwitch = true), true, false,
+                            { _, _ -> submits.incrementAndGet() }, { refreshes.incrementAndGet(); offline.value = false },
+                            {}, {}, {})
+                    }
+                }
+            }
+            await("电脑端切换服务离线", exact = false)
+            SystemClock.sleep(450)
+            capture("account-offline")
+            tapNode(await("d***@example.org", exact = false))
+            SystemClock.sleep(200)
+            assertTrue(findNow("确认切换账号") == null)
+            awaitNode("服务自动恢复", timeoutMs = 10000, freshTree = true) { refreshes.get() == 1 && matches(it, "d***@example.org", false) }
+            SystemClock.sleep(550)
+            capture("account-ready")
+            tapNode(await("d***@example.org", exact = false))
+            await("确认切换账号")
+            await("已检测到 2 个会话正在运行。")
+            await("Cockpit 切换可能重启桌面端", exact = false)
+            SystemClock.sleep(450)
+            capture("account-running")
+            tap("取消")
+            scenario.onActivity { dark.value = true }
+            SystemClock.sleep(650)
+            capture("account-dark")
+            assertTrue(submits.get() == 0)
+        }
+    }
+
     @Test fun mathFormulasRenderOffline() {
         val sample = """
             \[ 4932\div2=2466\ \mathrm{mAh} \]

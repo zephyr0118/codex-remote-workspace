@@ -72,6 +72,10 @@ if ($Action -eq 'Disable') {
         $shortcut.WorkingDirectory = $workerHome
         $shortcut.Description = 'Starts the independent Codex Remote Cockpit switch worker.'
         $shortcut.Save()
+        # Publish consent before the supervisor checks it, even on first enable.
+        foreach ($target in $targets) {
+            [IO.File]::WriteAllText((Join-Path $target $marker), "enabled`n")
+        }
         # The worker owns only its own startup entry. Never rewrite desktop,
         # Start menu or pinned shortcuts for the official Windows app.
         try {
@@ -83,8 +87,10 @@ if ($Action -eq 'Disable') {
             Write-Verbose 'The Cockpit worker will start at the next Windows sign-in.'
         }
     }
-    foreach ($target in $targets) {
-        [IO.File]::WriteAllText((Join-Path $target $marker), "enabled`n")
+    if (!$CockpitCliPath) {
+        foreach ($target in $targets) {
+            [IO.File]::WriteAllText((Join-Path $target $marker), "enabled`n")
+        }
     }
 }
 
@@ -93,7 +99,8 @@ try {
     if (Test-Path -LiteralPath $heartbeat -PathType Leaf) {
         $state = Get-Content -LiteralPath $heartbeat -Raw | ConvertFrom-Json
         $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$state.updatedAt
-        $ready = $state.ready -eq $true -and $age -ge 0 -and $age -lt 8000
+        $ready = $state.version -eq 1 -and $state.ready -eq $true -and $age -ge 0 -and $age -le 8000 -and
+            $state.pid -gt 1 -and [bool](Get-Process -Id $state.pid -ErrorAction SilentlyContinue)
     }
 } catch {}
 

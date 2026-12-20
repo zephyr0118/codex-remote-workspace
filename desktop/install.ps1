@@ -35,7 +35,7 @@ if ($UpdateOnly) {
         if (Test-Path -LiteralPath (Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1') -PathType Leaf) {
             # The activation helper is read on each switch. The supervisor
             # itself is reloaded on the next Windows sign-in.
-            foreach ($script in 'Start-InstalledCodex.ps1','Start-CockpitSwitchWorker.ps1') {
+            foreach ($script in 'Start-InstalledCodex.ps1','Start-CockpitSwitchWorker.ps1','cockpit-adapter.mjs','cockpit-switch-worker.mjs') {
                 $target = Join-Path $workerHome $script
                 $staged = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
                 $backup = $staged + '.previous'

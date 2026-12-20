@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { link, mkdir, open, rename, unlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -109,22 +110,37 @@ async function releaseActive(files, requestId) {
 }
 
 export function createCockpitSwitchQueue({ directory = resolveCockpitSwitchDirectory() } = {}) {
-  async function ready() {
-    if (!directory) return false;
+  async function health() {
+    if (!directory) return "WORKER_OFFLINE";
     try {
       const registration = await readJson(queueFiles(directory).heartbeat);
       const age = Date.now() - registration?.updatedAt;
-      if (registration?.version !== protocolVersion || registration.ready !== true ||
-          !Number.isSafeInteger(registration.updatedAt) || !Number.isSafeInteger(registration.pid) ||
-          registration.pid <= 1 || age < 0 || age > 8_000) return false;
-      process.kill(registration.pid, 0);
-      return true;
+      if (!registration || !Number.isSafeInteger(registration.updatedAt) || !Number.isSafeInteger(registration.pid) ||
+          registration.pid <= 1 || age < 0 || age > 8_000) return "WORKER_OFFLINE";
+      if (registration.version !== protocolVersion) return "WORKER_VERSION";
+      try { process.kill(registration.pid, 0); } catch { return "WORKER_OFFLINE"; }
+      if (registration.ready === true) return "READY";
+      return ["WORKER_OFFLINE", "WORKER_STARTING", "CLI_MISSING", "COCKPIT_VERSION", "QUEUE_ERROR"].includes(registration.reason)
+        ? registration.reason : "COCKPIT_UNAVAILABLE";
     } catch {
-      return false;
+      return "QUEUE_ERROR";
     }
   }
 
+  const ready = async () => await health() === "READY";
+
   return {
+    async health() {
+      const status = await health();
+      if (status !== "READY") return status;
+      try {
+        const active = await readJson(queueFiles(directory).active);
+        if (!active) return status;
+        if (!validReceipt(active, active.requestId) || !requestIdPattern.test(active.requestId)) return "QUEUE_ERROR";
+        const receipt = await getReceipt(queueFiles(directory), active.requestId);
+        return receipt?.state === "uncertain" ? "QUEUE_UNCERTAIN" : "QUEUE_BUSY";
+      } catch { return "QUEUE_ERROR"; }
+    },
     ready,
     async enqueue({ requestId, sourceId }) {
       validateRequestId(requestId);
@@ -198,7 +214,7 @@ export function activateOfficialCodex({ env = process.env, platform = process.pl
 }
 
 // The production supervisor holds an exclusive OS pipe while processing this queue.
-export async function processCockpitSwitch({ directory, adapter, activate = activateOfficialCodex }) {
+export async function processCockpitSwitch({ directory, adapter, activate = activateOfficialCodex, startedAt = 0 }) {
   const files = queueFiles(directory);
   const request = await readJson(files.active);
   if (!request) return null;
@@ -219,6 +235,10 @@ export async function processCockpitSwitch({ directory, adapter, activate = acti
     return prior;
   }
   if (prior.state === "queued") {
+    // A new worker cannot reuse the old desktop's identity and idle checks.
+    const age = Date.now() - request.updatedAt;
+    if (prior.sourceId !== request.sourceId || !Number.isSafeInteger(request.updatedAt) ||
+        request.updatedAt <= startedAt || age < 0 || age > 8_000) return finish("failed", "COCKPIT_NOT_SENT");
     await saveJson(filename, makeReceipt(request, "applying"), true);
     try {
       const result = await adapter.switchAccount(request.sourceId);
@@ -228,6 +248,8 @@ export async function processCockpitSwitch({ directory, adapter, activate = acti
         : finish("uncertain", "COCKPIT_SWITCH_UNCERTAIN");
     }
     await saveJson(filename, makeReceipt(request, "credentials_applied"));
+  } else if (prior.state === "credentials_applied" && startedAt > 0) {
+    return finish("uncertain", "COCKPIT_INTERRUPTED");
   } else if (prior.state !== "credentials_applied") {
     return prior;
   }
@@ -249,34 +271,43 @@ async function ownSupervisor(directory) {
 }
 
 export async function serveCockpitSwitchWorker({ directory = resolveCockpitSwitchDirectory(),
-  adapter = createCockpitAdapter(), signal } = {}) {
+  adapter = createCockpitAdapter(), signal, marker } = {}) {
   if (process.platform !== "win32") throw fail("COCKPIT_WORKER_UNAVAILABLE", "本机切换组件仅支持 Windows。");
   const files = queueFiles(directory);
   const owner = await ownSupervisor(files.directory);
-  let available = false;
+  const startedAt = Date.now();
+  let reason = "WORKER_STARTING";
   let lastCheck = 0;
-  async function heartbeat() {
-    await saveJson(files.heartbeat, { version: protocolVersion, pid: process.pid, ready: available,
-      updatedAt: Date.now() });
+  let writing = Promise.resolve();
+  function heartbeat() {
+    writing = writing.catch(() => {}).then(() => saveJson(files.heartbeat, {
+      version: protocolVersion, pid: process.pid, ready: !reason, reason, updatedAt: Date.now(),
+    }));
+    return writing;
   }
   let interval;
   try {
     await mkdir(files.directory, { recursive: true, mode: 0o700 });
+    await heartbeat();
     interval = setInterval(() => heartbeat().catch(() => {}), 2_000);
-    while (!signal?.aborted) {
-      if (Date.now() - lastCheck > 15_000) {
-        try { await adapter.list(); available = true; }
-        catch { available = false; }
+    while (!signal?.aborted && (!marker || existsSync(marker))) {
+      if (Date.now() < lastCheck || Date.now() - lastCheck > (reason ? 5_000 : 15_000)) {
+        try { await adapter.list(); reason = undefined; }
+        catch (error) {
+          reason = error?.code === "COCKPIT_CLI_UNAVAILABLE" ? "CLI_MISSING"
+            : error?.code === "COCKPIT_VERSION" ? "COCKPIT_VERSION" : "COCKPIT_UNAVAILABLE";
+        }
         lastCheck = Date.now();
         await heartbeat();
       }
-      await processCockpitSwitch({ directory: files.directory, adapter }).catch(() => { available = false; });
+      if (signal?.aborted || marker && !existsSync(marker)) break;
+      await processCockpitSwitch({ directory: files.directory, adapter, startedAt }).catch(() => { reason = "QUEUE_ERROR"; });
       try { await sleep(500, undefined, { signal }); }
       catch (error) { if (error.name !== "AbortError") throw error; }
     }
   } finally {
     clearInterval(interval);
-    available = false;
+    reason = "WORKER_OFFLINE";
     await heartbeat().catch(() => {});
     owner.close();
   }
@@ -289,6 +320,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     process.once("SIGTERM", () => controller.abort());
-    serveCockpitSwitchWorker({ signal: controller.signal }).catch(() => { process.exitCode = 1; });
+    serveCockpitSwitchWorker({ signal: controller.signal, marker: process.env.CODEX_REMOTE_WORKER_MARKER }).catch(() => { process.exitCode = 1; });
   }
 }

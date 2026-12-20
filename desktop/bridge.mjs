@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isAppServerRpc } from "./app-server-invocation.mjs";
 import { createBridgeLogger, diagnosticMethod } from "./bridge-logger.mjs";
 import { createCockpitAdapter } from "./cockpit-adapter.mjs";
-import { createCockpitSwitchQueue } from "./cockpit-switch-worker.mjs";
+import { createCockpitSwitchQueue, resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 import { createBridgeStatusWriter } from "./bridge-status.mjs";
 import { BRIDGE_VERSION, scheduleBridgeAutoUpdate } from "./bridge-updater.mjs";
 import { createController } from "./controller.mjs";
@@ -14,6 +14,59 @@ import { connectRelay, serviceUrl } from "./protocol.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+// Only repair the user's already registered component. A remote list or switch
+// request never starts a process. Explorer owns it independently of Codex.
+function requestMonitor(directory) {
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    $queue = $env:CODEX_REMOTE_COCKPIT_QUEUE
+    $work = $queue + '-worker'
+    $script = Join-Path $work 'Start-CockpitSwitchWorker.ps1'
+    $link = Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Remote Cockpit Worker.lnk'
+    $installed = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
+    if (!(Test-Path -LiteralPath $link -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $installed 'account-switch.enabled') -PathType Leaf) -or
+        !(Test-Path -LiteralPath $script -PathType Leaf)) { return }
+    $registration = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    $node = $env:CODEX_REMOTE_MONITOR_NODE
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -QueueDirectory "{1}" -NodePath "{2}"' -f $script,$queue,$node
+    if ($registration.TargetPath -ne $ps -or $registration.WorkingDirectory -ne $work -or
+        !$registration.Arguments.StartsWith(($arguments.Substring(0,$arguments.LastIndexOf(' -NodePath ')) + ' -NodePath "'),
+            [StringComparison]::OrdinalIgnoreCase)) { return }
+    $desktop = (New-Object -ComObject Shell.Application).Windows().FindWindowSW(0,0,8,0,1)
+    $desktop.Document.Application.ShellExecute($ps,$arguments,$work,'open',0)
+  `;
+  execFile(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
+    windowsHide: true, timeout: 12_000,
+    env: { ...process.env, CODEX_REMOTE_COCKPIT_QUEUE: directory, CODEX_REMOTE_MONITOR_NODE: process.execPath },
+  }, () => {});
+}
+
+export function monitorRecoveryCheck({ queue, directory, enabled, launch = requestMonitor, now = Date.now }) {
+  let next = 0;
+  let delay = 30_000;
+  return async () => {
+    if (!directory || !enabled()) return;
+    if (await queue.health() !== "WORKER_OFFLINE") {
+      next = 0;
+      delay = 30_000;
+      return;
+    }
+    if (now() < next || !enabled()) return;
+    next = now() + delay;
+    delay = Math.min(delay * 2, 300_000);
+    // Old workers lack the restart fence. Never wake one with queued work.
+    if (existsSync(join(directory, "active.json"))) {
+      try {
+        const installed = readFileSync(join(directory + "-worker", "cockpit-switch-worker.mjs"));
+        if (!installed.equals(readFileSync(join(here, "cockpit-switch-worker.mjs")))) return;
+      } catch { return; }
+    }
+    launch(directory);
+  };
+}
 
 function usableCodex(path) {
   return typeof path === "string" && isAbsolute(path) && /\.exe$/iu.test(path) &&
@@ -519,14 +572,24 @@ function main() {
     : () => {};
   const accountSwitchEnabled = process.env.CODEX_REMOTE_ACCOUNT_SWITCH === "1" ||
     (process.platform === "win32" && existsSync(join(bridgeDir, "account-switch.enabled")));
+  const accountSwitchQueue = capture && accountSwitchEnabled && process.platform === "win32"
+    ? createCockpitSwitchQueue() : undefined;
+  let monitor;
+  if (accountSwitchQueue && !sidecar && process.env.LOCALAPPDATA) {
+    const enabled = () => existsSync(join(bridgeDir, "account-switch.enabled"));
+    const check = monitorRecoveryCheck({ queue: accountSwitchQueue, directory: resolveCockpitSwitchDirectory(), enabled });
+    monitor = setInterval(() => check().catch(() => {}), 15_000);
+    monitor.unref();
+  }
   const wireCleanup = capture ? wireDesktop(child, {
     config, logger, writeStatus, codexVersion, bridgeMode,
     lockFolder: bridgeDir,
     accountSwitchEnabled,
     accountProvider: accountSwitchEnabled && process.platform === "win32" ? createCockpitAdapter() : undefined,
-    accountSwitchQueue: accountSwitchEnabled && process.platform === "win32" ? createCockpitSwitchQueue() : undefined,
+    accountSwitchQueue,
   }) : () => {};
   const cleanup = () => {
+    clearInterval(monitor);
     stopAutoUpdate();
     wireCleanup();
   };

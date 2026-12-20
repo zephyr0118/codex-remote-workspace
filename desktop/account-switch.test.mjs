@@ -37,7 +37,7 @@ async function waitFor(check) {
   }
 }
 
-function fixture(t, dir, { initial = "a", active = false, holdSwitch, cockpit, queue, saved = ["a", "b"], sharedThread } = {}) {
+function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch, cockpit, queue, saved = ["a", "b"], sharedThread } = {}) {
   let current = initial;
   const deliveries = [];
   const calls = [];
@@ -67,7 +67,7 @@ function fixture(t, dir, { initial = "a", active = false, holdSwitch, cockpit, q
           rateLimitsByLimitId: { codex: { primary: { usedPercent: current === "a" ? 100 : 0, windowDurationMins: 300, resetsAt: 123456 } } },
         };
         else if (frame.method === "thread/loaded/list") result = { data: active ? [threadA] : [], nextCursor: null };
-        else if (frame.method === "thread/read") result = { thread: { status: { type: active ? "active" : "idle" } } };
+        else if (frame.method === "thread/read") result = { thread: { status: { type: active ? "active" : "idle", activeFlags: flags } } };
         else if (frame.method === "thread/list" || frame.method === "thread/search") {
           const visible = frame.params.currentAccountOnly ? [current === "a" ? threadA : threadB] : [threadA, threadB];
           result = { data: frame.params.archived ? [] : [...new Set([...visible, sharedThread, attachedThread])].filter((id) =>
@@ -139,7 +139,7 @@ test("Cockpit-only worker handoff survives desktop restart and needs exact nativ
       job.state = "succeeded";
     },
   };
-  const before = fixture(t, dir, { cockpit, queue, saved: ["a"] });
+  const before = fixture(t, dir, { cockpit, queue, active: true, saved: ["a"] });
   const { epoch } = (await before.call("remote/status")).result;
   const list = (await before.call("remote/account/list", {}, epoch)).result;
   const choice = list.accounts.find((item) => item.label === "Cockpit B");
@@ -147,7 +147,7 @@ test("Cockpit-only worker handoff survives desktop restart and needs exact nativ
   assert.equal(JSON.stringify(list).includes(cockpitId(accounts.b)), false);
   const requestId = randomUUID();
   assert.equal((await before.call("remote/account/switch", { requestId, accountId: choice.id,
-    expectedAccountId: list.currentId }, epoch)).result.state, "pending");
+    viaCockpit: true, allowRunning: true, expectedAccountId: list.currentId }, epoch)).result.state, "pending");
   await waitFor(() => job);
   assert.equal(before.calls.some((call) => call.method === "accountSession/switch"), false);
   assert.equal((await before.call("thread/read", { threadId: threadA }, epoch)).code, "ACCOUNT_BUSY");
@@ -335,4 +335,48 @@ test("a verified switch fences writes and retains the paired desktop's conversat
   const otherStatus = (await otherComputer.call("remote/status")).result;
   assert.notEqual(otherStatus.accountScope, accountScope);
   assert.equal((await otherComputer.call("remote/account/switch/status", { requestId })).result.state, "unknown");
+});
+
+test("confirmed mobile switch permits active turns without bypassing approvals or writes", async (t) => {
+  for (const mode of ["active", "flag", "approval", "writing", "string", "routeChanged"]) {
+    const bridge = fixture(t, directory(t), { active: true, flags: mode === "flag" ? ["waitingOnApproval"] : [] });
+    bridge.controller.desktopOutput({ method: "turn/started", params: { threadId: threadA } });
+    if (mode === "approval") bridge.controller.desktopOutput({ id: 21, method: "item/fileChange/requestApproval",
+      params: { threadId: threadA } });
+    if (mode === "writing") bridge.controller.desktopInput({ id: 45, method: "turn/steer", params: { threadId: threadA } });
+    const { epoch } = (await bridge.call("remote/status")).result;
+    const list = (await bridge.call("remote/account/list", {}, epoch)).result;
+    assert.equal(list.runningSwitch, true);
+    assert.equal(list.running, 1);
+    assert.equal(list.approvals, mode === "approval" ? 1 : 0);
+    const requestId = randomUUID();
+    await bridge.call("remote/account/switch", { requestId, accountId: list.accounts.find(item => !item.current).id,
+      expectedAccountId: list.currentId, viaCockpit: mode === "routeChanged", allowRunning: mode === "string" ? "true" : true }, epoch);
+    const receipt = await waitFor(async () => {
+      const { result } = await bridge.call("remote/account/switch/status", { requestId });
+      return result.state !== "pending" && result;
+    });
+    assert.equal(receipt.state, mode === "active" ? "succeeded" : "failed", mode);
+    assert.equal(bridge.calls.filter(call => call.method === "accountSession/switch").length, mode === "active" ? 1 : 0);
+  }
+});
+
+test("worker failures affect only external choices, never quota or native sessions", async (t) => {
+  let state = "WORKER_OFFLINE";
+  const cockpit = { list: async () => ({ accounts: [
+    { sourceId: cockpitId(accounts.c), email: accounts.c.email, label: "External",
+      quota: { primary: { usedPercent: 0 } } },
+    { sourceId: "legacy", label: "Legacy" },
+  ] }) };
+  const bridge = fixture(t, directory(t), { cockpit, queue: { health: async () => state } });
+  const { epoch } = (await bridge.call("remote/status")).result;
+  for (state of ["WORKER_OFFLINE", "CLI_MISSING", "WORKER_STARTING", "COCKPIT_UNAVAILABLE", "READY"]) {
+    const { result } = await bridge.call("remote/account/list", {}, epoch);
+    const choice = result.accounts.find(item => item.label === "External");
+    assert.equal(choice.available, state === "READY");
+    assert.equal(choice.reason, state === "READY" ? undefined : state);
+    assert.equal(choice.quota.windows[0].usedPercent, 0);
+    assert.equal(result.accounts.find(item => item.label === "B").available, true);
+    assert.equal(result.accounts.find(item => item.label === "Legacy").reason, "UNSUPPORTED_ID");
+  }
 });

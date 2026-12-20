@@ -39,9 +39,19 @@ internal data class DesktopAccount(
     val quotaStatus: String,
     val usageAllowed: Boolean?,
     val windows: List<QuotaWindow>,
+    val reason: String = "",
+    val viaCockpit: Boolean = false,
 )
 
-internal data class DesktopAccounts(val currentId: String?, val accounts: List<DesktopAccount>) {
+internal data class DesktopAccounts(
+    val currentId: String?,
+    val accounts: List<DesktopAccount>,
+    val service: String = "",
+    val runningSwitch: Boolean = false,
+    val running: Int = 0,
+    val approvals: Int = 0,
+) {
+    val retryable: Boolean get() = service in setOf("WORKER_OFFLINE", "WORKER_STARTING", "COCKPIT_UNAVAILABLE", "IDENTITY_UNVERIFIED", "QUEUE_BUSY")
     val current: DesktopAccount? get() = accounts.firstOrNull { it.id == currentId }
 
     companion object {
@@ -56,10 +66,13 @@ internal data class DesktopAccounts(val currentId: String?, val accounts: List<D
                         (window.opt("resetsAt") as? Number)?.toLong()?.takeIf { it in 1..253_402_300_799L })
                 }
                 DesktopAccount(id, Json.string(row, "label").trim().take(120).ifEmpty { "Codex 账号" },
-                    Json.string(row, "workspace").trim().take(120), row.optBoolean("available", true),
-                    quota?.optString("status").orEmpty(), quota?.opt("ordinaryUsageAllowed") as? Boolean, windows)
+                    Json.string(row, "workspace").trim().take(120), row.opt("available") == true && Json.string(row, "reason").isEmpty(),
+                    quota?.optString("status").orEmpty(), quota?.opt("ordinaryUsageAllowed") as? Boolean, windows, Json.string(row, "reason").take(48),
+                    row.opt("viaCockpit") == true)
             }.distinctBy { it.id }
-            return DesktopAccounts((response.opt("currentId") as? String)?.takeIf { it.isNotEmpty() && it.length <= 160 }, accounts)
+            return DesktopAccounts((response.opt("currentId") as? String)?.takeIf { it.isNotEmpty() && it.length <= 160 }, accounts,
+                Json.string(response, "service").take(48), response.opt("runningSwitch") == true,
+                response.optInt("running").coerceAtLeast(0), response.optInt("approvals").coerceAtLeast(0))
         }
     }
 }
@@ -116,6 +129,7 @@ internal data class AccountSwitchUiState(
     val profile: String = "",
     val catalog: DesktopAccounts? = null,
     val loading: Boolean = false,
+    val refreshError: String = "",
     val readyToSwitch: Boolean = false,
     val pending: String? = null,
     val checking: Boolean = false,
@@ -191,7 +205,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
                 val result = DesktopAccounts.from(repository.call(accountListMethod))
                 if (matchesDesktop(marker)) {
                     previousCatalogEpoch = repository.synchronization.value.epoch
-                    status.value = status.value.copy(catalog = result)
+                    status.value = status.value.copy(catalog = result, refreshError = "")
                     if (result.currentId != null && result.currentId != repository.accountScope.value) {
                         repository.onSessionInvalidated()
                     }
@@ -199,7 +213,8 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: RemoteException) {
-                if (matchesDesktop(marker) && pending == null) status.value = status.value.copy(message = failure.message.orEmpty())
+                if (matchesDesktop(marker) && pending == null) status.value = status.value.copy(
+                    refreshError = failure.message?.take(160).orEmpty().ifBlank { "账号状态刷新失败，请重试。" })
             } finally {
                 if (marker == generation) status.value = status.value.copy(loading = false)
             }
@@ -210,7 +225,8 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
         val marker = generation
         val active = status.value.catalog ?: return
         if (!matchesDesktop(marker) || !available() || !storageReady || pending != null || switchJob?.isActive == true ||
-            active.currentId != expectedId || active.currentId == account.id || active.accounts.none { it.id == account.id && it.available }) return
+            status.value.loading || status.value.refreshError.isNotEmpty() ||
+            active.approvals > 0 || active.currentId != expectedId || active.currentId == account.id || active.accounts.none { it == account && it.available }) return
         val row = PendingAccountSwitch(UUID.randomUUID().toString(), account.id, expectedId, continuation, repository.accountScope.value)
         pending = row
         status.value = status.value.copy(pending = row.requestId, checking = true, canEndReview = false,
@@ -227,6 +243,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
                 if (!matchesDesktop(marker)) return@launch
                 val args = JSONObject().put("accountId", row.targetId).put("expectedAccountId", row.expectedId ?: JSONObject.NULL)
                     .put("requestId", row.requestId)
+                if (active.runningSwitch) args.put("allowRunning", true).put("viaCockpit", account.viaCockpit)
                 try {
                     val result = repository.call(accountSwitchMethod, args)
                     if (!matchesDesktop(marker)) return@launch

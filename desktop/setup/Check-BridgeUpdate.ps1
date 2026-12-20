@@ -68,8 +68,23 @@ try {
         }
         Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
         $mjsFiles = Get-ChildItem -LiteralPath $extractDir -Filter '*.mjs' -File | Where-Object { $_.Name -notlike '*.test.mjs' }
-        foreach ($dir in $targets) {
-            foreach ($f in $mjsFiles) {
+        $queue = if ($env:CODEX_REMOTE_COCKPIT_QUEUE) { $env:CODEX_REMOTE_COCKPIT_QUEUE }
+            else { Join-Path $env:USERPROFILE '.codex-remote-workspace\cockpit-switch' }
+        $workerHome = $queue + '-worker'
+        $destinations = @($targets)
+        if ([IO.Path]::IsPathRooted($queue) -and
+            (Test-Path -LiteralPath (Join-Path $stdDir 'account-switch.enabled')) -and
+            (Test-Path -LiteralPath (Join-Path $workerHome 'Start-CockpitSwitchWorker.ps1'))) {
+            $destinations = @($workerHome) + $destinations
+        }
+        foreach ($dir in $destinations) {
+            $files = $mjsFiles
+            if ($dir -eq $workerHome) {
+                $files = foreach ($name in 'cockpit-adapter.mjs','cockpit-switch-worker.mjs','Start-CockpitSwitchWorker.ps1') {
+                    Get-Item -LiteralPath (Join-Path $extractDir $name)
+                }
+            }
+            foreach ($f in $files) {
                 $dest = Join-Path $dir $f.Name
                 $staged = Join-Path $dir ('.upd-' + [Guid]::NewGuid().ToString('N') + '.tmp')
                 $backup = $staged + '.previous'
@@ -83,6 +98,7 @@ try {
                     }
                 }
             }
+            if ($dir -eq $workerHome) { continue }
             [IO.File]::WriteAllText((Join-Path $dir '.bridge-update-applied.json'), (@{ version = "v$remoteVer"; appliedAt = (Get-Date).ToString('o') } | ConvertTo-Json))
         }
         Show-Msg "已成功更新电脑端桥接到 v$remoteVer（原版本 v$currentVer）！`n`n完全退出并重新打开 Codex Desktop 后立即生效。" 'Information'

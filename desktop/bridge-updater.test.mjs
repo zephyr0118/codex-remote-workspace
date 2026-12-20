@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   isNewerVersion,
   relayBaseHttpUrl,
   stageMjsModulesFromDir,
+  stageWorkerFiles,
 } from "./bridge-updater.mjs";
 
 test("isNewerVersion compares semver tags accurately", () => {
@@ -114,4 +115,24 @@ test("checkAndStageBridgeUpdate rejects mismatched SHA-256 without touching file
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("verified updates refresh only an opted-in worker and preserve its CLI", (t) => {
+  const base = mkdtempSync(join(tmpdir(), "update-worker-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const directory = join(base, "queue");
+  const home = directory + "-worker";
+  mkdirSync(home);
+  const files = ["cockpit-switch-worker.mjs", "cockpit-adapter.mjs", "Start-CockpitSwitchWorker.ps1"];
+  for (const name of files) {
+    writeFileSync(join(base, name), "new");
+    writeFileSync(join(home, name), "old");
+  }
+  writeFileSync(join(home, "cockpit-cli.exe"), "keep");
+  stageWorkerFiles(base, base, directory);
+  assert.equal(readFileSync(join(home, files[0]), "utf8"), "old");
+  writeFileSync(join(base, "account-switch.enabled"), "enabled");
+  stageWorkerFiles(base, base, directory);
+  for (const name of files) assert.equal(readFileSync(join(home, name), "utf8"), "new");
+  assert.equal(readFileSync(join(home, "cockpit-cli.exe"), "utf8"), "keep");
 });
