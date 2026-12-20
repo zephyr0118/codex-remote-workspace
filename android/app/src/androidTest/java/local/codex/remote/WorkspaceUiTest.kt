@@ -15,6 +15,10 @@ import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Surface
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -356,6 +360,77 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun mathFormulasRenderOffline() {
+        val sample = """
+            \[ 4932\div2=2466\ \mathrm{mAh} \]
+            因此不能再将 4932 乘以 2，也不能将 2466 直接除以 5400。
+
+            ### 5.2 根据典型容量计算
+            以宣传和系统使用的 5400 mAh 作为基准：
+            \[
+            SOH=\frac{4932}{5400}\times100\%
+            \]
+            得到 **91.33%**，对应容量损失为
+            [ 5400-4932=468\ \mathrm{mAh} ]
+            容量衰减：
+            $$\frac{468}{5400}\times100\%=8.67\%$$
+
+            ### 5.3 根据额定容量计算
+            以额定容量 5260 mAh 作为基准：
+            \[SOH=\frac{4932}{5260}\times100\%\]
+
+            行内公式 \(E=mc^2\) 和 `x_1` 代码。
+        """.trimIndent()
+        val dark = mutableStateOf(false)
+        val body = mutableStateOf(sample)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = dark.value) {
+                        Surface(Modifier.fillMaxSize()) {
+                            Column(Modifier.safeDrawingPadding().padding(16.dp)) { MarkdownRenderer(body.value) }
+                        }
+                    }
+                }
+            }
+            await("5.3 根据额定容量计算")
+            SystemClock.sleep(1000)
+            capture("math-light")
+            for (part in listOf("4932\\div", "SOH=\\frac{4932}{5400}", "5400-4932", "\\frac{468}", "SOH=\\frac{4932}{5260}")) {
+                awaitNode("公式 " + part, timeoutMs = 5000) { matches(it, "公式 " + part, false) }
+            }
+            scenario.onActivity { dark.value = true }
+            SystemClock.sleep(700)
+            capture("math-dark")
+            scenario.onActivity {
+                body.value = """
+                    ### 常用公式
+                    根式与上下标 \(x_1=\sqrt{a^2+b^2}\)，以及行内分数 $\frac{1}{2}$。
+                    \[\sum_{i=1}^{n}i=\frac{n(n+1)}{2}\]
+                    \[\int_0^1 x^2\,dx=\frac{1}{3}\]
+                    \[\begin{pmatrix}a&b\\c&d\end{pmatrix}\]
+                    \[x_1+x_2+x_3+x_4+x_5+x_6+x_7+x_8+x_9+x_{10}\]
+                    \[\unknown{raw}\]
+
+                    | 项目 | 表达式 |
+                    | --- | --- |
+                    | 长度 | \(\sqrt{x_1^2+y_1^2}\) |
+                """.trimIndent()
+            }
+            await("\\[\\unknown{raw}\\]")
+            SystemClock.sleep(600)
+            capture("math-more")
+            val wide = await("公式 x_1+x_2", exact = false)
+            val scroller = generateSequence(wide) { it.parent }.first { it.isScrollable }
+            assertTrue(scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+            SystemClock.sleep(600)
+            capture("math-scrolled")
+            for (part in listOf("\\sum", "\\int", "\\begin{pmatrix}", "x_1+x_2")) {
+                awaitNode("公式 " + part, timeoutMs = 5000) { matches(it, "公式 " + part, false) }
+            }
+        }
+    }
+
     @Test fun expandedProgressDoesNotInvalidateTheFollowingReply() {
         val timeline = Timeline()
         fun reply(id: String, phase: String, body: String) {
@@ -363,7 +438,7 @@ class WorkspaceUiTest {
                 Json.of("type", "agentMessage", "phase", phase, "id", id, "text", body)))
         }
         for (i in 1..17) reply("step-$i", "commentary", "已核对 **第 $i 步** 的改动。")
-        reply("result", "final_answer", "## 检查结果\n\n目录和会话均已核对完成。\n\n- 历史顺序正确\n- 草稿已保留")
+        reply("result", "final_answer", "## 检查结果\n\n目录和会话均已核对完成。\n\n- 历史顺序正确\n- 草稿已保留\n\n\\[SOH=\\frac{4932}{5400}\\times100\\%\\]")
         val session = SessionUiState("test", "测试会话", connection = ConnectionState(),
             rows = timeline.view().rows(), latestTurn = "turn", history = HistoryUiState(loaded = true))
         val jump = mutableStateOf(false)
@@ -382,6 +457,7 @@ class WorkspaceUiTest {
             await("收起过程消息")
             scenario.onActivity { jump.value = true }
             await("收起第 17 条过程消息")
+            await("公式 SOH=", exact = false)
             await("引用回复")
             SystemClock.sleep(1_500)
             val draws = java.util.concurrent.atomic.AtomicInteger()

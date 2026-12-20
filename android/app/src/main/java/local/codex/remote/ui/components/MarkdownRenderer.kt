@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -124,6 +125,7 @@ internal fun SelectableMarkdownBlock(block: MarkdownBlock, partial: Boolean) {
 private fun MarkdownBlockContent(block: MarkdownBlock, partial: Boolean) {
     val colors = CodexTheme.colors
     when (block) {
+        is MarkdownMath -> DisplayMath(block)
         is MarkdownBlock.Paragraph -> StyledText(block.text, partial)
         is MarkdownBlock.Heading -> StyledText(block.text, partial,
             style = when (block.level) {
@@ -188,6 +190,7 @@ internal fun StyledText(
     color: Color = CodexTheme.colors.textPrimary,
     literal: Boolean = false,
     conflicts: Set<String>? = null,
+    cellWidth: Dp? = null,
 ) {
     val colors = CodexTheme.colors
     val openFile = LocalMarkdownFileLink.current
@@ -205,7 +208,17 @@ internal fun StyledText(
             appendTokens(tokens, colors, conflicts ?: pathConflicts(tokens.asSequence()), onInspect, openFile != null)
         }
     }
-    Text(styled, modifier = modifier, style = style, color = color)
+    val math = remember(tokens) { tokens?.equations().orEmpty() }
+    when {
+        math.isEmpty() -> Text(styled, modifier = modifier, style = style, color = color)
+        // Tables use intrinsic heights, so use the known cell width without subcomposition.
+        cellWidth != null -> Text(styled, modifier = modifier, style = style, color = color,
+            inlineContent = inlineEquations(math, style.fontSize, color, cellWidth))
+        else -> BoxWithConstraints(modifier) {
+            Text(styled, style = style, color = color,
+                inlineContent = inlineEquations(math, style.fontSize, color, maxWidth))
+        }
+    }
     inspectedPath?.let { target ->
         LocalPathInspectDialog(
             target = target,
@@ -234,6 +247,7 @@ private fun AnnotatedString.Builder.appendTokens(
     downloadable: Boolean,
 ) {
     for (token in tokens) when (token) {
+        is MarkdownMath -> appendInlineContent(token.source, token.source.replace('\n', ' '))
         is MarkdownInline.Plain -> append(token.text)
         is MarkdownInline.Code -> {
             pushStyle(SpanStyle(background = colors.surfaceElevated, fontFamily = FontFamily.Monospace))
@@ -370,6 +384,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, streaming: Boolean) = BoxW
         val conflicts = pathConflicts(cells.asSequence().flatten().flatten())
         fun renderedLen(cell: List<MarkdownInline>): Int = cell.sumOf { tok ->
             when (tok) {
+                is MarkdownMath -> tok.tex.length
                 is MarkdownInline.Plain -> tok.text.length
                 is MarkdownInline.Code -> tok.text.length
                 is MarkdownInline.FilePath -> tok.label(conflicts).length + 2
@@ -464,6 +479,7 @@ private fun MarkdownTableRow(
         row.forEachIndexed { index, cell ->
             if (index > 0) Box(Modifier.width(CodexSpacing.hairline).fillMaxHeight().background(colors.borderSubtle))
             StyledText(cell, streaming && index == row.lastIndex, conflicts = conflicts,
+                cellWidth = widths[index] - CodexSpacing.compact * 2,
                 modifier = Modifier.width(widths[index]).padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.small),
                 style = CodexTypography.bodyDefault.copy(
                     fontWeight = if (rowIndex == 0) FontWeight.SemiBold else FontWeight.Normal,

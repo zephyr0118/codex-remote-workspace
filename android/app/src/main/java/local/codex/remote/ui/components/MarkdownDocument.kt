@@ -61,10 +61,11 @@ private fun parseBlocks(source: String): ParsedMarkdown {
     var i = 0
     var stableCount = 0
     var stableLength = 0
+    var pendingDisplay = false
 
     fun record(block: MarkdownBlock, complete: Boolean = i < lines.lastIndex) {
         blocks += block
-        if (complete) {
+        if (complete && !pendingDisplay) {
             stableCount = blocks.size
             stableLength = starts[i]
         }
@@ -74,6 +75,22 @@ private fun parseBlocks(source: String): ParsedMarkdown {
         val line = lines[i]
         if (line.isBlank()) { i++; continue }
         val opening = fence.matchEntire(line)?.takeIf { it.groupValues[1][0] != '`' || '`' !in it.groupValues[2] }
+        if (displayOpening(line)) {
+            val offset = starts[i] + line.indexOfFirst { !it.isWhitespace() }
+            val math = mathAt(source, offset)
+            if (math != null) {
+                val end = offset + math.source.length
+                val last = i + math.source.count { it == '\n' }
+                if (lines[last].substring(end - starts[last]).isBlank()) {
+                    i = last + 1
+                    record(math)
+                    continue
+                }
+            } else if (source[offset] != '[' && source.length - offset <= maxDelimitedMath) {
+                // A streaming display can temporarily look like a Markdown list or rule.
+                pendingDisplay = true
+            }
+        }
         val headline = heading.matchEntire(line)
         val header = tableHeader(lines, i)
         when {
@@ -154,7 +171,7 @@ private fun parseBlocks(source: String): ParsedMarkdown {
             else -> {
                 val first = i++
                 while (i < lines.size && !lines[i].isBlank() && !fence.matches(lines[i]) &&
-                    !heading.matches(lines[i]) && !quote.matches(lines[i]) && !list.matches(lines[i]) &&
+                    !displayOpening(lines[i]) && !heading.matches(lines[i]) && !quote.matches(lines[i]) && !list.matches(lines[i]) &&
                     !underlinedHeading.matches(lines[i]) && !rule.matches(lines[i]) && tableHeader(lines, i) == null) i++
                 val text = lines.subList(first, i).joinToString("\n").trim(' ', '\t')
                 val underline = lines.getOrNull(i)?.let(underlinedHeading::matchEntire)
@@ -198,6 +215,13 @@ private fun tableCells(value: String): List<String> {
     var codeRun = 0
     var i = start
     while (i < end) {
+        if (codeRun == 0 && (text[i] == '\\' || text[i] == '$') && !text.escaped(i)) {
+            val math = mathAt(text, i)
+            if (math != null) {
+                i += math.source.length
+                continue
+            }
+        }
         if (text[i] == '`' && !text.escaped(i)) {
             val mark = text.runLength(i)
             if (codeRun == 0) codeRun = mark else if (codeRun == mark) codeRun = 0
@@ -230,6 +254,7 @@ internal fun MarkdownBlock.Table.asTsv(): String = (listOf(header) + rows).joinT
 }
 
 private fun MarkdownInline.displayText(): String = when (this) {
+    is MarkdownMath -> source
     is MarkdownInline.Plain -> text
     is MarkdownInline.Code -> text
     is MarkdownInline.FilePath -> text
@@ -255,8 +280,8 @@ internal fun inlineFilePath(value: String): MarkdownInline.FilePath? {
     return MarkdownInline.FilePath(value, target, withLine?.groupValues?.get(2)?.toIntOrNull())
 }
 
-private const val inlineMarkers = "/\\`*_[<~\n"
-private const val escapes = "\\`*_{}[]()#+-.!~<>|"
+private const val inlineMarkers = "$/\\`*_[<~\n"
+private const val escapes = "$\\`*_{}[]()#+-.!~<>|"
 private const val lookAhead = 2048
 private val htmlBreak = Regex("""<br[ \t]*/?>""", RegexOption.IGNORE_CASE)
 
@@ -286,6 +311,14 @@ internal fun inlineMarkdown(source: String, streaming: Boolean = false, depth: I
                 else if (literal) plain.append(source, i, found.end)
                 else add(MarkdownInline.Link(found.label, found.url))
                 i = found.end
+                continue
+            }
+        }
+        if (!literal && (current == '\\' || current == '$' || current == '[')) {
+            val math = mathAt(source, i)
+            if (math != null) {
+                add(math)
+                i += math.source.length
                 continue
             }
         }

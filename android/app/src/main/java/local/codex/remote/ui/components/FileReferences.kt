@@ -121,6 +121,7 @@ internal fun compactPreview(source: String, query: String = ""): String {
     val tokens = inlineMarkdown(source.take(2048))
     val conflicts = pathConflicts(tokens.asSequence())
     fun visible(t: MarkdownInline): String = when (t) {
+        is MarkdownMath -> t.source
         is MarkdownInline.Plain -> t.text
         is MarkdownInline.Emphasis -> t.content.joinToString("") { visible(it) }
         is MarkdownInline.Link -> t.label
