@@ -7,7 +7,7 @@ import java.util.Map;
 
 /** The current bridge epoch's activity, independent of stored directory metadata. */
 final class LiveThreadStatuses {
-    private record Activity(String status, String turnId, boolean turnEnded) {}
+    private record Activity(String status, String turnId, boolean turnEnded, ThreadAttention attention) {}
 
     private final int capacity;
     private final Map<String, Activity> activities = new LinkedHashMap<>();
@@ -23,6 +23,7 @@ final class LiveThreadStatuses {
         String turn = Json.string(params, "turnId");
         boolean ended = previous != null && previous.turnEnded();
         String status;
+        ThreadAttention attention = ThreadAttention.NONE;
         switch (method) {
             case "turn/started", "turn/completed" -> {
                 JSONObject nativeTurn = params.optJSONObject("turn");
@@ -35,6 +36,7 @@ final class LiveThreadStatuses {
             }
             case "thread/status/changed" -> {
                 status = Json.string(params.optJSONObject("status"), "type");
+                attention = ThreadAttention.from(params.optJSONObject("status"));
                 turn = previousTurn;
             }
             case "thread/closed", "thread/archived", "thread/deleted" -> {
@@ -50,13 +52,14 @@ final class LiveThreadStatuses {
                 if (turn.isEmpty()) return false;
                 if (previous != null && turn.equals(previousTurn) &&
                     (ended || Timeline.isRunningStatus(previous.status()))) return false;
+                if (previous != null && previousTurn.isEmpty()) attention = previous.attention();
                 status = "inProgress";
                 ended = false;
             }
             default -> { return false; }
         }
         if (status.isEmpty()) return false;
-        Activity next = new Activity(status, Json.first(turn, previousTurn), ended);
+        Activity next = new Activity(status, Json.first(turn, previousTurn), ended, attention);
         if (next.equals(previous)) return false;
         activities.remove(threadId);
         activities.put(threadId, next);
@@ -66,7 +69,20 @@ final class LiveThreadStatuses {
                 .map(Map.Entry::getKey).findFirst().orElseGet(() -> activities.keySet().iterator().next());
             activities.remove(oldest);
         }
-        return previous == null || !previous.status().equals(status);
+        return previous == null || !previous.status().equals(status) || previous.attention() != attention;
+    }
+
+    // A decision can arrive before the next thread/status/changed event.
+    // Do not leave a resolved request visible as a status-only hint.
+    void resolved(String threadId, String turnId, boolean question) {
+        Activity old = activities.get(threadId);
+        if (old == null || old.attention() == ThreadAttention.NONE ||
+            (!turnId.isEmpty() && !old.turnId().isEmpty() && !turnId.equals(old.turnId()))) return;
+        ThreadAttention remaining = question ? ThreadAttention.APPROVAL : ThreadAttention.QUESTION;
+        if (old.attention() != remaining) {
+            activities.put(threadId, new Activity(old.status(), old.turnId(), old.turnEnded(),
+                old.attention() == ThreadAttention.BOTH ? remaining : ThreadAttention.NONE));
+        }
     }
 
     String get(String threadId) {
@@ -82,6 +98,14 @@ final class LiveThreadStatuses {
         Map<String, String> statuses = new LinkedHashMap<>();
         activities.forEach((id, activity) -> statuses.put(id, activity.status()));
         return statuses;
+    }
+
+    Map<String, ThreadAttention> attentionSnapshot() {
+        Map<String, ThreadAttention> result = new LinkedHashMap<>();
+        activities.forEach((id, activity) -> {
+            if (activity.attention() != ThreadAttention.NONE) result.put(id, activity.attention());
+        });
+        return result;
     }
 
     void clear() {

@@ -1,6 +1,7 @@
 package local.codex.remote.data.remote
 
 import android.content.Context
+import local.codex.remote.ThreadAttention
 import local.codex.remote.data.local.ResultInbox
 import androidx.annotation.MainThread
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +83,7 @@ data class CatalogState(
     val error: String = "",
     val limited: Boolean = false,
     val lastVerifiedAt: Long = 0L,
+    val attention: Map<String, ThreadAttention> = emptyMap(),
 )
 
 sealed interface RemoteEvent {
@@ -289,6 +291,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         threads: Collection<JSONObject>,
         archivedThreads: Collection<JSONObject>,
         threadStatuses: Map<String, String>,
+        attention: Map<String, ThreadAttention>,
         verified: Boolean,
         loading: Boolean,
         error: String,
@@ -304,7 +307,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
             System.currentTimeMillis() else old.lastVerifiedAt
         catalogState.value = CatalogState(sidebar, snapshots(projects), snapshots(threads),
             snapshots(archivedThreads), threadStatuses, verified, loading, error, limited,
-            verifiedAt)
+            verifiedAt, attention)
     }
 
     @MainThread

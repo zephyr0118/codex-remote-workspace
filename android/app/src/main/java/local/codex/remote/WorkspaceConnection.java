@@ -67,6 +67,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private String sidebarError = "";
     private String epoch = "";
     private long lastSequence;
+    private long promptRevision;
     private int listGeneration;
     private int catalogGeneration;
     private int connectGeneration;
@@ -590,11 +591,18 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         } else if (method.endsWith("requestApproval") || method.endsWith("requestUserInput")) {
             String id = Json.string(params, "requestId");
             if (!id.isEmpty()) {
+                promptRevision++;
                 prompts.put(id, Json.of("requestId", id, "params", params, "method", method));
                 queueHome();
             }
         } else if (method.equals("serverRequest/resolved")) {
-            prompts.remove(Json.string(params, "requestId"));
+            promptRevision++;
+            JSONObject resolved = prompts.remove(Json.string(params, "requestId"));
+            if (resolved != null) {
+                JSONObject request = resolved.optJSONObject("params");
+                statuses.resolved(Json.string(request, "threadId"), Json.string(request, "turnId"),
+                    Json.string(resolved, "method").endsWith("requestUserInput"));
+            }
             queueHome();
         } else if (method.equals("thread/name/updated")) {
             JSONObject known = threads.get(thread);
@@ -707,7 +715,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
                 publishedSidebar = desktopSidebar;
                 publishedSidebarJson = desktopSidebar == null ? null : desktopSidebar.snapshot();
             }
-            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(), statuses.snapshot(),
+            repository.publishCatalog(publishedSidebarJson, projects.values(), threads.values(), archive.values(), statuses.snapshot(), statuses.attentionSnapshot(),
                 sidebarVerified, loadingSidebar || loadingThreads, Json.first(sidebarError, homeError), directoryLimited);
             repository.publishPending(prompts.values());
         }, 90);
@@ -912,8 +920,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     void refreshPending() {
         if (!ready() || !supports("remote/pending/list")) return;
         int connection = connectGeneration;
+        // A response captured before a live approval/answer must not replace the newer event.
+        long revision = ++promptRevision;
         call("remote/pending/list", Json.of(), (response, error) -> {
-            if (error != null || response == null || connection != connectGeneration) return;
+            if (error != null || response == null || connection != connectGeneration || revision != promptRevision) return;
             JSONArray data = response.optJSONArray("data");
             if (data == null) return;
             prompts.clear();

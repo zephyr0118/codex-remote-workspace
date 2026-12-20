@@ -24,6 +24,7 @@ import local.codex.remote.DesktopSidebar
 import local.codex.remote.ui.chat.isUntitled
 import local.codex.remote.ui.chat.conversationTitle
 import local.codex.remote.Json
+import local.codex.remote.ThreadAttention
 import local.codex.remote.Timeline
 import local.codex.remote.data.model.CachedThreadHistory
 import local.codex.remote.data.model.HomeDestination
@@ -110,7 +111,8 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                         runCatching { DesktopSidebar.parse(snapshot) }.getOrNull()
                     }
                     current to normalize(current, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
-                        catalog.projects.map { it.toJson() }, emptyList(), savedArchive, catalog.threadStatuses)
+                        catalog.projects.map { it.toJson() }, emptyList(), savedArchive, catalog.threadStatuses,
+                        catalog.attention, catalog.verified)
                 }
                 if (owner != repository.peerScope() || catalog !== repository.catalog.value) return@collectLatest
                 sidebar = parsed
@@ -322,7 +324,7 @@ class HomeViewModel(private val repository: RemoteRepository) : ViewModel() {
                 val (current, normalized) = withContext(Dispatchers.Default) {
                     val parsed = DesktopSidebar.apply(base, response)
                     parsed to normalize(parsed, catalog.threads.map { it.toJson() }, catalog.archivedThreads.map { it.toJson() },
-                        catalog.projects.map { it.toJson() }, initialPending, archive, catalog.threadStatuses)
+                        catalog.projects.map { it.toJson() }, initialPending, archive, catalog.threadStatuses, catalog.attention)
                 }
                 if (!isCurrentDesktop(profile, epoch) || catalog !== repository.catalog.value) return@launch
                 sidebar = current
@@ -444,6 +446,7 @@ internal fun normalize(
     sidebar: DesktopSidebar?, active: List<JSONObject>, archived: List<JSONObject>, nativeProjects: List<JSONObject>,
     pending: List<PendingRequestUiState>, fetchedArchive: List<ThreadUiState>? = null,
     threadStatuses: Map<String, String> = emptyMap(),
+    attention: Map<String, ThreadAttention> = emptyMap(), verifiedSidebar: Boolean = true,
 ): NormalizedHomeCatalog {
     val projectLabels = LinkedHashMap<String, String>()
     val projectRoots = HashMap<String, List<String>>()
@@ -467,7 +470,12 @@ internal fun normalize(
         ThreadUiState(native.threadId(), native.label().takeUnless(::isUntitled) ?: (metadata?.title ?: "未命名会话"), projectId,
             projectLabels[projectId].orEmpty(), metadata?.workingDirectory.orEmpty(),
             native.status().ifEmpty { metadata?.status.orEmpty() }, native.updatedAt().takeIf { it > 0 } ?: metadata?.updatedAt ?: 0,
-            native.threadId() in pins, preview = metadata?.preview.orEmpty())
+            native.threadId() in pins, preview = metadata?.preview.orEmpty(),
+            attention = when {
+                !verifiedSidebar -> ThreadAttention.NONE
+                native.status().isEmpty() -> metadata?.attention ?: ThreadAttention.NONE
+                else -> native.attention()
+            })
     }
     val desktopIds = desktopRows.mapTo(HashSet()) { it.id }
     val archiveRows = fetchedArchive ?: archived.mapNotNull { fromNative(it, projectLabels, archived = true) }
@@ -476,7 +484,9 @@ internal fun normalize(
     val counts = rows.groupingBy { it.projectId }.eachCount()
     val projects = projectLabels.map { (id, label) -> ProjectUiState(id, label, counts[id] ?: 0, projectRoots[id].orEmpty()) }
     return NormalizedHomeCatalog(rows.map {
-        it.copy(status = threadStatuses[it.id] ?: it.status, pendingCount = pendingCount[it.id] ?: 0)
+        val live = threadStatuses[it.id]
+        it.copy(status = live ?: it.status, pendingCount = pendingCount[it.id] ?: 0,
+            attention = if (live == null) it.attention else attention[it.id] ?: ThreadAttention.NONE)
     }, archiveRows, projects,
         sidebar?.roots().orEmpty(), pending)
 }
@@ -490,6 +500,7 @@ private fun fromNative(thread: JSONObject, labels: Map<String, String>, archived
     val updatedAt = if (rawUpdatedAt < 100_000_000_000L) rawUpdatedAt * 1000 else rawUpdatedAt
     return ThreadUiState(id, title, projectId, labels[projectId].orEmpty(), Json.string(thread, "cwd"), status, updatedAt,
         pinned = thread.optBoolean("pinned"), archived = archived,
+        attention = if (archived) ThreadAttention.NONE else ThreadAttention.from(thread.optJSONObject("status")),
         preview = previewLine(Json.string(thread, "lastMessagePreview").ifBlank { Json.string(thread, "preview") }))
 }
 

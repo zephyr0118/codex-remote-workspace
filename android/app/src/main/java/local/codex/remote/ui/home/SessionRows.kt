@@ -61,7 +61,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import local.codex.remote.data.model.HomeUiState
-import local.codex.remote.data.model.PendingRequestKind
+import local.codex.remote.data.model.WaitingItem
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.ui.components.compactPreview
 import local.codex.remote.ui.theme.CodexSpacing
@@ -93,9 +93,12 @@ internal fun HomeSessionRow(
     selected: Boolean = false,
 ) {
     val colors = CodexTheme.colors
-    val pendingKind = remember(state.pending, thread.id) { state.pending.firstOrNull { it.threadId == thread.id }?.kind }
+    val waiting = state.waitingFor(thread)
     val unread = state.hasUnreadResult(thread)
-    val open = { actions.onThread(thread.id) }
+    val open = {
+        val single = waiting.singleOrNull()?.request
+        if (single != null) actions.onPending(thread.id, single.id) else actions.onThread(thread.id)
+    }
     val available = buildList {
         if (unread) {
             add(SessionAction("标为已读", Icons.Rounded.Check, colors.accentPrimary, colors.accentSoftBg) {
@@ -123,9 +126,9 @@ internal fun HomeSessionRow(
     }
     val hideProject = state.selectedProject.isNotEmpty() && state.selectedProject == thread.projectId
     if (available.isEmpty()) {
-        SessionCard(thread, now, pendingKind, open, modifier, selected, unread, hideProject)
+        SessionCard(thread, now, waiting, open, modifier, selected, unread, hideProject)
     } else {
-        SwipeSessionCard(thread, now, pendingKind, available, open, modifier, selected, unread, hideProject)
+        SwipeSessionCard(thread, now, waiting, available, open, modifier, selected, unread, hideProject)
     }
 }
 
@@ -134,7 +137,7 @@ internal fun HomeSessionRow(
 private fun SwipeSessionCard(
     thread: ThreadUiState,
     now: Long,
-    pendingKind: PendingRequestKind?,
+    waiting: List<WaitingItem>,
     actions: List<SessionAction>,
     onOpen: () -> Unit,
     modifier: Modifier,
@@ -192,7 +195,7 @@ private fun SwipeSessionCard(
             }
         }
         SessionCard(
-            thread, now, pendingKind,
+            thread, now, waiting,
             onOpen = { if (exposed) close() else onOpen() },
             modifier = Modifier.offset { IntOffset(drag.offset.takeIf(Float::isFinite)?.roundToInt() ?: 0, 0) }.then(semantics),
             selected = selected,
@@ -205,7 +208,7 @@ private fun SwipeSessionCard(
 private fun SessionCard(
     thread: ThreadUiState,
     now: Long,
-    pendingKind: PendingRequestKind?,
+    waiting: List<WaitingItem>,
     onOpen: () -> Unit,
     modifier: Modifier,
     selected: Boolean,
@@ -214,13 +217,13 @@ private fun SessionCard(
 ) {
     val colors = CodexTheme.colors
     val time = remember(thread.updatedAt, now) { relativeTime(thread.updatedAt, now) }
-    val pending = pendingKind != null || thread.pendingCount > 0
+    val pending = waiting.isNotEmpty()
+    val preview = waiting.firstOrNull()?.hint?.let { compactPreview(it.take(220)) } ?: thread.preview
     val project = thread.projectName.ifEmpty {
         thread.workingDirectory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
     }
     val status = when {
-        pendingKind == PendingRequestKind.QUESTION -> "待回答"
-        pending -> "待审批"
+        pending -> ""
         thread.running -> "执行中"
         unread -> "新结果"
         else -> ""
@@ -248,10 +251,15 @@ private fun SessionCard(
                         if (unread && !pending) StatusDot(colors.accentPrimary, false, 7.dp)
                         Text(remember(thread.title) { compactPreview(thread.title) }, Modifier.weight(1f), color = colors.textPrimary,
                             style = CodexTypography.listTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (time.isNotEmpty()) Text(time, color = colors.textTertiary, style = CodexTypography.captionMeta, maxLines = 1)
+                        if (pending) {
+                            Text(waiting.waitingLabel(),
+                                Modifier.background(colors.statusPendingBg, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                style = CodexTypography.tabLabel, color = colors.statusPending, maxLines = 1)
+                        } else if (time.isNotEmpty()) Text(time, color = colors.textTertiary, style = CodexTypography.captionMeta, maxLines = 1)
                     }
-                    if (thread.preview.isNotBlank() && thread.preview != thread.title) {
-                        Text(thread.preview, color = colors.textSecondary, style = CodexTypography.preview,
+                    if (preview.isNotBlank() && preview != thread.title) {
+                        Text(preview, color = colors.textSecondary, style = CodexTypography.preview,
                             maxLines = if (pending || thread.running || unread) 2 else 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (project.isNotBlank() && !hideProject || status.isNotEmpty()) {
@@ -273,6 +281,19 @@ private fun SessionCard(
             HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         }
     }
+}
+
+internal fun List<WaitingItem>.waitingLabel(): String {
+    val questions = count { it.question }
+    val approvals = size - questions
+    fun label(name: String, count: Int) = when {
+        count == 0 -> null
+        size == 1 -> name
+        else -> "$name $count"
+    }
+    return listOfNotNull(
+        label("待审批", approvals), label("待回答", questions),
+    ).joinToString(" · ")
 }
 
 internal fun relativeTime(updatedAt: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {

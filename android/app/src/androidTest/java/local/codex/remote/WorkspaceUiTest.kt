@@ -33,6 +33,13 @@ import java.io.FileInputStream
 import java.util.UUID
 import local.codex.remote.data.local.PreferencesStore
 import local.codex.remote.data.local.ResultInbox
+import local.codex.remote.data.model.HomeUiState
+import local.codex.remote.data.model.HomeFilter
+import local.codex.remote.data.model.PendingRequestUiState
+import local.codex.remote.data.model.ThreadUiState
+import local.codex.remote.data.remote.SynchronizationState
+import local.codex.remote.ui.home.HomeActions
+import local.codex.remote.ui.home.HomeScreen
 import local.codex.remote.data.model.ComposerUiState
 import local.codex.remote.data.model.HistoryUiState
 import local.codex.remote.data.model.SessionHistory
@@ -401,6 +408,65 @@ class WorkspaceUiTest {
             SystemClock.sleep(650)
             capture("account-dark")
             assertTrue(submits.get() == 0)
+        }
+    }
+
+    @Test fun waitingRequestsVisibleBeforeOpeningThread() {
+        val ask = PendingRequestUiState.from(Json.of("requestId", "ask", "method", "item/tool/requestUserInput",
+            "params", Json.of("threadId", "q", "questions", org.json.JSONArray().put(
+                Json.of("id", "one", "question", "这次需要同时更新平板布局吗？")))))!!
+        val approval = PendingRequestUiState.from(Json.of("requestId", "allow", "method", "item/commandExecution/requestApproval",
+            "params", Json.of("threadId", "p", "reason", "需要运行完整的回归测试。")))!!
+        val original = HomeUiState(ConnectionState(state = RemoteLink.State.ONLINE, profileId = "test"),
+            SynchronizationState(ready = true), filter = HomeFilter.RUNNING, verifiedCatalog = true,
+            threads = listOf(
+                ThreadUiState("r", "检查同步性能", projectName = "服务端", status = "active", preview = "正在分析同步耗时…"),
+                ThreadUiState("q", "调整会话列表布局", projectName = "移动端", status = "active", attention = ThreadAttention.QUESTION),
+                ThreadUiState("p", "验证任务恢复逻辑", projectName = "桌面桥接", status = "active", attention = ThreadAttention.APPROVAL)))
+        val state = mutableStateOf(original)
+        val switcher = mutableStateOf(false)
+        val opened = java.util.concurrent.atomic.AtomicReference("")
+        val actions = HomeActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, { opened.set(it) }, { _, _ -> },
+            { _, _ -> }, { _, _ -> }, { thread, request -> opened.set("$thread/$request") }, {}, {}, {})
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = switcher.value) {
+                        HomeScreen(state.value, actions, computer = "开发电脑")
+                        if (switcher.value) local.codex.remote.ui.home.SessionSwitcher(state.value, "r", listOf("p"),
+                            emptySet(), { switcher.value = false }, { opened.set(it) })
+                    }
+                }
+            }
+            await("共 2 项需要你处理", exact = false)
+            SystemClock.sleep(600)
+            capture("waiting-flags")
+            scenario.onActivity { state.value = original.copy(pending = listOf(ask, approval)) }
+            await("这次需要同时更新平板布局吗？", exact = false)
+            await("需要运行完整的回归测试。", exact = false)
+            SystemClock.sleep(400)
+            capture("waiting-home")
+            tapNode(await("共 2 项需要你处理", exact = false))
+            await("待处理 · 2", exact = false)
+            SystemClock.sleep(500)
+            capture("waiting-inbox")
+            tapNode(await("需要运行完整的回归测试。", exact = false))
+            SystemClock.sleep(550)
+            assertTrue(opened.get() == "p/allow")
+            scenario.onActivity { state.value = original.copy(threads = original.threads.map { it.copy(attention = ThreadAttention.NONE) }) }
+            SystemClock.sleep(700)
+            assertTrue(findNow("共 2 项需要你处理") == null)
+            capture("waiting-resolved")
+            scenario.onActivity {
+                state.value = original.copy(pending = listOf(ask, approval))
+                switcher.value = true
+            }
+            await("切换会话")
+            SystemClock.sleep(600)
+            capture("waiting-switcher")
+            tapNode(await("这次需要同时更新平板布局吗？", exact = false))
+            SystemClock.sleep(500)
+            assertTrue(opened.get() == "q")
         }
     }
 

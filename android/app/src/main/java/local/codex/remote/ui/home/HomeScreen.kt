@@ -93,7 +93,6 @@ import local.codex.remote.DesktopSidebar
 import local.codex.remote.RemoteLink
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
-import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.ui.components.DeviceLinkIllustration
 import local.codex.remote.ui.pairing.DesktopProfileSummary
@@ -144,9 +143,12 @@ fun HomeScreen(
     val colors = CodexTheme.colors
     val archived = state.filter == HomeFilter.ARCHIVED
     val source = if (archived) state.archivedThreads else state.threads
-    val threads = remember(source, state.filter, state.query, state.selectedProject, state.unreadResultIds) {
+    val threads = remember(source, state.filter, state.query, state.selectedProject, state.unreadResultIds, state.waiting) {
         val visible = state.visibleThreads
-        if (visible.none { it.pinned }) visible else {
+        if (state.filter == HomeFilter.RUNNING && state.waiting.isNotEmpty()) {
+            val (waiting, running) = visible.partition { state.waitingFor(it).isNotEmpty() }
+            waiting + running.sortedByDescending { it.pinned }
+        } else if (visible.none { it.pinned }) visible else {
             val (pins, rest) = visible.partition { it.pinned }
             pins + rest
         }
@@ -190,8 +192,8 @@ fun HomeScreen(
                 Text("核对账号切换", color = colors.statusPending)
             }
         }
-        AnimatedVisibility(state.pending.isNotEmpty()) {
-            if (state.pending.isNotEmpty()) {
+        AnimatedVisibility(state.waiting.isNotEmpty()) {
+            if (state.waiting.isNotEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
                     PendingBanner(state, actions)
                 }
@@ -477,8 +479,8 @@ private fun ProjectChip(label: String, all: Boolean, selected: Boolean, onClick:
 
 @Composable
 private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
-    val resultCount = remember(state.threads, state.unreadResultIds) { state.threads.count(state::hasUnreadResult) }
-    val runningCount = remember(state.threads) { state.threads.count { it.running } }
+    val resultCount = remember(state.threads, state.unreadResultIds, state.waiting) { state.threads.count(state::hasUnreadResult) }
+    val runningCount = remember(state.threads, state.waiting) { state.threads.count(state::inProgress) }
     val colors = CodexTheme.colors
     Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp, vertical = 4.dp)) {
         for (filter in HomeFilter.entries) {
@@ -500,7 +502,8 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
                 Box(Modifier.size(52.dp, 30.dp), contentAlignment = Alignment.Center) {
                     Icon(filter.icon, null, Modifier.size(22.dp), tint = tint)
                     if (count > 0) Box(Modifier.align(Alignment.TopEnd).padding(end = 6.dp, top = 2.dp)
-                        .size(7.dp).background(colors.accentPrimary, CodexShapes.pill))
+                        .size(7.dp).background(if (filter == HomeFilter.RUNNING && state.waiting.isNotEmpty())
+                            colors.statusPending else colors.accentPrimary, CodexShapes.pill))
                 }
                 Text(label, color = tint, style = CodexTypography.captionMeta, maxLines = 2,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, textAlign = TextAlign.Center)
@@ -512,17 +515,21 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
 @Composable
 private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
     val colors = CodexTheme.colors
-    val first = state.pending.first()
+    val first = state.waiting.first()
     var expanded by remember(state.connection.profileId, state.synchronization.epoch) { mutableStateOf(false) }
     if (expanded) PendingInbox(state, actions) { expanded = false }
     val thread = (state.threads.asSequence() + state.archivedThreads.asSequence()).firstOrNull { it.id == first.threadId }
     val project = thread?.projectName.orEmpty()
     val name = thread?.title ?: "Codex 会话"
     val label = if (project.isNotEmpty()) "$project · $name" else name
-    val waiting = if (first.kind == PendingRequestKind.QUESTION) "正在等待你的回答" else "正在等待你的审批"
-    val otherCount = state.pending.size - 1
+    val multiple = state.waiting.size > 1
+    val summary = if (multiple) state.waiting.waitingLabel() else first.label
     Surface(
-        onClick = { if (otherCount > 0) expanded = true else actions.onPending(first.threadId, first.id) }, modifier = Modifier.fillMaxWidth(),
+        onClick = {
+            if (multiple) expanded = true
+            else if (first.request != null) actions.onPending(first.threadId, first.request.id)
+            else actions.onThread(first.threadId)
+        }, modifier = Modifier.fillMaxWidth(),
         shape = CodexShapes.field, color = colors.statusPendingBg,
     ) {
         Row(
@@ -531,11 +538,9 @@ private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
         ) {
             Icon(Icons.Rounded.HourglassTop, null, Modifier.size(22.dp), tint = colors.statusPending)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("「$label」", color = colors.textPrimary, style = CodexTypography.bodyDefault, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    if (otherCount == 0) waiting else "$waiting · 另有 $otherCount 项请求",
-                    color = colors.statusPending, style = CodexTypography.captionMeta,
-                )
+                Text(summary, color = colors.statusPending, style = CodexTypography.tabLabel)
+                Text(if (multiple) "共 ${state.waiting.size} 项需要你处理" else label,
+                    color = colors.textPrimary, style = CodexTypography.preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.statusPending)
         }

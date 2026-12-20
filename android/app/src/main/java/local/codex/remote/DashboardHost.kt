@@ -883,7 +883,8 @@ internal class DashboardHost(
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
                                         ChatPaneTransition(activeChat) { opened ->
                                             if (opened != null) chatState.SaveableStateProvider(opened.key) {
-                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen, accountAction, state.projects)
+                                                ChatPane(opened, false, appearance, modal == null && !state.drawerOpen, accountAction, state.projects,
+                                                    state.waiting.count { it.threadId != opened.viewModel.threadId })
                                             }
                                             else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 Text("选择会话", style = CodexTypography.bodyDefault, color = LocalCodexColors.current.textSecondary)
@@ -893,7 +894,8 @@ internal class DashboardHost(
                                 }
                             } else ChatPaneTransition(activeChat) { opened ->
                                 if (opened != null) chatState.SaveableStateProvider(opened.key) {
-                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen, accountAction, state.projects)
+                                    ChatPane(opened, true, appearance, modal == null && !state.drawerOpen, accountAction, state.projects,
+                                                    state.waiting.count { it.threadId != opened.viewModel.threadId })
                                 }
                                 else homeState.SaveableStateProvider(homeScope) {
                                     HomeScreen(state, homeActions, computer = repository.peerName(),
@@ -984,6 +986,7 @@ internal class DashboardHost(
         resultVisible: Boolean,
         onSwitchAccount: (() -> Unit)?,
         projects: List<local.codex.remote.data.model.ProjectUiState>,
+        otherWaiting: Int,
     ) {
         if (!currentChat(opened)) return
         val unread by repository.unreadResults.collectAsStateWithLifecycle()
@@ -999,6 +1002,7 @@ internal class DashboardHost(
             onConsumeRequest = { navigation.consumeRequest(opened.viewModel.threadId, opened.openRequest) },
             onBack = ::showHome,
             onNewThread = ::createThread,
+            otherWaiting = otherWaiting,
             sessionPicker = { dismiss ->
                 val catalog by home.uiState.collectAsStateWithLifecycle()
                 if (currentChat(opened) && catalog.connection.profileId == opened.desktopProfile) {

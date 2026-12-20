@@ -29,7 +29,10 @@ public final class DesktopSidebar {
         @Override public String locationPart() { return "folder:" + key; }
     }
 
-    public record Thread(String threadId, String label, String projectId, String status, long updatedAt) implements Node {
+    public record Thread(String threadId, String label, String projectId, String status, long updatedAt, ThreadAttention attention) implements Node {
+        public Thread(String threadId, String label, String projectId, String status, long updatedAt) {
+            this(threadId, label, projectId, status, updatedAt, ThreadAttention.NONE);
+        }
         @Override public String locationPart() { return "thread:" + threadId; }
     }
 
@@ -123,7 +126,7 @@ public final class DesktopSidebar {
                     "expanded", folder.expanded(), "children", encode(folder.children())));
             } else if (node instanceof Thread thread) {
                 rows.put(Json.of("kind", "thread", "threadId", thread.threadId(), "label", thread.label(),
-                    "projectId", thread.projectId(), "status", Json.of("type", thread.status()),
+                    "projectId", thread.projectId(), "status", thread.attention().status(thread.status()),
                     "updatedAt", thread.updatedAt()));
             }
         }
@@ -192,7 +195,8 @@ public final class DesktopSidebar {
             } else if (node instanceof Thread thread) {
                 threads.merge(thread.threadId(), thread, (first, duplicate) -> new Thread(first.threadId(), first.label(),
                     Json.first(first.projectId(), duplicate.projectId()), Json.first(first.status(), duplicate.status()),
-                    Math.max(first.updatedAt(), duplicate.updatedAt())));
+                    Math.max(first.updatedAt(), duplicate.updatedAt()),
+                    first.status().isEmpty() ? duplicate.attention() : first.attention()));
             }
         }
         return remaining;
@@ -269,7 +273,7 @@ public final class DesktopSidebar {
                     }
                     case "thread" -> nodes.add(new Thread(required(item, "threadId"), label,
                         Json.string(item, "projectId"), Json.string(item.optJSONObject("status"), "type"),
-                        Math.max(0, item.optLong("updatedAt"))));
+                        Math.max(0, item.optLong("updatedAt")), ThreadAttention.from(item.optJSONObject("status"))));
                     default -> throw invalid();
                 }
             }

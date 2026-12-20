@@ -132,6 +132,7 @@ internal fun ChatScreen(
     onTitle: (String, String) -> Unit = { _, _ -> },
     onOpenInspector: (InspectorPage, String, Int?) -> Unit = { _, _, _ -> },
     onSwitchAccount: (() -> Unit)? = null,
+    otherWaiting: Int = 0,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) { viewModel.checkDesktopTitle() }
@@ -347,7 +348,7 @@ internal fun ChatScreen(
                 jumpToLatest = true
                 viewModel.selectTab(SessionTab.CONVERSATION)
             }) { openSheet(ChatOverlay.More) }
-        ChatTabs(state.tab, running, changedFiles, viewModel::selectTab,
+        ChatTabs(state.tab, running, changedFiles, otherWaiting, viewModel::selectTab,
             onSearch = { openSheet(ChatOverlay.Search) }, onSwitch = { openSheet(ChatOverlay.Switch) })
         androidx.compose.material3.HorizontalDivider(thickness = CodexSpacing.hairline, color = colors.borderSubtle)
         Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -651,7 +652,7 @@ internal fun ChatTopBar(
 }
 
 @Composable
-private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect: (SessionTab) -> Unit,
+private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, otherWaiting: Int, onSelect: (SessionTab) -> Unit,
                      onSearch: () -> Unit, onSwitch: () -> Unit) {
     val colors = CodexTheme.colors
     val scale = LocalDensity.current.fontScale
@@ -659,7 +660,13 @@ private fun ChatTabs(active: SessionTab, running: Boolean, files: Int, onSelect:
         val showSearch = maxWidth >= 316.dp * scale.coerceAtLeast(1f)
         Row(Modifier.fillMaxWidth().background(colors.surfaceBase), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onSwitch) {
-                Icon(Icons.Rounded.SwapHoriz, "切换会话", Modifier.size(21.dp), tint = colors.textSecondary)
+                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                    val label = if (otherWaiting > 0) "切换会话，其他会话有 $otherWaiting 项待处理" else "切换会话"
+                    Icon(Icons.Rounded.SwapHoriz, label, Modifier.size(21.dp),
+                        tint = if (otherWaiting > 0) colors.statusPending else colors.textSecondary)
+                    if (otherWaiting > 0) Box(Modifier.align(Alignment.TopEnd).size(8.dp)
+                        .background(colors.statusPending, CodexShapes.pill))
+                }
             }
             Row(Modifier.selectableGroup().weight(1f)) {
                 SessionTab.entries.forEach { tab ->

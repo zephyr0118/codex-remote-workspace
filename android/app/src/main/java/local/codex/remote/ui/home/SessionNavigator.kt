@@ -16,7 +16,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.codex.remote.data.model.HomeFilter
 import local.codex.remote.data.model.HomeUiState
-import local.codex.remote.data.model.PendingRequestKind
 import local.codex.remote.data.model.ThreadUiState
 import local.codex.remote.ui.chat.ChatSheet
 import local.codex.remote.ui.components.compactPreview
@@ -48,21 +47,16 @@ internal fun PendingInbox(state: HomeUiState, actions: HomeActions, dismiss: () 
     val threads = remember(state.threads, state.archivedThreads) {
         (state.archivedThreads + state.threads).associateBy { it.id }
     }
-    ChatSheet("待处理 · ${state.pending.size}", dismiss) {
+    ChatSheet("待处理 · ${state.waiting.size}", dismiss) {
         LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-            items(state.pending, key = { it.id }) { request ->
-                val row = threads[request.threadId]
-                val kind = when (request.kind) {
-                    PendingRequestKind.COMMAND -> "命令审批"
-                    PendingRequestKind.FILE_CHANGES -> "文件变更"
-                    PendingRequestKind.PERMISSIONS -> "访问权限"
-                    PendingRequestKind.QUESTION -> "待回答"
-                }
-                val hint = request.questions.firstOrNull()?.question ?: request.reason.ifBlank { request.command }
-                NavigatorRow(row?.title ?: "会话 · ${request.threadId.takeLast(8)}",
-                    row?.projectName.orEmpty().ifBlank { request.workingDirectory }, kind, hint, true) {
+            items(state.waiting, key = { it.request?.id ?: "hint/${it.threadId}/${it.question}" }) { item ->
+                val row = threads[item.threadId]
+                NavigatorRow(row?.title ?: "会话 · ${item.threadId.takeLast(8)}",
+                    row?.projectName.orEmpty().ifBlank { item.request?.workingDirectory.orEmpty() },
+                    item.label, item.hint, true) {
                     dismiss()
-                    actions.onPending(request.threadId, request.id)
+                    if (item.request != null) actions.onPending(item.threadId, item.request.id)
+                    else actions.onThread(item.threadId)
                 }
             }
         }
@@ -77,9 +71,10 @@ internal fun switchTargets(state: HomeUiState, current: String, recent: List<Str
     if (term.isNotEmpty()) return rows
     val rank = recent.withIndex().associate { it.value to it.index }
     // Keep the original desktop order inside each group. A peer change discards recent IDs.
-    val (visited, rest) = rows.partition { it.id in rank }
+    val (waiting, remaining) = rows.partition { state.waitingFor(it).isNotEmpty() }
+    val (visited, rest) = remaining.partition { it.id in rank }
     val (attention, others) = rest.partition { it.pendingCount > 0 || it.running || state.hasUnreadResult(it) }
-    return visited.sortedBy { rank[it.id] } + attention + others
+    return waiting + visited.sortedBy { rank[it.id] } + attention + others
 }
 
 internal fun ThreadUiState.matchesLocal(term: String): Boolean =
@@ -93,7 +88,7 @@ internal fun SessionSwitcher(
 ) {
     var query by remember { mutableStateOf("") }
     val colors = CodexTheme.colors
-    val rows = remember(state.threads, state.unreadResultIds, recent, current, query) {
+    val rows = remember(state.threads, state.waiting, state.unreadResultIds, recent, current, query) {
         switchTargets(state, current, recent, query)
     }
     val now = remember { System.currentTimeMillis() }
@@ -114,10 +109,11 @@ internal fun SessionSwitcher(
         } else key(query) {
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
                 items(rows, key = { it.id }) { row ->
+                    val waiting = state.waitingFor(row)
                     val label = listOfNotNull(
                         if (row.id in drafts) "草稿" else null,
                         when {
-                            row.pendingCount > 0 -> "待处理"
+                            waiting.isNotEmpty() -> waiting.waitingLabel()
                             row.running -> "执行中"
                             state.hasUnreadResult(row) -> "新结果"
                             row.id in recent -> "最近打开"
@@ -129,9 +125,9 @@ internal fun SessionSwitcher(
                         if (row.title in collisions) "#${row.id.takeLast(6)}" else "")
                         .filter(String::isNotBlank).joinToString(" · ")
                     NavigatorRow(row.title, detail, label,
-                        if (row.title in collisions || query.isNotBlank() && row.preview.contains(query.trim(), true))
+                        if (waiting.isNotEmpty()) waiting.first().hint else if (row.title in collisions || query.isNotBlank() && row.preview.contains(query.trim(), true))
                             row.preview.takeUnless { it == row.title }.orEmpty() else "",
-                        row.pendingCount > 0) { dismiss(); open(row.id) }
+                        waiting.isNotEmpty()) { dismiss(); open(row.id) }
                 }
             }
         }

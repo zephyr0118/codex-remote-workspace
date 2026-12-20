@@ -189,6 +189,33 @@ class ScreenStateTest {
         assertEquals(listOf("gone"), state.copy(filter = HomeFilter.ARCHIVED).visibleThreads.map { it.id })
     }
 
+    @Test fun waitingHintsAreVerifiedDeduplicatedAndClearedByLiveStatus() {
+        val status = Json.of("type", "active", "activeFlags", JSONArray().put("waitingOnUserInput"))
+        val node = leaf("a", "确认方案", "one", "active", 42).put("status", status)
+        val sidebar = DesktopSidebar.parse(DesktopSidebar.parse(Json.of("version", 1, "revision", "r9",
+            "roots", JSONArray().put(node))).snapshot())
+        fun state(live: Map<String, String> = emptyMap(), verified: Boolean = true): HomeUiState {
+            val catalog = normalize(sidebar, emptyList(), emptyList(), emptyList(), emptyList(),
+                threadStatuses = live, verifiedSidebar = verified)
+            return HomeUiState(ConnectionState(), SynchronizationState(ready = true), threads = catalog.active)
+        }
+        val home = state()
+        assertTrue(home.waiting.single().question)
+        assertTrue(home.waiting.single().request == null)
+        assertTrue(state(mapOf("a" to "active")).waiting.isEmpty())
+        assertTrue(state(verified = false).waiting.isEmpty())
+        assertTrue(home.copy(synchronization = SynchronizationState()).waiting.isEmpty())
+        val request = PendingRequestUiState.from(Json.of("requestId", "ask", "method", "item/tool/requestUserInput",
+            "params", Json.of("threadId", "a")))!!
+        assertEquals(request, home.copy(pending = listOf(request)).waiting.single().request)
+        val idle = home.threads.first().copy(status = "idle")
+        val pending = home.copy(filter = HomeFilter.RUNNING, threads = listOf(idle), pending = listOf(request))
+        assertEquals("a", pending.visibleThreads.single().id)
+        assertTrue(pending.copy(pending = emptyList()).visibleThreads.isEmpty())
+        val native = normalize(null, listOf(Json.of("id", "s", "status", status)), emptyList(), emptyList(), emptyList())
+        assertEquals(local.codex.remote.ThreadAttention.QUESTION, native.active.single().attention)
+    }
+
     @Test fun `running view retains a desktop turn when the directory refresh still reports idle`() {
         val folder = Json.of("kind", "folder", "key", "project:desktop", "label", "需求", "expanded", true,
             "children", JSONArray().put(leaf("desktop-chat", "桌面开始的会话", "desktop", "idle", 42))
