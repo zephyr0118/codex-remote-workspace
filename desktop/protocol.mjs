@@ -62,7 +62,7 @@ function encryptEnvelope(key, plain) {
 
 // Reconstruct only the upload operation. The client cannot inject a method,
 // destination path or a different set of parameters in a compact header.
-function unpackUpload(plain) {
+function unpackUpload(plain, binary = false) {
   if (plain.length < 7 || plain[0] !== 0 || plain[1] !== 85 || plain[2] !== 49) throw new Error("Invalid block prefix");
   const length = plain.readUInt16BE(3), start = 5 + length;
   if (length > 512 || start >= plain.length || plain.length - start > 262144) throw new Error("Invalid upload size");
@@ -72,7 +72,7 @@ function unpackUpload(plain) {
     throw new Error("Invalid upload header");
   }
   return { id, method: "remote/attachment/chunk", ...(epoch ? { epoch } : {}),
-    params: { uploadId, offset, data: plain.toString("base64", start) } };
+    params: { uploadId, offset, data: binary ? plain.subarray(start) : plain.toString("base64", start) } };
 }
 
 export function unseal(key, sealed) {
@@ -93,7 +93,7 @@ function openEnvelope(key, frame, uploadOnly = false) {
   cipher.setAuthTag(frame.subarray(-16));
   const plain = Buffer.concat([cipher.update(frame.subarray(12, -16)), cipher.final()]);
   if (plain.length > plainLimit) throw new Error("加密内容过大");
-  if (plain[0] === 0) return unpackUpload(plain);
+  if (plain[0] === 0) return unpackUpload(plain, uploadOnly);
   if (uploadOnly) throw new Error("Only compact upload blocks are allowed");
   const frameData = JSON.parse(plain.toString("utf8"));
   if (typeof frameData?.gzip !== "string") return frameData;

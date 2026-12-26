@@ -696,6 +696,10 @@ public final class RemoteLink {
         encryption.execute(() -> {
             if (operation.cancelled.get()) return;
             try {
+                if (!raw && "remote/attachment/chunk".equals(method) && params.opt("uploadBytes") instanceof byte[] bytes) {
+                    plain.put("params", Json.of("uploadId", params.getString("uploadId"), "offset", params.getInt("offset"),
+                        "data", Base64.encodeToString(bytes, Base64.NO_WRAP)));
+                }
                 byte[] block = outgoing ? encryptBytes(WirePayload.encodeUpload(plain), key) : null;
                 okio.ByteString binary = outgoing ? okio.ByteString.of(block) : null;
                 String encrypted = outgoing ? null : raw ? sealBytes(WirePayload.encodeUpload(plain), key) : seal(plain, key, compress);

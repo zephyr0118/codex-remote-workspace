@@ -102,7 +102,8 @@ final class AttachmentUpload {
             while (!recovering && sent < size && queue.size() < width) {
                 byte[] block = new byte[Math.min(chunk, size - sent)];
                 file.readFully(block);
-                JSONObject args = Json.of("uploadId", id, "offset", sent, "data", Base64.getEncoder().encodeToString(block));
+                // The link serializes this private block once, after capability negotiation.
+                JSONObject args = Json.of("uploadId", id, "offset", sent, "uploadBytes", block);
                 sent += block.length;
                 queue.addLast(new Flight(sent, submit.send(CHUNK, args)));
             }

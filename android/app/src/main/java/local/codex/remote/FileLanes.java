@@ -148,7 +148,12 @@ final class FileLanes {
                 long now = SystemClock.uptimeMillis();
                 long due = Math.min(start + 18000, (sending ? lastUpload : lastProgress) + 3500);
                 if (due > now) main.postAtTime(this, owner, due);
-                else retry.run();
+                else {
+                    // A missing upload prefix holds back all following receipts.
+                    // Let its repair complete before duplicating the rest of the window.
+                    if (sending) lastUpload = now - 2000;
+                    retry.run();
+                }
             }
         };
         main.postAtTime(check, owner, start + 8000);

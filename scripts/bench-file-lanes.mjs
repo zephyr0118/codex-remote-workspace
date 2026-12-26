@@ -2,7 +2,7 @@
 // Synthetic thread and pairing only. Traffic shaping is confined to this loopback test.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
-import {randomBytes,randomUUID,createHash,createDecipheriv} from "node:crypto";
+import {randomBytes,randomUUID,createHash,createDecipheriv,createCipheriv} from "node:crypto";
 import {mkdtempSync,writeFileSync,unlinkSync,rmdirSync} from "node:fs";
 import {createServer,connect} from "node:net";
 import {join} from "node:path";
@@ -13,7 +13,7 @@ import {connectRelay,seal,unseal} from "../desktop/protocol.mjs";
 import {createController} from "../desktop/controller.mjs";
 
 const [exe,rate="320",size="8",runs="1",mode="normal"]=process.argv.slice(2);
-assert.ok(["normal","drop","shared","android","android-drop","android-shared","android-uploss"].includes(mode));
+assert.ok(["normal","drop","shared","android","android-drop","android-shared","android-uploss","uploss","duplex"].includes(mode));
 assert.ok(["3","8","26","48"].includes(size));
 assert.match(rate,/^\d{1,6}$/);
 assert.match(runs,/^[1-9]\d?$/);
@@ -44,7 +44,7 @@ const proxy=createServer(socket=>{
   let nextUp=0;
   socket.on("data",b=>{
     sent[index]+=b.length;
-    if(mode==="android-uploss" && !dropped && index>=1 && sent[index]>16384){
+    if(mode.endsWith("uploss") && !dropped && index>=1 && sent[index]>16384){
       dropped++;socket.destroy();return;
     }
     if(!+rate){upstream.write(b);return;}
@@ -103,7 +103,7 @@ try {
     console.error(JSON.stringify({counts,dropped,requests,sent,uploads}));
   }else{
     const pending=new Map();
-    let progress=0;
+    let progress=0,ack=0;
     const finish=(id,result)=>pending.get(id)?.(result);
     function decode(data) {
       const b=Buffer.from(data);
@@ -118,9 +118,10 @@ try {
     }
     const url="ws://"+host+":"+proxyPort+"/v1/phone";
     const active=Promise.withResolvers();
-    let ticket;
+    const wide=mode==="duplex" || mode==="uploss";
+    let ticket,epoch;
     function socket(lane=false) {
-      const s=new WebSocket(url+(lane?"":"?files=1"));
+      const s=new WebSocket(url+(lane?"":wide?"?files=1&duplex=1":"?files=1"));
       peers.push(s);
       s.binaryType="arraybuffer";
       s.onopen=()=>s.send(JSON.stringify(lane?{lane:ticket,credential:phone}:{token:phone}));
@@ -132,15 +133,21 @@ try {
         if(!m.sealed)return;
         let v;
         try {v=unseal(key,m.sealed);} catch {decode(Buffer.from(m.sealed,"base64"));return;}
-        if(v.type==="result"){assert.ok(v.ok,v.error);finish(v.id,v.result);}
+        if(v.type==="result"){
+          assert.ok(v.ok,v.error);
+          if(v.result?.received)ack=performance.now();
+          finish(v.id,v.result);
+        }
       };
       return s;
     }
     const main=socket();
     await active.promise;
-    function call(method,params,parallel) {
+    function call(method,params,parallel,channel) {
       const id=randomUUID();
-      const base={id,method,params,acceptFile:"raw-v1"};
+      const base={id,epoch,method,params,acceptFile:"raw-v1"};
+      if (wide && parallel && method==="remote/file/open") base.wideDownload=true;
+      if (wide && parallel && method==="remote/attachment/start") base.uploadLanes=true;
       return new Promise((resolve,reject)=>{
         const alarm=setTimeout(()=>reject(Error(method+" timeout")),45000);
         const start=performance.now();
@@ -152,17 +159,38 @@ try {
         }
         if(parallel && method==="remote/file/chunk")rescue=setTimeout(check,8000);
         pending.set(id,result=>{clearTimeout(alarm);clearTimeout(rescue);pending.delete(id);resolve(result);});
-        main.send(seal(key,parallel?{...base,acceptLanes:1}:base));
+        if(method!=="remote/attachment/chunk") {
+          main.send(seal(key,parallel?{...base,acceptLanes:1}:base));
+          return;
+        }
+        const {offset,uploadId}=params;
+        const meta=Buffer.from(JSON.stringify({id,epoch,uploadId,offset}));
+        const prefix=Buffer.from([0,85,49,0,0]);
+        prefix.writeUInt16BE(meta.length,3);
+        const iv=randomBytes(12),aes=createCipheriv("aes-256-gcm",key,iv);
+        const raw=Buffer.concat([prefix,meta,bytes.subarray(offset,offset+262144)]);
+        const frame=Buffer.concat([iv,aes.update(raw),aes.final(),aes.getAuthTag()]);
+        const primarySend=()=>main.send(JSON.stringify({sealed:frame.toString("base64")}));
+        if(channel?.readyState===WebSocket.OPEN){
+          channel.send(frame);
+          function repair(){
+            const now=performance.now(),due=Math.min(start+18000,ack+3500);
+            if(due>now)rescue=setTimeout(repair,Math.ceil(due-now));
+            else {ack=now-2000;primarySend();}
+          }
+          rescue=setTimeout(repair,8000);
+        } else primarySend();
       });
     }
-    for(const parallel of mode==="drop"?[true]:[false,true]){
+    if(wide)epoch=(await call("remote/status",{},false)).epoch;
+    for(const parallel of mode==="drop" || wide?[true]:[false,true]){
       for(let i=0;i<+runs;i++){
         const before=counts.reduce((a,b)=>a+b,0),n=requests,started=performance.now();
         const info=await call("remote/file/open",{threadId,path:sample},parallel);
         if(parallel){
           assert.equal(info.fileLanes,1);
           assert.ok(ticket);
-          if(i===0)await Promise.all(Array.from({length:4},async()=>{
+          if(i===0)await Promise.all(Array.from({length:info.downloadWidth || 4},async()=>{
             const s=socket(true);
             await once(s,"message");
           }));
@@ -170,7 +198,7 @@ try {
         const sha=createHash("sha256"),queue=[];
         let next=0,done=0;
         while(done<bytes.length){
-          while(queue.length<8 && next<bytes.length){
+          while(queue.length<(wide?12:8) && next<bytes.length){
             queue.push(call("remote/file/chunk",{id:info.id,offset:next,threadId},parallel));
             next+=info.chunkBytes;
           }
@@ -186,6 +214,30 @@ try {
           requests:requests-n,lanes:counts.slice(1).filter(n=>n>16384).length,dropped,verified:true}));
         if(parallel)assert.ok(counts.slice(1).filter(n=>n>16384).length>=3);
         if(mode==="drop")assert.equal(dropped,1);
+        if(wide && bytes.length<=32*1048576){
+          const uploadId=randomUUID(),upStart=performance.now(),prior=uploads;
+          const upBytes=sent.reduce((a,b)=>a+b,0);
+          const reservation=await call("remote/attachment/start",{threadId,name:"copy.txt",uploadId,bytes:bytes.length},true);
+          assert.equal(reservation.uploadLanes,size==="8"||size==="26"?8:4);
+          let offset=0;
+          const pipe=[];
+          while(offset<bytes.length||pipe.length){
+            while(offset<bytes.length && pipe.length<8){
+              const lane=peers[1+(offset/262144)%(peers.length-1)];
+              pipe.push({promise:call("remote/attachment/chunk",{uploadId,offset},true,lane),end:offset+262144});
+              offset+=262144;
+            }
+            const {promise,end}=pipe.shift();
+            assert.equal((await promise).received,end);
+          }
+          const elapsed=Math.round(performance.now()-upStart);
+          assert.equal((await call("remote/attachment/status",{uploadId})).received,bytes.length);
+          assert.equal((await call("remote/attachment/cancel",{uploadId})).cancelled,true);
+          if(mode==="uploss")assert.equal(dropped,1);
+          console.log(JSON.stringify({mode,direction:"up",round:i,ms:elapsed,KiBs:Math.round(bytes.length/1.024/elapsed),
+            bytes:bytes.length,rateKiBs:+rate,wire:sent.reduce((a,b)=>a+b,0)-upBytes,requests:uploads-prior,
+            lanes:sent.slice(1).filter(n=>n>16384).length,dropped,verified:true}));
+        }
       }
     }
   }

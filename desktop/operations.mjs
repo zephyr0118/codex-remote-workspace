@@ -301,7 +301,8 @@ export function createAttachmentUploads() {
 
   async function commitChunk(stage, raw) {
     const offset = raw.offset;
-    const data = decodeDocumentBytes(raw.data, attachmentUploadLimits.uploadChunkBytes);
+    const data = Buffer.isBuffer(raw.data) ? raw.data : decodeDocumentBytes(raw.data, attachmentUploadLimits.uploadChunkBytes);
+    if (!data.length || data.length > attachmentUploadLimits.uploadChunkBytes) throw invalid("附件数据");
     if (!Number.isInteger(offset) || offset < 0 || offset > stage.received || offset + data.length > stage.size) {
       throw new Error("附件分块的位置无效");
     }

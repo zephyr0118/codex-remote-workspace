@@ -1,3 +1,9 @@
+import {randomBytes,randomUUID} from "node:crypto";
+import {mkdtemp, rmdir} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {createAttachmentUploads} from "./operations.mjs";
+import {openUpload, seal} from "./protocol.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -39,4 +45,42 @@ test("WSS uses CONNECT only for eligible destinations and restores Node routing"
   await Promise.all([relaySocket("wss://download.invalid/"),relaySocket("wss://skipped.invalid/"),
       relaySocket("wss://fallback.invalid/",false),new WebSocket("wss://after.invalid/")].map(ws=>new Promise(resolve=>{ws.onerror=resolve;})));
   assert.deepEqual(seen,["download.invalid:443"]);
+});
+
+test("binary upload receivers never interpret commands or approvals",()=>{
+  const key=randomBytes(32);
+  for(const method of ["turn/start","remote/pending/respond","remote/attachment/chunk"]){
+    const raw=Buffer.from(JSON.parse(seal(key,{method,params:{},id:randomUUID()})).sealed,"base64");
+    assert.throws(()=>openUpload(key,raw),/Only compact/);
+    raw[18]^=1;
+    assert.throws(()=>openUpload(key,raw));
+  }
+});
+
+test("duplex uploads only acknowledge the contiguous on-disk prefix and close gaps on cancel",async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),"file-lane-test-"));
+  const uploads=createAttachmentUploads();
+  t.after(async()=>{uploads.close();await rmdir(cwd);});
+  const spec={name:"synthetic.zip",bytes:8*262144,threadId:randomUUID(),uploadId:randomUUID()};
+  const rpc=async()=>({thread:{cwd}});
+  const {uploadId,uploadLanes}=await uploads.start(spec,rpc,true);
+  assert.equal(uploadLanes,4);
+  const blocks=Array.from({length:8},()=>randomBytes(262144));
+  const send=i=>uploads.chunk({uploadId,offset:i*262144,data:blocks[i]});
+  const waiting=[7,5,1,3,6,2,4].map(async i=>{
+    const response=await send(i);
+    assert.equal(response.received,(i+1)*262144);
+  });
+  assert.equal(uploads.status({uploadId}).received,0);
+  assert.equal((await send(0)).received,262144);
+  await Promise.all(waiting);
+  assert.equal(uploads.status({uploadId}).received,spec.bytes);
+  assert.equal((await send(2)).received,3*262144);
+  blocks[2][9]^=1;
+  await assert.rejects(send(2),/不同/);
+  await uploads.cancel({uploadId});
+  await uploads.start(spec,rpc,true);
+  const gap=assert.rejects(send(3),/结束/);
+  await uploads.cancel({uploadId});
+  await gap;
 });

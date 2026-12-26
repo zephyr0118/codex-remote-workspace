@@ -30,7 +30,8 @@ final class WirePayload {
         byte[] header = Json.of("id", command.getString("id"), "epoch", command.optString("epoch", ""),
             "uploadId", params.getString("uploadId"), "offset", params.getInt("offset"))
             .toString().getBytes(StandardCharsets.UTF_8);
-        byte[] data = Base64.getDecoder().decode(params.getString("data"));
+        byte[] data = params.opt("uploadBytes") instanceof byte[] block
+            ? block : Base64.getDecoder().decode(params.getString("data"));
         if (header.length > 512 || data.length == 0 || data.length > 262144) throw new TooLarge();
         return java.nio.ByteBuffer.allocate(5 + header.length + data.length)
             .put((byte) 0).put((byte) 'U').put((byte) '1').putShort((short) header.length)
