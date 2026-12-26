@@ -29,7 +29,16 @@ internal fun isUsageLimitError(code: String, message: String = ""): Boolean =
     code.lowercase().filter(Char::isLetterOrDigit) in setOf("usagelimitexceeded", "insufficientquota", "quotaexceeded", "usagelimitreached")
         || message.lowercase().contains("you've hit your usage limit")
 
-internal data class QuotaWindow(val usedPercent: Int?, val windowMinutes: Long?, val resetsAt: Long?)
+internal data class QuotaWindow(val usedPercent: Int?, val windowMinutes: Long?, val resetsAt: Long?,
+    val key: String = "", val source: String = "", val sampledAtMs: Long? = null,
+    val readAtMs: Long? = null, val historical: Boolean = false) {
+    fun expired(nowMs: Long) = resetsAt != null && resetsAt * 1000 <= nowMs
+}
+
+internal fun quotaTime(value: Any?): Long? {
+    val raw = (value as? Number)?.toLong() ?: return null
+    return (if (raw >= 1_000_000_000_000) raw / 1000 else raw).takeIf { it in 1..253_402_300_799L }
+}
 
 internal data class DesktopAccount(
     val id: String,
@@ -41,7 +50,15 @@ internal data class DesktopAccount(
     val windows: List<QuotaWindow>,
     val reason: String = "",
     val viaCockpit: Boolean = false,
+    val syncing: Boolean = false,
+    val issue: String = "",
 )
+
+private fun elapsedNanos(): Long = try {
+    android.os.SystemClock.elapsedRealtimeNanos()
+} catch (_: RuntimeException) {
+    System.nanoTime() // JVM-only tests
+}
 
 internal data class DesktopAccounts(
     val currentId: String?,
@@ -50,7 +67,12 @@ internal data class DesktopAccounts(
     val runningSwitch: Boolean = false,
     val running: Int = 0,
     val approvals: Int = 0,
+    val bridgeNowMs: Long? = null,
+    val receivedAtMs: Long = System.currentTimeMillis(),
+    val receivedTick: Long = elapsedNanos(),
 ) {
+    fun now(tick: Long = elapsedNanos()) = (bridgeNowMs ?: receivedAtMs) +
+        ((tick - receivedTick) / 1_000_000).coerceAtLeast(0)
     val retryable: Boolean get() = service in setOf("WORKER_OFFLINE", "WORKER_STARTING", "COCKPIT_UNAVAILABLE", "IDENTITY_UNVERIFIED", "QUEUE_BUSY")
     val current: DesktopAccount? get() = accounts.firstOrNull { it.id == currentId }
 
@@ -60,19 +82,22 @@ internal data class DesktopAccounts(
                 val id = row.opt("id") as? String ?: return@mapNotNull null
                 if (id.isEmpty() || id.length > 160) return@mapNotNull null
                 val quota = row.optJSONObject("quota")
-                val windows = Json.rows(quota?.optJSONArray("windows")).take(4).map { window ->
-                    QuotaWindow((window.opt("usedPercent") as? Number)?.toInt()?.takeIf { it in 0..100 },
+                val windows = Json.rows(quota?.optJSONArray("windows")).take(16).map { window ->
+                    QuotaWindow((window.opt("usedPercent") as? Number)?.toDouble()?.takeIf { it in 0.0..100.0 }?.let { kotlin.math.ceil(it).toInt() },
                         (window.opt("windowMinutes") as? Number)?.toLong()?.takeIf { it > 0 },
-                        (window.opt("resetsAt") as? Number)?.toLong()?.takeIf { it in 1..253_402_300_799L })
+                        quotaTime(window.opt("resetsAt")), Json.string(window, "key").take(80),
+                        Json.string(window, "source").take(12), window.optLong("sampledAtMs").takeIf { it > 0 },
+                        window.optLong("readAtMs").takeIf { it > 0 }, window.optBoolean("historical"))
                 }
                 DesktopAccount(id, Json.string(row, "label").trim().take(120).ifEmpty { "Codex 账号" },
                     Json.string(row, "workspace").trim().take(120), row.opt("available") == true && Json.string(row, "reason").isEmpty(),
                     quota?.optString("status").orEmpty(), quota?.opt("ordinaryUsageAllowed") as? Boolean, windows, Json.string(row, "reason").take(48),
-                    row.opt("viaCockpit") == true)
+                    row.opt("viaCockpit") == true, quota?.optBoolean("syncing") == true, Json.string(quota, "issue").take(24))
             }.distinctBy { it.id }
             return DesktopAccounts((response.opt("currentId") as? String)?.takeIf { it.isNotEmpty() && it.length <= 160 }, accounts,
                 Json.string(response, "service").take(48), response.opt("runningSwitch") == true,
-                response.optInt("running").coerceAtLeast(0), response.optInt("approvals").coerceAtLeast(0))
+                response.optInt("running").coerceAtLeast(0), response.optInt("approvals").coerceAtLeast(0),
+                response.optLong("bridgeNowMs").takeIf { it > 0 })
         }
     }
 }
@@ -155,6 +180,8 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
     private var storageReady = false
     private var pending: PendingAccountSwitch? = null
     private var loadJob: Job? = null
+    private var queuedRefresh = false
+    private var loadMode = ""
     private var switchJob: Job? = null
 
     init {
@@ -162,6 +189,8 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
             repository.synchronization.map { it.epoch to it.ready }.distinctUntilChanged().collect { (epoch, ready) ->
                 if (!ready || !matchesDesktop(generation)) return@collect
                 if (previousCatalogEpoch != epoch && available()) {
+                    loadJob?.cancel()
+                    loadJob = null
                     status.value = status.value.copy(catalog = null)
                     refresh()
                 }
@@ -196,14 +225,27 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
         if (matchesDesktop(marker) && available()) refresh()
     }
 
-    fun refresh() {
+    fun refresh() = requestCatalog("")
+    fun manualRefresh() = requestCatalog("refresh")
+    fun refreshDue() = requestCatalog("due")
+    fun poll() = requestCatalog("poll")
+
+    private fun requestCatalog(mode: String) {
         val marker = generation
-        if (!matchesDesktop(marker) || !available() || loadJob?.isActive == true) return
+        if (!matchesDesktop(marker) || !available() || pending != null) return
+        if (loadJob?.isActive == true) {
+            if (mode == "refresh" && loadMode != "refresh") queuedRefresh = true
+            return
+        }
+        queuedRefresh = false
+        loadMode = mode
+        val peer = repository.peerScope()
+        val args = if (mode.isEmpty()) JSONObject() else Json.of(mode, true)
         loadJob = viewModelScope.launch {
-            status.value = status.value.copy(loading = true)
+            status.value = status.value.copy(loading = mode != "poll")
             try {
-                val result = DesktopAccounts.from(repository.call(accountListMethod))
-                if (matchesDesktop(marker)) {
+                val result = DesktopAccounts.from(repository.call(accountListMethod, args))
+                if (matchesDesktop(marker) && peer == repository.peerScope() && pending == null) {
                     previousCatalogEpoch = repository.synchronization.value.epoch
                     status.value = status.value.copy(catalog = result, refreshError = "")
                     if (result.currentId != null && result.currentId != repository.accountScope.value) {
@@ -213,10 +255,16 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: RemoteException) {
-                if (matchesDesktop(marker) && pending == null) status.value = status.value.copy(
+                if (matchesDesktop(marker) && peer == repository.peerScope() && pending == null) status.value = status.value.copy(
                     refreshError = failure.message?.take(160).orEmpty().ifBlank { "账号状态刷新失败，请重试。" })
             } finally {
-                if (marker == generation) status.value = status.value.copy(loading = false)
+                if (marker == generation) {
+                    status.value = status.value.copy(loading = false)
+                    if (queuedRefresh && matchesDesktop(marker) && peer == repository.peerScope()) {
+                        loadJob = null
+                        manualRefresh()
+                    }
+                }
             }
         }
     }
@@ -228,6 +276,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
             status.value.loading || status.value.refreshError.isNotEmpty() ||
             active.approvals > 0 || active.currentId != expectedId || active.currentId == account.id || active.accounts.none { it == account && it.available }) return
         val row = PendingAccountSwitch(UUID.randomUUID().toString(), account.id, expectedId, continuation, repository.accountScope.value)
+        loadJob?.cancel()
         pending = row
         status.value = status.value.copy(pending = row.requestId, checking = true, canEndReview = false,
             message = "正在向当前电脑提交切换请求…")
@@ -329,7 +378,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
         pending = null
         status.value = status.value.copy(pending = null, canEndReview = false, message = text)
         if (confirmed != null) latestResolution.value = AccountSwitchResolution(status.value.profile, confirmed, row.continuation)
-        refresh()
+        if (confirmed != null) manualRefresh() else refresh()
         return true
     }
 

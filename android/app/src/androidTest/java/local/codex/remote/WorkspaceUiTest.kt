@@ -367,6 +367,81 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun switchingDoesNotManufactureAStop() {
+        val timeline = Timeline()
+        val id = "alpha"
+        timeline.accept("turn/started", Json.of("turn", Json.of("id", id)))
+        timeline.accept("item/completed", Json.of("turnId",id,"item",
+            Json.of("id","q","type","agentMessage","text","正在核对项目改动")))
+        val old = Json.of("id",id,"status","interrupted")
+        timeline.syncLatestTurn(old,timeline.revision())
+        fun session() = timeline.view().let { view ->
+            SessionUiState("test","跨账号核对",connection=ConnectionState(),
+                ready=true,rows=view.rows(),latestTurn=id,latestStatus=view.latestStatus(),
+                activeTurn=view.activeTurn(),history=HistoryUiState(loaded=true))
+        }
+        val state = mutableStateOf(session())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        ChatMessageList(state.value, ChatMessageActions({}, {}, {}, { _, _, _ -> }, {}, {}, {}),
+                            Modifier.safeDrawingPadding(), jumpToLatest=false,onJumpHandled={})
+                    }
+                }
+            }
+            await("本轮结果待核实", false)
+            assertTrue(findNow("本轮已停止") == null)
+            capture("switch-checking")
+            scenario.onActivity {
+                timeline.acceptDelta("item/agentMessage/delta",id,"final","继续核对",0)
+                check(timeline.activeTurn() == id)
+                val item = Json.of("turnId",id,"item",Json.of("id","final","type","agentMessage","text","FINAL-370"))
+                repeat(2) { timeline.accept("item/completed",item) }
+                timeline.accept("turn/completed",Json.of("turn",Json.of("id",id,"status","completed")))
+                timeline.syncLatestTurn(old,timeline.revision())
+                state.value=session()
+            }
+            await("FINAL-370",false)
+            check(state.value.latestStatus=="completed")
+            assertTrue(state.value.rows.count { it.bodyText()=="FINAL-370" } == 1)
+            assertTrue(findNow("本轮已停止")==null)
+            capture("switch-recovered")
+        }
+    }
+
+    @Test fun quotaBoundaryIsNotARefill() {
+        val clock = 1798250400000L
+        val initial = DesktopAccount("a", "开发组", "工作区 A", true, "available", null,
+            listOf(QuotaWindow(98,300,clock/1000,"codex/primary","cockpit",clock-60000),
+                QuotaWindow(39,10080,clock/1000+86400,"codex/secondary","cockpit",clock-60000)))
+        val state = mutableStateOf(DesktopAccounts("a", listOf(initial), bridgeNowMs = clock-60000))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        local.codex.remote.ui.home.CockpitAccountDialog("电脑 A",
+                            AccountSwitchUiState("lab", state.value), true, false, { _, _ -> },
+                            { state.value = DesktopAccounts("a",listOf(initial.copy(windows = listOf(
+                                initial.windows.first().copy(usedPercent=7,resetsAt=clock/1000+18000,
+                                    sampledAtMs=clock+120000),initial.windows.last()))),bridgeNowMs=clock+120000) },
+                            {},{}, {})
+                    }
+                }
+            }
+            await("剩余 2%", false)
+            capture("quota-before")
+            scenario.onActivity { state.value = DesktopAccounts("a",listOf(initial),bridgeNowMs=clock-1500) }
+            await("已到重置时间，待核实",false)
+            await("剩余 61%",false)
+            capture("quota-expired")
+            tap("刷新")
+            await("剩余 93%",false)
+            await("剩余 61%",false)
+            capture("quota-confirmed")
+        }
+    }
+
     @Test fun accountWorkerRecoveryRefreshesWithoutSubmitting() {
         val offline = mutableStateOf(true)
         val dark = mutableStateOf(false)

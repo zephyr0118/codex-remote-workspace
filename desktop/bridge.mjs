@@ -33,8 +33,16 @@ function requestMonitor(directory) {
     $node = $env:CODEX_REMOTE_MONITOR_NODE
     $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -QueueDirectory "{1}" -NodePath "{2}"' -f $script,$queue,$node
     if ($registration.TargetPath -ne $ps -or $registration.WorkingDirectory -ne $work -or
-        !$registration.Arguments.StartsWith(($arguments.Substring(0,$arguments.LastIndexOf(' -NodePath ')) + ' -NodePath "'),
-            [StringComparison]::OrdinalIgnoreCase)) { return }
+        $registration.Description -cne 'Starts the independent Codex Remote Cockpit switch worker.') { return }
+    $canonical = $arguments.Substring(0,$arguments.LastIndexOf(' -NodePath '))
+    $legacy = $canonical.Replace(' -File ', ' -ExecutionPolicy Bypass -File ')
+    $suffix = ' -NodePath "[A-Za-z]:[\\\\][^"\\r\\n]*[\\\\]node[.]exe"$'
+    if ($registration.Arguments -notmatch ('^(' + [regex]::Escape($canonical) + '|' + [regex]::Escape($legacy) + ')' + $suffix)) { return }
+    # Never execute stored arguments. Rewrite only the exact product registration.
+    if ($registration.Arguments -cne $arguments) {
+        $registration.Arguments = $arguments
+        $registration.Save()
+    }
     $desktop = (New-Object -ComObject Shell.Application).Windows().FindWindowSW(0,0,8,0,1)
     $desktop.Document.Application.ShellExecute($ps,$arguments,$work,'open',0)
   `;
@@ -578,6 +586,7 @@ function main() {
   if (accountSwitchQueue && !sidecar && process.env.LOCALAPPDATA) {
     const enabled = () => existsSync(join(bridgeDir, "account-switch.enabled"));
     const check = monitorRecoveryCheck({ queue: accountSwitchQueue, directory: resolveCockpitSwitchDirectory(), enabled });
+    void check().catch(() => {});
     monitor = setInterval(() => check().catch(() => {}), 15_000);
     monitor.unref();
   }

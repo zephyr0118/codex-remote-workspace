@@ -454,7 +454,8 @@ fun ChatMessageList(
     val thinking = state.responseStartedAt != null && !rowIndex.hasActiveText
     val turnOutcome = if (state.activeTurn.isNotEmpty() || thinking) null else when (state.latestStatus) {
         "interrupted" -> interruptedOutcome(state.sidecar)
-        "cancelled" -> "本轮已停止"
+        "cancelled", "unverified" -> if (!state.ready) "连接恢复后核对本轮结果"
+            else "本轮结果待核实 · 下拉刷新，或回原账号查看"
         "failed", "systemError" -> "本轮执行失败"
         else -> null
     }

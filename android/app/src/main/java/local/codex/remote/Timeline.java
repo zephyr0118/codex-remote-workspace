@@ -445,6 +445,7 @@ public final class Timeline {
             activeTurn = snapshot.activeTurn();
             latestTurn = snapshot.latestTurn();
             latestStatus = snapshot.latestStatus();
+            if ("cancelled".equals(latestStatus) || "interrupted".equals(latestStatus)) latestStatus = "unverified";
             diff = Json.first(diff, snapshot.diff());
             if (totalTokens == 0) totalTokens = snapshot.totalTokens();
             if (latestRequestTokens == 0) latestRequestTokens = snapshot.latestRequestTokens();
@@ -504,11 +505,24 @@ public final class Timeline {
             || "in_progress".equals(status) || "running".equals(status);
     }
 
+    public static boolean terminal(String status) {
+        return "completed".equals(status) || "failed".equals(status) || "interrupted".equals(status);
+    }
+
+    public static String historyStatus(JSONObject turn) {
+        String status = Json.string(turn, "status");
+        // A reconstructed interrupted summary with no completion timestamp
+        // can belong to a writer on a different connection.
+        if ("interrupted".equals(status) && turn.optLong("completedAt") <= 0) return "unverified";
+        return terminal(status) || isRunningStatus(status) ? status : "unverified";
+    }
+
     public void syncLatestTurn(JSONObject turn, long requested) {
         String id = Json.string(turn, "id");
         if (id.isEmpty() || turnChanged > requested) return;
+        if (id.equals(latestTurn) && terminal(latestStatus)) return;
         latestTurn = id;
-        latestStatus = Json.string(turn, "status");
+        latestStatus = historyStatus(turn);
         activeTurn = isRunningStatus(latestStatus) ? id : "";
     }
 
@@ -516,7 +530,7 @@ public final class Timeline {
         if (turnChanged > requested) return false;
         if (!isRunningStatus(status)) {
             activeTurn = "";
-            if (isRunningStatus(latestStatus)) latestStatus = status;
+            if (isRunningStatus(latestStatus)) latestStatus = "unverified";
         }
         return true;
     }
@@ -819,6 +833,7 @@ public final class Timeline {
         if (method.equals("turn/started") || method.equals("turn/completed")) {
             JSONObject turn = params.optJSONObject("turn");
             turnId = Json.first(Json.string(turn, "id"), turnId);
+            if (turnId.isEmpty() || (turnId.equals(latestTurn) && terminal(latestStatus))) return null;
             if (method.equals("turn/started")) {
                 if (!turnId.equals(latestTurn)) {
                     awaitingInitialUser = turnId;
@@ -835,8 +850,11 @@ public final class Timeline {
                 diff = "";
                 totalTokens = latestRequestTokens = contextWindow = 0;
             } else if (latestTurn.isEmpty() || latestTurn.equals(turnId)) {
-                if (activeTurn.equals(turnId)) activeTurn = "";
-                latestStatus = Json.first(Json.string(turn, "status"), "completed");
+                String outcome = Json.string(turn, "status");
+                if (!terminal(outcome)) return null;
+                latestTurn = turnId;
+                activeTurn = "";
+                latestStatus = outcome;
             }
             turnChanged = ++revision;
             return null;
@@ -943,7 +961,12 @@ public final class Timeline {
             item.deltaOnly = true;
             putItem(item);
         }
-        if (item.settled) return null;
+        if (item.settled || !turnId.equals(item.turn)) return null;
+        if (!turnId.isEmpty() && turnId.equals(latestTurn) && "unverified".equals(latestStatus)) {
+            activeTurn = turnId;
+            latestStatus = "inProgress";
+            turnChanged = ++revision;
+        }
         if (method.equals("item/reasoning/summaryTextDelta")) {
             if (summaryIndex > item.summarizedPart && item.summarizedPart >= 0 && item.text.length() > 0) item.append("\n\n");
             item.summarizedPart = Math.max(summaryIndex, item.summarizedPart);

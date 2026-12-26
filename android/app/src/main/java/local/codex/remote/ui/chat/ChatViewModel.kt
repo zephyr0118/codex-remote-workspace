@@ -204,6 +204,7 @@ class ChatViewModel(
                     speedControl = features?.optBoolean("serviceTiers") == true,
                     composer = state.composer.copy(canQueue = canQueue(state.composer.attachments, methods))) }
                 if (resuming) {
+                    historyScope = current
                     openedEpoch = status.epoch
                     refresh()
                     refreshQueue()
@@ -221,7 +222,7 @@ class ChatViewModel(
                 if (turn.isEmpty()) {
                     // An independent server receives no events from the desktop writer.
                     val now = SystemClock.elapsedRealtime()
-                    val poll = uiState.value.sidecar && threadStatus == "notLoaded" &&
+                    val poll = (uiState.value.latestStatus == "unverified" || uiState.value.sidecar && threadStatus == "notLoaded") &&
                         now - lastFallbackRefresh >= 10_000
                     if ((Timeline.isRunningStatus(threadStatus) || poll) && historyJob?.isActive != true) {
                         if (poll) lastFallbackRefresh = now
@@ -434,7 +435,7 @@ class ChatViewModel(
                 continue
             }
             force = false
-            do { delay(30_000) } while (!closed && timeline.activeTurn().isNotEmpty())
+            do { delay(if (uiState.value.latestStatus == "unverified") 10_000 else 30_000) } while (!closed && timeline.activeTurn().isNotEmpty())
         }
     }
 
@@ -843,6 +844,8 @@ class ChatViewModel(
                 }
             }
             "turn/started" -> {
+                val startedId = Json.string(params.optJSONObject("turn"), "id")
+                if (startedId.isEmpty() || (timeline.latestTurn() == startedId && Timeline.terminal(timeline.view().latestStatus()))) return
                 lastLiveUpdate = SystemClock.elapsedRealtime()
                 threadStatus = "active"
                 mutableState.update { state -> state.copy(responseStartedAt = state.responseStartedAt ?: SystemClock.elapsedRealtime(),
@@ -853,7 +856,10 @@ class ChatViewModel(
                 val finishedAt = SystemClock.elapsedRealtime()
                 val turnId = Json.string(turn, "id")
                 if (timeline.activeTurn().isNotEmpty() && timeline.activeTurn() != turnId) return
-                threadStatus = Json.string(turn, "status").ifEmpty { "completed" }
+                val outcome = Json.string(turn, "status")
+                if (turnId.isEmpty() || !Timeline.terminal(outcome) ||
+                    (timeline.latestTurn().isNotEmpty() && turnId != timeline.latestTurn())) return
+                threadStatus = outcome
                 val error = turn?.optJSONObject("error")
                 val quotaFailure = isUsageLimitError(Json.string(error, "codexErrorInfo"), Json.string(error, "message"))
                 val retry = submittedDraft?.takeIf { it.first == turnId }?.second
@@ -915,6 +921,9 @@ class ChatViewModel(
 
     private fun publishTimeline(loaded: Boolean? = null, error: String? = null) {
         val view = timeline.view()
+        if (loaded == true && historyScope == repository.peerScope() && repository.synchronization.value.ready) {
+            repository.observeHistory(historyScope, threadId, view.latestTurn(), view.latestStatus())
+        }
         updateDiff(view)
         mutableState.update { state ->
             val title = if (isUntitled(state.title)) {
@@ -1213,7 +1222,9 @@ class ChatViewModel(
         val requestProfile = repository.connection.value.profileId
         val wire = epochCallbacks(requestEpoch, requestProfile)
         val resumable = supports("remote/attachment/status")
-        val attachmentChunk = if (repository.connection.value.lanMode) limits.chunkBytes else minOf(limits.chunkBytes, 64 * 1024)
+        val window = if (resumable) limits.uploadWindow else 1
+        val attachmentChunk = if (repository.connection.value.lanMode) limits.chunkBytes
+            else minOf(limits.chunkBytes, if (window > 1) 128 * 1024 else 64 * 1024)
         editComposer { it.copy(sending = true) }
         mutableState.update { it.copy(answeringQuestion = question, actionError = "") }
         val requestGeneration = generation
@@ -1222,7 +1233,7 @@ class ChatViewModel(
             var consumed = false
             var waitingForReceipt = false
             try {
-                if (staged.isNotEmpty()) ids = upload(staged, attachmentChunk, resumable, wire)
+                if (staged.isNotEmpty()) ids = upload(staged, attachmentChunk, resumable, window, wire)
                 if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile) ||
                     (mode == SendMode.START && turnIsActive()) || (mode == SendMode.STEER && active != timeline.activeTurn()) ||
                     (mode == SendMode.QUEUE && !turnIsActive())) {
@@ -1314,13 +1325,13 @@ class ChatViewModel(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun upload(parts: List<AttachmentTransfer.Part>, chunk: Int, resumable: Boolean, wire: AttachmentTransfer.Call): List<String> =
+    private suspend fun upload(parts: List<AttachmentTransfer.Part>, chunk: Int, resumable: Boolean, window: Int, wire: AttachmentTransfer.Call): List<String> =
         suspendCancellableCoroutine { continuation ->
             val owner = generation
             val total = parts.sumOf { it.bytes().toLong() }
             val started = SystemClock.elapsedRealtime()
             setUploadProgress(UploadProgress(0, total))
-            val transfer = AttachmentTransfer(main, wire, threadId, parts, chunk, resumable, object : AttachmentTransfer.Listener {
+            val transfer = AttachmentTransfer(main, wire, threadId, parts, chunk, resumable, window, object : AttachmentTransfer.Listener {
                 override fun progress(sent: Int, totalBytes: Int) {
                     if (!closed && owner == generation) {
                         val elapsed = SystemClock.elapsedRealtime() - started

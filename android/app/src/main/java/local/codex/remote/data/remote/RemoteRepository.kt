@@ -2,6 +2,7 @@ package local.codex.remote.data.remote
 
 import android.content.Context
 import local.codex.remote.ThreadAttention
+import local.codex.remote.Timeline
 import local.codex.remote.data.local.ResultInbox
 import androidx.annotation.MainThread
 import kotlinx.coroutines.Dispatchers
@@ -343,9 +344,39 @@ class RemoteRepository internal constructor(private val application: Context) : 
         if (sequence > current.sequence) syncState.value = current.copy(sequence = sequence)
         val params = frame.optJSONObject("params") ?: JSONObject()
         val origin = peerScope()
+        if (method == "turn/started") resultInbox.track(params.optString("threadId"), params.optJSONObject("turn")?.optString("id").orEmpty())
         if (method == "item/completed" || method == "turn/completed") observeCompletion(method, origin, sequence, params)
         if (acceptedEvents.subscriptionCount.value > 0) {
             if (!acceptedEvents.tryEmit(remoteEvent(method, epoch, sequence, params, origin))) eventLoss.value++
+        }
+    }
+
+    @MainThread
+    internal fun observeHistory(scope: PeerScope, thread: String, turn: String, status: String) {
+        if (scope != peerScope() || !synchronization.value.ready || turn.isBlank()) return
+        if (Timeline.isRunningStatus(status)) resultInbox.track(thread, turn)
+        if (!Timeline.terminal(status) || !resultInbox.release(thread, turn)) return
+        if (status == "completed" || status == "failed") {
+            observeCompletion("turn/completed", scope, 0, JSONObject().put("threadId", thread)
+                .put("turn", JSONObject().put("id", turn).put("status", status)))
+        }
+    }
+
+    internal suspend fun reconcileTracked(scope: PeerScope) {
+        if ("thread/turns/list" !in capabilities.value.methods) return
+        for ((thread, turn) in resultInbox.tracked()) {
+            if (scope != peerScope() || !synchronization.value.ready) return
+            val page = try {
+                readForPeer(scope, "thread/turns/list", JSONObject().put("threadId", thread).put("limit", 8)
+                    .put("itemsView", "notLoaded").put("sortDirection", "desc"))
+            } catch (_: RemoteException) { continue }
+            val turns = page.optJSONArray("data") ?: continue
+            for (i in 0 until turns.length()) {
+                val record = turns.optJSONObject(i) ?: continue
+                if (record.optString("id") != turn) continue
+                observeHistory(scope, thread, turn, Timeline.historyStatus(record))
+                break
+            }
         }
     }
 
@@ -363,6 +394,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         val turn = params.optJSONObject("turn") ?: return
         val id = turn.optString("id")
         val status = turn.optString("status")
+        if (Timeline.terminal(status)) resultInbox.release(thread, id)
         val excerpt = replyExcerpts.remove(thread to id).orEmpty()
         if (id.isEmpty() || status !in setOf("completed", "failed")) return
         val summary = if (status == "failed") turn.optJSONObject("error")?.optString("message").orEmpty().take(80) else excerpt

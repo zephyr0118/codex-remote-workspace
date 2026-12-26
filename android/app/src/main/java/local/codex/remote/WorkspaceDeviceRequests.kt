@@ -26,26 +26,30 @@ internal class WorkspaceDeviceRequests(
     private val notify: (String) -> Unit,
 ) {
     private val camera = CameraCapture(activity)
+    private var attachmentScope = restored?.getString("attachment-scope").orEmpty()
+    private fun accepts(thread: String) = thread.isNotEmpty() && attachmentScope.isNotEmpty() &&
+        attachmentScope == workspace.attachmentScope()
+
     private var galleryThread = restored?.getString("device-gallery-thread").orEmpty()
     private var documentsThread = restored?.getString("device-documents-thread").orEmpty()
     private var photoThread = restored?.getString("device-photo-thread").orEmpty()
 
     private val gallery = activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val thread = galleryThread.also { galleryThread = "" }
-        if (thread.isNotEmpty() && uris.isNotEmpty()) onAttachment(thread, uris.take(7), true, Runnable {})
+        if (accepts(thread) && uris.isNotEmpty()) onAttachment(thread, uris.take(7), true, Runnable {})
     }
     private val documents = activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val thread = documentsThread.also { documentsThread = "" }
-        if (thread.isNotEmpty() && uris.isNotEmpty()) onAttachment(thread, uris.take(7), false, Runnable {})
+        if (accepts(thread) && uris.isNotEmpty()) onAttachment(thread, uris.take(7), false, Runnable {})
     }
     private val photo = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val thread = photoThread.also { photoThread = "" }
         val uri = camera.resolve(result.resultCode == Activity.RESULT_OK) ?: return@registerForActivityResult
-        if (thread.isNotEmpty()) onAttachment(thread, listOf(uri), true, Runnable { camera.cleanup(uri) })
+        if (accepts(thread)) onAttachment(thread, listOf(uri), true, Runnable { camera.cleanup(uri) })
         else camera.cleanup(uri)
     }
     private val cameraPermission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && photoThread.isNotEmpty()) launchPhoto()
+        if (granted && accepts(photoThread)) launchPhoto()
         else {
             photoThread = ""
             notify("无法使用相机。可以选取已有照片。")
@@ -77,30 +81,35 @@ internal class WorkspaceDeviceRequests(
     }
 
     fun save(state: Bundle) {
+        state.putString("attachment-scope", attachmentScope)
         state.putString("device-gallery-thread", galleryThread)
         state.putString("device-documents-thread", documentsThread)
         state.putString("device-photo-thread", photoThread)
     }
 
     fun resetAttachmentRequests() {
+        attachmentScope = ""
         galleryThread = ""
         documentsThread = ""
         photoThread = ""
     }
 
     fun gallery(threadId: String) {
+        attachmentScope = workspace.attachmentScope()
         galleryThread = threadId
         try { gallery.launch(arrayOf("image/*")) }
         catch (_: RuntimeException) { galleryThread = ""; notify("暂时无法打开图片选择器。") }
     }
 
     fun documents(threadId: String) {
+        attachmentScope = workspace.attachmentScope()
         documentsThread = threadId
         try { documents.launch(arrayOf("*/*")) }
         catch (_: RuntimeException) { documentsThread = ""; notify("暂时无法打开文件选择器。") }
     }
 
     fun photo(threadId: String) {
+        attachmentScope = workspace.attachmentScope()
         photoThread = threadId
         if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) launchPhoto()
         else cameraPermission.launch(Manifest.permission.CAMERA)

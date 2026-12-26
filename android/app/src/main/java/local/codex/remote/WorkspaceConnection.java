@@ -138,6 +138,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
 
     RemoteRepository repository() { return repository; }
     ConnectionConfig pairing() { return config; }
+    String attachmentScope() {
+        return config == null || !accountStorageVerified || accountStorageScope == null
+            ? "" : config.id() + "/" + accountStorageScope;
+    }
     StateFlow<Integer> getDraftsVersion() { return draftsVersion; }
     StateFlow<Boolean> getActiveWork() { return activeWork; }
     String draft(String id) { return drafts.get(id); }

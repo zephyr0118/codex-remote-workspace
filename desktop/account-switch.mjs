@@ -31,17 +31,63 @@ function maskedEmail(value) {
   return at > 0 ? email[0] + "***" + email.slice(at) : "";
 }
 
-function safeQuota(result) {
-  if (!isRecord(result)) return undefined;
-  const source = result.rateLimitsByLimitId?.codex ?? result.rateLimits ?? result;
-  const windows = [source.primary, source.secondary].filter(isRecord).map((item) => ({
-    ...(Number.isFinite(item.usedPercent) ? { usedPercent: Math.min(100, Math.max(0, item.usedPercent)) } : {}),
-    ...(Number.isSafeInteger(item.windowDurationMins ?? item.windowMinutes) ? { windowMinutes: item.windowDurationMins ?? item.windowMinutes } : {}),
-    ...(Number.isSafeInteger(item.resetsAt ?? item.resetAt) ? { resetsAt: item.resetsAt ?? item.resetAt } : {}),
-  })).filter((item) => Object.keys(item).length);
+function epochSeconds(value) {
+  if (!Number.isSafeInteger(value) || value <= 0) return;
+  const seconds = value >= 1e12 ? Math.floor(value / 1000) : value;
+  return seconds <= 253402300799 ? seconds : undefined;
+}
+
+function safeQuota(result, source = "cockpit") {
+  if (!isRecord(result)) return;
+  const byId = result.rateLimitsByLimitId;
+  const buckets = isRecord(byId) && Object.keys(byId).length
+    ? Object.entries(byId).sort(([a], [b]) => Number(b === "codex") - Number(a === "codex")).slice(0, 8)
+    : [[result.rateLimits?.limitId || "codex", result.rateLimits ?? result]];
+  const windows = [];
+  for (const [bucket, limits] of buckets) {
+    if (!/^[\w.-]{1,64}$/u.test(bucket)) continue;
+    for (const slot of ["primary", "secondary"]) {
+      const item = limits?.[slot];
+      if (!isRecord(item)) continue;
+      const minutes = item.windowDurationMins ?? item.windowMinutes;
+      const reset = epochSeconds(item.resetsAt ?? item.resetAt);
+      const used = item.usedPercent;
+      if (!reset && !Number.isFinite(used) && !minutes) continue;
+      windows.push({ key: bucket + "/" + slot,
+        ...(Number.isFinite(used) && used >= 0 && used <= 100 ? { usedPercent: used } : {}),
+        ...(Number.isSafeInteger(minutes) && minutes > 0 ? { windowMinutes: minutes } : {}),
+        ...(reset ? { resetsAt: reset } : {}) });
+    }
+  }
+  const sampled = epochSeconds(result.updatedAt);
   const status = ["available", "stale", "failed", "unavailable"].includes(result.status)
     ? result.status : windows.length ? "available" : "unavailable";
-  return { status, windows, ...(typeof result.ordinaryUsageAllowed === "boolean" ? { ordinaryUsageAllowed: result.ordinaryUsageAllowed } : {}) };
+  return { status, source, windows,
+    ...(sampled ? { sampledAtMs: result.updatedAt >= 1e12 ? result.updatedAt : sampled * 1000 } : {}),
+    ...(source === "codex" && typeof result.ordinaryUsageAllowed === "boolean"
+      ? { ordinaryUsageAllowed: result.ordinaryUsageAllowed } : {}) };
+}
+
+// A reset belongs to a bucket and slot. Do not roll the entire account forward.
+function mergeQuota(previous, next, at) {
+  const old = new Map(previous?.windows.map(w => [w.key, w]));
+  const windows = [];
+  for (const window of next?.windows ?? []) {
+    const prior = old.get(window.key);
+    old.delete(window.key);
+    if (prior && (prior.resetsAt && window.resetsAt && prior.resetsAt > window.resetsAt ||
+        prior.sampledAtMs && next.sampledAtMs && prior.sampledAtMs > next.sampledAtMs)) {
+      windows.push(prior);
+    } else {
+      windows.push({ ...window, source: next.source, readAtMs: at,
+        ...(next.sampledAtMs ? { sampledAtMs: next.sampledAtMs } : {}),
+        ...(next.status !== "available" ? { historical: true } : {}) });
+    }
+  }
+  for (const prior of old.values()) windows.push({ ...prior, historical: true });
+  const sampledAtMs = Math.max(0, ...windows.map(w => w.sampledAtMs ?? 0));
+  return { ...next, status: next?.status ?? "failed", windows: windows.slice(0, 16),
+    ...(sampledAtMs ? { sampledAtMs } : {}), readAtMs: at };
 }
 
 function createReceipts(directory, now) {
@@ -177,6 +223,7 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
 
   function invalidate() {
     readGeneration += 1;
+    samples.clear();
     cached = undefined;
     read = undefined;
   }
@@ -196,6 +243,8 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
         ownerObserved = true;
         currentId = next;
         if (changed) {
+          invalidate();
+          cached = value;
           if (changing) ownerChangePending = true;
           else onOwnerChange();
         }
@@ -332,49 +381,100 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
 
   // Keep late local CLI results available on the next list request. A large catalog
   // must not launch a CLI process per account simultaneously or starve later rows.
-  const cockpitQuotas = new Map();
-  let readingQuotas;
-  function loadCockpitQuotas(entries) {
-    if (!provider?.quota || readingQuotas) return readingQuotas;
-    const sources = new Set(entries.map((entry) => entry.sourceId).filter(Boolean));
-    for (const key of cockpitQuotas.keys()) if (!sources.has(key)) cockpitQuotas.delete(key);
-    const pending = entries.filter((entry) => {
-      const cached = cockpitQuotas.get(entry.sourceId);
-      return entry.sourceId && !entry.quota && (!cached || now() - cached.at >= 10_000);
-    });
-    async function load() {
-      while (pending.length && !closed) {
-        const { sourceId } = pending.shift();
-        let quota;
-        try { quota = safeQuota(await provider.quota(sourceId)); } catch {}
-        const previous = cockpitQuotas.get(sourceId)?.quota;
-        if (!quota?.windows.length && previous?.windows.length) quota = { ...previous, status: "stale" };
-        cockpitQuotas.set(sourceId, { quota: quota ?? { status: "failed", windows: [] }, at: now() });
-      }
+  const samples = new Map();
+  const jobs = new Map();
+  const waiting = [];
+  let running = 0;
+  function drain() {
+    while (running < 4 && waiting.length && !closed) {
+      running++;
+      waiting.shift()().finally(() => { running--; drain(); });
     }
-    readingQuotas = Promise.all(Array.from({ length: Math.min(4, pending.length) }, load))
-      .finally(() => { readingQuotas = undefined; });
-    return readingQuotas;
   }
 
-  async function list() {
+  function sample(key, force, generation, query) {
+    const existing = jobs.get(key);
+    if (existing && existing.generation === generation) {
+      if (!force || existing.force) return existing.promise;
+      return existing.promise.then(() => {
+        if (generation === readGeneration && !closed) return sample(key, true, generation, query);
+      });
+    }
+    const cached = samples.get(key);
+    if (cached && now() - cached.readAtMs < (force ? 1500 : 10000) && (!force || cached.forced)) return;
+    const job = { force, generation };
+    jobs.set(key, job);
+    job.promise = new Promise(resolve => {
+      const execute = async () => {
+        try {
+          if (closed || generation !== readGeneration) return;
+          let result;
+          try { result = await query(); }
+          catch (error) {
+            const code = String(error?.code);
+            result = { status: "failed", windows: [], issue: /429|RATE_LIMIT/.test(code) ? "limited"
+              : /TIMEOUT/.test(code) ? "timeout" : /UNSUPPORTED|-32601/.test(code) ? "unsupported" : "offline" };
+          }
+          if (closed || generation !== readGeneration || jobs.get(key) !== job) return;
+          samples.set(key, { ...mergeQuota(samples.get(key), result, now()), forced: force });
+        } finally {
+          if (jobs.get(key) === job) jobs.delete(key);
+          resolve();
+        }
+      };
+      if (key.startsWith("native:")) void execute();
+      else { waiting.push(execute); drain(); }
+    });
+    return job.promise;
+  }
+
+  async function list({ refresh = false, poll = false, due = false } = {}) {
     const native = await snapshot(true);
     const generation = readGeneration;
     const { combined, service } = await targets(native);
-    const liveQuotaQuery = native.accountId ? rpc("account/rateLimits/read", {}).then(safeQuota, () => undefined) : undefined;
     const entries = [...combined.values()];
-    const deadline = new AbortController();
-    let liveQuota;
-    await Promise.race([Promise.all([loadCockpitQuotas(entries), Promise.resolve(liveQuotaQuery).then((q) => { liveQuota = q; })]),
-      sleep(3_000, undefined, { signal: deadline.signal, ref: false })]);
-    deadline.abort();
-    if (generation !== readGeneration) throw newFault("ACCOUNT_CHANGED", messages.ACCOUNT_CHANGED);
-    return { runningSwitch: true, ...activity(), ...(service ? { service } : {}), ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
-      let quota = entry.quota ?? cockpitQuotas.get(entry.sourceId)?.quota;
-      if (entry.id === native.accountId && liveQuota) {
-        if (liveQuota.windows.some((window) => Number.isFinite(window.usedPercent)) || !quota) quota = liveQuota;
-        else if (typeof liveQuota.ordinaryUsageAllowed === "boolean") quota = { ...quota, ordinaryUsageAllowed: liveQuota.ordinaryUsageAllowed };
+    const nativeKey = "native:" + native.accountId;
+    const keys = new Set([nativeKey, ...entries.map(e => e.sourceId).filter(Boolean)]);
+    for (const key of samples.keys()) if (!keys.has(key)) samples.delete(key);
+    const reads = [];
+    if (poll !== true && !changing) {
+      if (native.accountId) reads.push(sample(nativeKey, refresh === true || due === true, generation, async () =>
+        safeQuota(await rpc("account/rateLimits/read", {}), "codex")));
+      for (const entry of entries) {
+        const key = entry.sourceId;
+        if (!key || !provider?.quota) continue;
+        const old = samples.get(key) ?? entry.quota;
+        const expired = old?.windows.some(w => w.resetsAt && w.resetsAt * 1000 <= now());
+        if (due && !expired) continue;
+        const force = refresh === true || !!expired && (!old.forced || now() - old.readAtMs >= 30000);
+        reads.push(sample(key, force, generation, async () => safeQuota(await provider.quota(key, { refresh: force }))));
       }
+    }
+    const deadline = new AbortController();
+    await Promise.race([Promise.all(reads), sleep(450, undefined, { signal: deadline.signal, ref: false })]);
+    deadline.abort();
+    if (closed || generation !== readGeneration || currentId !== native.accountId) throw newFault("ACCOUNT_CHANGED", messages.ACCOUNT_CHANGED);
+    const bridgeNowMs = now();
+    const live = samples.get(nativeKey);
+    return { bridgeNowMs, runningSwitch: true, ...activity(), ...(service ? { service } : {}),
+      ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
+      const cached = samples.get(entry.sourceId);
+      let quota = cached?.windows.length ? cached : entry.quota ?? cached;
+      const current = entry.id === native.accountId;
+      if (current && live) {
+        if (!quota || live.windows.some(w => Number.isFinite(w.usedPercent))) {
+          const other = new Map(quota?.windows.map(w => [w.key, w]));
+          const windows = live.windows.map(w => {
+            const alt = other.get(w.key);
+            other.delete(w.key);
+            return alt?.resetsAt > w.resetsAt && alt.usedPercent != null ? alt : w;
+          });
+          quota = { ...live, windows: [...windows, ...other.values()] };
+        } else quota = { ...quota, ordinaryUsageAllowed: live.ordinaryUsageAllowed };
+      }
+      const syncing = jobs.has(entry.sourceId) || current && jobs.has(nativeKey);
+      if (syncing || quota) quota = { ...quota, syncing, windows: (quota?.windows ?? []).map(w => ({
+        ...w, expired: !!w.resetsAt && w.resetsAt * 1000 <= bridgeNowMs })) };
       const available = native.verified && (!!entry.owner && !!entry.sessionId || entry.external === true);
       const reason = !native.verified ? "IDENTITY_UNVERIFIED" : entry.reason ?? "NO_SESSION";
       return {
@@ -518,6 +618,13 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
   }
   return {
     list, start, status,
+    limitsChanged() {
+      if (!currentId) return;
+      const key = "native:" + currentId;
+      jobs.delete(key);
+      const item = samples.get(key);
+      if (item) item.readAtMs = -Infinity;
+    },
     async scope() { await snapshot().catch(() => {}); await resolvePending().catch(() => {}); return cached?.accountId; },
     get busy() { return !!job || changing || inFlight(); },
     get committing() { return changing || inFlight(); },

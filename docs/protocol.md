@@ -47,3 +47,23 @@
 用法上的信任边界是已配对的 Windows 和手机。公网使用带证书校验的 WSS。局域网明文仅用于受支持的私网地址且需通过角色质询，业务通道继续使用 AES-GCM。中转只转发密文、限制消息和队列体积，掌握同一配对凭据的多台手机属于同一信任域。撤销或轮换需替换对应配对的中转凭据，同时更新可信端，审查中转和端点的控制权。发现手机丢失时应按部署的配对管理入口撤销。生成新配对时应重新生成共享密钥和角色令牌。
 
 审批保持原生权限边界。通知栏快捷操作需主动开启。高风险的执行命令和授予权限要在请求详情中批准。日志只保存允许的元数据，排查应使用合成主题、假令牌和隔离测试实例。桥接不提供任意 shell RPC，文件读取仍受项目根目录和路径校验限制。
+
+## 3.7.0 兼容扩展
+
+协议仍为 1。手机应按能力协商，不能用 Windows 安装包版本代替正在运行的进程。所有扩展继续使用原有加密消息、配对和审批边界。
+
+### 附件与下载
+
+- 在支持断点续传且明确公布 uploadWindow 时，手机可对同一 uploadId 连续发出最多 4 个 remote/attachment/chunk。公网单块不超过 128 KiB，局域网仍受 uploadChunkBytes 限制。桌面按接收顺序写入、验证偏移和重复块内容，仅在写入后返回 received。进度只累加连续确认的字节。临时失败先收齐在途响应、读取 remote/attachment/status，再从确认的前缀串行续传。上传完成不表示任务已执行。
+- 旧版没有窗口能力时使用串行确认。remote/file/open 可返回 chunkBytes，手机先并发读取最多 4 块，再按首块耗时调整，最多 8 块。旧桥接先探测一块。按 id、offset、长度和 SHA-256 校验，按序写入，校验失败不发布残缺文件。传输沿用 JSON / Base64，带宽统计应区分原文件与线上密文字节。
+- 会话变更废弃旧传输。发送、插入、停止、切号与审批的结果不确定时先核对原操作回执，禁止通过重新生成操作 ID 自动重发。
+
+### 账号和额度
+
+remote/account/list 的可选布尔参数 refresh 触发上游强刷，due 只针对到期的 Cockpit 账号及当前原生账号，poll 读取后台结果。并发读取共享任务，列表最多等待额度任务 450 ms，该期限不含原生身份和账号目录查询。单桥接同时最多 4 个 Cockpit 额度任务。返回 bridgeNowMs 和每个账号的 quota。窗口 key 由限额桶和 primary 或 secondary 组成。resetsAt 为 Unix 秒，sampledAtMs 是上游提供的采样时间，readAtMs 是桥接读取时间，手机另记本地接收时间及单调时钟。截止时间到达只标记待核实。syncing、issue、historical 和 source 分别描述同步、失败、历史与来源。ordinaryUsageAllowed 缺失代表未知。available 表示切换路径可用，不代表还有额度。收到 account/rateLimits/updated 后作废原生读取缓存，下一次读取重新核实归属。
+
+### 切号与终态
+
+手机按电脑、账号作用域、桥接 epoch、事件 seq、threadId 和 turnId 核对结果。切换后重置订阅与可见缓存，隔离旧能力令牌。通过 currentAccountOnly 的目录检查后才转发线程内容。切换期间到达的请求只在同一 app-server 生命周期内保留，重新确认权限后换用新 requestId。进程重启后以新进程实际提供的请求为准。
+
+turn/interrupt 返回成功仅确认操作收到。turn/completed 的明确状态和对应轮次的历史是终态证据。没有完成时间的 interrupted 历史、非标准 cancelled、监听中断和空快照不能单独证明停止。手机保留待核实线索，同一轮后续流可恢复执行显示。按账号隔离待核实任务和未读标记。协议依据见 [Codex app-server 文档](https://developers.openai.com/codex/app-server/) 与本机 0.180.0-alpha.5 导出的 schema。accountSession/list 和 accountSession/switch 属实验能力，不能假定每台电脑支持。

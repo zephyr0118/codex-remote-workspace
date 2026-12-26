@@ -51,6 +51,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.CreationExtras
 import kotlinx.coroutines.CancellationException
@@ -153,6 +155,19 @@ internal class DashboardHost(
 
     init {
         bindAccounts()
+        activity.lifecycleScope.launch {
+            activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                combine(repository.synchronization, repository.accountScope) { sync, account ->
+                    if (sync.ready && account != null) repository.peerScope() else null
+                }.distinctUntilChanged().collectLatest { peer ->
+                    if (peer != null) {
+                        repository.reconcileTracked(peer)
+                        kotlinx.coroutines.delay(12_000)
+                        repository.reconcileTracked(peer)
+                    }
+                }
+            }
+        }
         if (restoredDesktop != null && !navigation.restored && restoredDesktop.containsKey("account-scope")) {
             val revision = navigation.revision
             activity.lifecycleScope.launch {
@@ -944,7 +959,8 @@ internal class DashboardHost(
                             chatState.composer.attachments.isNotEmpty() || chatState.composer.preparing || chatState.composer.sending
                         } ?: false,
                         onSwitch = ::requestAccountSwitch,
-                        onRefresh = accounts::refresh,
+                        onRefresh = accounts::manualRefresh,
+                        onResumePanel = accounts::refresh, onDue = accounts::refreshDue, onPoll = accounts::poll,
                         onCheck = accounts::checkStatus,
                         onEndReview = accounts::endReview,
                         onDismiss = { sheet.value = null },

@@ -115,7 +115,7 @@ internal class WorkspaceAlerts(
                 if (AlertForeground.visible.value) return@collect
                 for (entry in next) {
                     if (entry.scope != repository.peerScope()) continue
-                    val digest = completionDigest(entry.scope.profileId, entry.scope.epoch, entry.thread, entry.turn)
+                    val digest = completionDigest(entry.scope.profileId, repository.accountScope.value.orEmpty(), entry.thread, entry.turn)
                     if (notifications?.areNotificationsEnabled() != true || digest in deliveredCompletions) continue
                     val label = if (entry.failed) "Codex 任务失败" else "Codex 任务已完成"
                     val target = AlertTarget(entry.scope.profileId, entry.scope.epoch, entry.thread)

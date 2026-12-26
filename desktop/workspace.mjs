@@ -504,7 +504,7 @@ export function createFileDownloads() {
           const id = randomUUID();
           if (transfers.size >= 16) transfers.delete(transfers.keys().next().value);
           transfers.set(id, { threadId: params.threadId, bytes, expires: Date.now() + 120000 });
-          return { id, size: bytes.length, name };
+          return { id, size: bytes.length, name, chunkBytes };
         }
         let info;
         try { info = fileSignature(path); }
@@ -513,7 +513,7 @@ export function createFileDownloads() {
         const id = randomUUID();
         if (transfers.size >= 16) transfers.delete(transfers.keys().next().value);
         transfers.set(id, { threadId: params.threadId, path, info, expires: Date.now() + 120000 });
-        return { id, size: Number(info.size), name: basename(path) };
+        return { id, size: Number(info.size), name: basename(path), chunkBytes };
       }
       const { id, offset, threadId } = params;
       const entry = transfers.get(id);

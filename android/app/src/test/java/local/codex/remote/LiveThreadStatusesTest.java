@@ -9,6 +9,19 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class LiveThreadStatusesTest {
+    @Test public void subscriptionLossStillAcceptsTheOriginalWriter() {
+        var states = new LiveThreadStatuses(8);
+        var delta = Json.of("turnId","alpha","itemId","message","delta","still here");
+        assertTrue(states.accept("item/agentMessage/delta","thread",delta));
+        assertTrue(states.accept("thread/closed","thread",Json.of()));
+        assertEquals("unverified",states.get("thread"));
+        assertTrue(states.accept("item/agentMessage/delta","thread",delta));
+        assertTrue(states.hasRunning());
+        assertTrue(states.accept("turn/completed","thread",Json.of("turn",Json.of("id","alpha","status","completed"))));
+        assertFalse(states.accept("thread/closed","thread",Json.of()));
+        assertEquals("completed",states.get("thread"));
+    }
+
     @Test public void activeFlagsPublishEvenWhenThreadRemainsActive() {
         var states = new LiveThreadStatuses(8);
         var flags = new org.json.JSONArray().put("waitingOnApproval");
@@ -25,7 +38,8 @@ public class LiveThreadStatusesTest {
         assertTrue(states.attentionSnapshot().isEmpty());
         assertTrue(states.hasRunning());
         assertTrue(states.accept("thread/status/changed", "s", event));
-        assertTrue(states.accept("turn/completed", "s", Json.of()));
+        assertFalse(states.accept("turn/completed", "s", Json.of()));
+        assertTrue(states.accept("turn/completed", "s", Json.of("turn", Json.of("id", "t", "status", "completed"))));
         assertTrue(states.attentionSnapshot().isEmpty());
         assertFalse(states.hasRunning());
     }

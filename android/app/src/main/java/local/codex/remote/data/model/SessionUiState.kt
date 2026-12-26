@@ -101,6 +101,7 @@ data class AttachmentLimits(
     val maxFileBytes: Int = 0,
     val maxTotalBytes: Int = 389_120,
     val chunkBytes: Int = 0,
+    val uploadWindow: Int = 1,
     val extensions: Set<String> = emptySet(),
 ) {
     val supportsDocuments: Boolean get() = extensions.isNotEmpty() && maxFileBytes > 0

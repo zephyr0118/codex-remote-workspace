@@ -89,7 +89,7 @@ class ScreenStateTest {
         }
         assertTrue(history.refreshLiveTail("turn"))
         persisted = true
-        timeline.accept("turn/completed", Json.of("turn", Json.of("id", "turn")))
+        timeline.accept("turn/completed", Json.of("turn", Json.of("id", "turn", "status", "completed")))
         assertTrue(history.recoverLatestTurn())
         assertFalse(history.recoverLatestTurn())
         assertEquals("", timeline.activeTurn())

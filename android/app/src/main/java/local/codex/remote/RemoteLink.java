@@ -633,13 +633,15 @@ public final class RemoteLink {
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
         SecretKeySpec key = config.wireKey;
-        boolean compress = gzip;
+        boolean compress = gzip && !"remote/attachment/chunk".equals(method);
         Pending operation = new Pending(complete, expiry, method, new AtomicBoolean());
         pending.put(id, operation);
         // The bridge grants bulk reads 25 seconds. Leave time for the encrypted round trip as well.
         long timeout = switch (method) {
             case "thread/list", "thread/items/list", "thread/turns/list", "thread/timeline/list", "remote/history/conversation", "remote/sidebar/get" -> 32_000;
-            case "remote/attachment/chunk", "remote/attachment/status" -> 8_000;
+            case "remote/file/chunk" -> 45_000;
+            case "remote/attachment/chunk" -> 32_000;
+            case "remote/attachment/status" -> 8_000;
             default -> 18_000;
         };
         main.postDelayed(expiry, timeout);

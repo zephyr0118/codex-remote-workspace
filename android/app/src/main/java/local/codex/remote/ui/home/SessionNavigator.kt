@@ -43,16 +43,19 @@ internal fun SessionSummary(state: HomeUiState, threads: List<ThreadUiState>, ac
 }
 
 @Composable
-internal fun PendingInbox(state: HomeUiState, actions: HomeActions, dismiss: () -> Unit) {
+internal fun PendingInbox(state: HomeUiState, actions: HomeActions, now: Long, dismiss: () -> Unit) {
     val threads = remember(state.threads, state.archivedThreads) {
         (state.archivedThreads + state.threads).associateBy { it.id }
     }
     ChatSheet("待处理 · ${state.waiting.size}", dismiss) {
         LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-            items(state.waiting, key = { it.request?.id ?: "hint/${it.threadId}/${it.question}" }) { item ->
+            val ordered = state.waiting.sortedBy { it.request?.requestedAtMs?.takeIf { ms -> ms > 0 } ?: Long.MAX_VALUE }
+            items(ordered, key = { it.request?.id ?: "hint/${it.threadId}/${it.question}" }) { item ->
                 val row = threads[item.threadId]
                 NavigatorRow(row?.title ?: "会话 · ${item.threadId.takeLast(8)}",
-                    row?.projectName.orEmpty().ifBlank { item.request?.workingDirectory.orEmpty() },
+                    listOf(row?.projectName.orEmpty().ifBlank { item.request?.workingDirectory.orEmpty() },
+                        item.request?.requestedAtMs?.takeIf { it > 0 }?.let { relativeTime(it, now) }.orEmpty())
+                        .filter(String::isNotEmpty).joinToString(" · "),
                     item.label, item.hint, true) {
                     dismiss()
                     if (item.request != null) actions.onPending(item.threadId, item.request.id)

@@ -72,13 +72,20 @@ internal suspend fun receiveFile(args: JSONObject, output: OutputStream, progres
     // Older bridges do not announce their block size. Probe once, then refill
     // the window as each ordered write frees a slot, including a short tail.
     val started = System.nanoTime()
-    val first = fetch(0)
+    val announced = info.optInt("chunkBytes").takeIf { it in 16384..294912 }
+    // A bounded first batch removes the probe RTT on capable bridges.
+    val initial = if (announced != null) (0 until 4).mapNotNull { index ->
+        val offset = index.toLong() * announced
+        if (offset >= size) null else async { fetch(offset, minOf(announced.toLong(), size - offset).toInt()) }
+    } else emptyList()
+    val first = initial.firstOrNull()?.await() ?: fetch(0)
     val firstMillis = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1)
     val pending = ArrayDeque<Deferred<ByteArray>>()
-    var next = first.size.toLong()
+    pending.addAll(initial.drop(1))
+    var next = minOf(size, first.size.toLong() * maxOf(1, initial.size))
     var done = 0L
     var block = first
-    // Leave headroom for the bridge's 18 s reply timeout on slow links.
+    // Leave headroom for the bridge's 45 s reply timeout on slow links.
     val window = minOf(FILE_WINDOW, 2304 * 1024 / first.size, (10_000 / firstMillis).toInt()).coerceAtLeast(1)
     while (true) {
         currentCoroutineContext().ensureActive()

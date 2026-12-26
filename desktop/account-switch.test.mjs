@@ -76,8 +76,9 @@ function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch
         } else if (frame.method === "accountSession/switch") {
           if (holdSwitch) await holdSwitch;
           assert.equal(frame.params.allowBrowserLogin, false);
-          assert.equal(frame.params.accountId, accounts.b.workspaceId);
-          current = "b";
+          const target = current === "a" ? "b" : "a";
+          assert.equal(frame.params.accountId, accounts[target].workspaceId);
+          current = target;
           controller.desktopOutput({ method: "account/updated", params: { authMode: "chatgpt" } });
           result = { sessions: [] };
         } else result = { data: [] };
@@ -112,7 +113,7 @@ test("list exposes opaque identifiers, matched Cockpit aliases and safe quota me
   assert.equal(result.currentId, status.accountScope);
   const active = result.accounts.find((item) => item.current);
   assert.equal(active.quota.ordinaryUsageAllowed, false);
-  assert.deepEqual(active.quota.windows, [{ usedPercent: 100, windowMinutes: 300, resetsAt: 123456 }]);
+  assert.deepEqual(active.quota.windows, [{ key: "codex/primary", source: "codex", readAtMs: active.quota.readAtMs, expired: true, usedPercent: 100, windowMinutes: 300, resetsAt: 123456 }]);
   assert.equal(result.accounts.find((item) => item.label === "Cockpit B").available, true);
   assert.equal(result.accounts.find((item) => item.label === "仅 Cockpit 可见").available, false);
   const encoded = JSON.stringify(result);
@@ -283,7 +284,7 @@ test("native active turn blocks switch even when bridge missed its initial live 
   assert.equal(bridge.calls.some((frame) => frame.method === "accountSession/switch"), false);
 });
 
-test("a verified switch fences writes and retains the paired desktop's conversation history", async (t) => {
+test("a verified switch fences writes and isolates private history, search, events and requests", async (t) => {
   const dir = directory(t);
   let release;
   const holdSwitch = new Promise((resolve) => { release = resolve; });
@@ -311,20 +312,22 @@ test("a verified switch fences writes and retains the paired desktop's conversat
   assert.notEqual(updated.epoch, epoch);
   assert.notEqual(updated.accountScope, accountScope);
   assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, epoch)).code, "OPERATION_SCOPE_CHANGED");
-  assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, updated.epoch)).ok, true);
+  assert.equal((await bridge.call("thread/items/list", { threadId: threadA }, updated.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
   assert.equal((await bridge.call("thread/items/list", { threadId: threadB }, updated.epoch)).ok, true);
   assert.equal((await bridge.call("thread/items/list", { threadId: attachedThread }, updated.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
   const sidebar = JSON.stringify((await bridge.call("remote/sidebar/get", {}, updated.epoch)).result);
-  assert(sidebar.includes(threadA));
+  assert(!sidebar.includes(threadA));
   assert(sidebar.includes(threadB));
   assert(!sidebar.includes(attachedThread));
   const search = await bridge.call("thread/search", { searchTerm: "原会话" }, updated.epoch);
-  assert(search.result.data.some((thread) => thread.id === threadA));
+  assert(!search.result.data.some((thread) => thread.id === threadA));
   bridge.controller.desktopOutput({ method: "item/agentMessage/delta", params: { threadId: threadA,
     turnId: randomUUID(), itemId: "stream", delta: "原会话实时内容" } });
-  const received = await waitFor(() => bridge.deliveries.find((frame) => frame.method === "item/agentMessage/delta"));
-  assert.equal(received.params.threadId, threadA);
-  assert.equal(received.epoch, updated.epoch);
+  bridge.controller.desktopOutput({ method: "item/commandExecution/requestApproval", id: 982,
+    params: { threadId: threadA, command: "private" } });
+  await wait(75);
+  assert(!bridge.deliveries.some(frame => frame.epoch === updated.epoch && frame.params?.threadId === threadA));
+  assert.deepEqual((await bridge.call("remote/pending/list", {}, updated.epoch)).result.data, []);
 
   bridge.controller.close();
   const restarted = fixture(t, dir, { initial: "b" });
@@ -379,4 +382,56 @@ test("worker failures affect only external choices, never quota or native sessio
     assert.equal(result.accounts.find(item => item.label === "B").available, true);
     assert.equal(result.accounts.find(item => item.label === "Legacy").reason, "UNSUPPORTED_ID");
   }
+});
+
+test("three live turns, private request during login, lost receipt and verified switch back", async t => {
+  let resume;
+  const bridge = fixture(t, directory(t), {active:true, sharedThread:threadB,
+    holdSwitch:new Promise(resolve=>{resume=resolve;})});
+  const other = fixture(t, directory(t));
+  const third = randomUUID();
+  const ids = [threadA, threadB, third].map(threadId=>({threadId,turnId:randomUUID()}));
+  const status = async () => (await bridge.call("remote/status")).result;
+  const old = await status();
+  for (const {threadId,turnId} of ids) bridge.controller.desktopOutput({
+    method:"turn/started",params:{threadId,turn:{id:turnId,status:"inProgress"}}});
+  async function start(epoch) {
+    const list=(await bridge.call("remote/account/list",{},epoch)).result;
+    const requestId=randomUUID();
+    const result=await bridge.call("remote/account/switch",{requestId,allowRunning:true,
+      expectedAccountId:list.currentId, accountId:list.accounts.find(row=>!row.current).id},epoch);
+    assert.equal(result.result.state,"pending");
+    return requestId;
+  }
+  const first=await start(old.epoch);
+  await waitFor(()=>bridge.calls.some(f=>f.method==="accountSession/switch"));
+  bridge.controller.desktopOutput({id:123,method:"item/commandExecution/requestApproval",
+    params:{...ids[0],command:"private-370"}});
+  resume();
+  // Deliberately ignore the first receipt. The new epoch, not the response, is authoritative.
+  const next=await waitFor(async()=>{const s=await status();return s.epoch!==old.epoch && s;});
+  assert.notEqual(next.accountScope,old.accountScope);
+  const pending=async epoch=>(await bridge.call("remote/pending/list",{},epoch)).result?.data;
+  await waitFor(async()=>Array.isArray(await pending(next.epoch)));
+  assert.deepEqual(await pending(next.epoch),[]);
+  for (const [index,params] of ids.entries()) {
+    if(index===0) continue;
+    bridge.controller.desktopOutput({method:"turn/completed",params:{threadId:params.threadId,
+      turn:{id:params.turnId,status:index===1?"completed":"interrupted"}}});
+  }
+  await waitFor(()=>bridge.deliveries.some(f=>f.method==="turn/completed" && f.params.threadId===threadB));
+  const delivered = bridge.deliveries.filter(f=>f.epoch===next.epoch);
+  assert.equal(delivered.filter(f=>f.method==="turn/completed").length,1);
+  assert.ok(!JSON.stringify(delivered).includes("private-370"));
+  assert.equal((await other.call("remote/account/switch/status",{requestId:first})).result.state,"unknown");
+  const back=await start(next.epoch);
+  await waitFor(async()=> (await bridge.call("remote/account/switch/status",{requestId:back})).result.state==="succeeded");
+  const returned=await status();
+  assert.equal(returned.accountScope,old.accountScope);
+  const req=await waitFor(async()=> (await pending(returned.epoch))?.[0]);
+  assert.equal(req.params.command,"private-370");
+  bridge.controller.desktopInput({id:123,result:{decision:"decline"}});
+  assert.deepEqual(await pending(returned.epoch),[]);
+  assert.equal(bridge.calls.filter(f=>f.method==="accountSession/switch").length,2);
+  assert.equal(bridge.calls.filter(f=>f.method==="turn/interrupt" || f.method==="turn/start").length,0);
 });

@@ -13,7 +13,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
-/** Sends a batch of app-private file snapshots. There is at most one chunk awaiting a reply. */
+/** Sends a batch of app-private file snapshots. Only negotiated, resumable transfers pipeline data. */
 public final class AttachmentTransfer {
     private static final String CANCEL = "remote/attachment/cancel";
     private static final int MAX_CHUNK = 256 * 1024;
@@ -29,13 +29,15 @@ public final class AttachmentTransfer {
     private final Call remote;
     private final Thread worker;
     private final boolean resumable;
+    private final int window;
     private volatile boolean canceled;
 
     public AttachmentTransfer(Handler main, Call remote, String threadId, List<Part> parts, int chunkSize,
-                              boolean resumable, Listener listener) {
+                              boolean resumable, int window, Listener listener) {
         this.main = main;
         this.remote = remote;
         this.resumable = resumable;
+        this.window = resumable ? Math.max(1, Math.min(window, 4)) : 1;
         int chunk = Math.min(MAX_CHUNK, chunkSize);
         if (chunk < 1 || parts.isEmpty()) throw new IllegalArgumentException("Missing upload parts or chunk size");
         worker = new Thread(() -> run(threadId, parts, chunk, listener), "document-upload");
@@ -64,7 +66,13 @@ public final class AttachmentTransfer {
                 String uploadId = upload.start(threadId, part.name, part.bytes, reservedId);
                 if (reservedId == null) ids.add(uploadId);
                 try (RandomAccessFile source = new RandomAccessFile(part.snapshot, "r")) {
-                    int offset = 0;
+                    final int base = sent;
+                    final int expectedTotal = total;
+                    int offset = window > 1 ? upload.pipeline(uploadId, source, part.bytes, chunkSize, window,
+                        this::submit, confirmed -> main.post(() -> {
+                            if (!canceled) listener.progress(base + confirmed, expectedTotal);
+                        })) : 0;
+                    sent += offset;
                     while (offset < part.bytes) {
                         if (canceled) throw new InterruptedException();
                         int count = Math.min(chunkSize, part.bytes - offset);
@@ -102,6 +110,11 @@ public final class AttachmentTransfer {
     }
 
     private AttachmentUpload.Reply request(String method, JSONObject params) throws InterruptedException {
+        try { return submit(method, params).get(); }
+        catch (ExecutionException error) { throw new IllegalStateException(error); }
+    }
+
+    private CompletableFuture<AttachmentUpload.Reply> submit(String method, JSONObject params) throws InterruptedException {
         if (canceled) throw new InterruptedException();
         CompletableFuture<AttachmentUpload.Reply> reply = new CompletableFuture<>();
         if (!main.post(() -> {
@@ -115,8 +128,7 @@ public final class AttachmentTransfer {
                 }
             });
         })) throw new InterruptedException();
-        try { return reply.get(); }
-        catch (ExecutionException error) { throw new IllegalStateException(error); }
+        return reply;
     }
 
     public static boolean isTemporaryFailure(String reason) { return AttachmentUpload.isTemporary(reason); }

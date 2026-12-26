@@ -84,4 +84,21 @@ class AccountSwitchProtocolTest {
         assertFalse(isUsageLimitError("rateLimitExceeded", "try again later"))
         assertFalse(isUsageLimitError("contextWindowExceeded"))
     }
+
+    @Test fun bridgeClockAndSeparateWindowsSurvivePhoneSkew() {
+        val boundary = 1798250400L
+        val windows = JSONArray().put(Json.of("usedPercent",97.2,"resetsAt",boundary*1000))
+            .put(Json.of("usedPercent",39,"resetsAt",boundary+86400))
+            .put(Json.of("resetsAt",0))
+        val catalog = DesktopAccounts.from(Json.of("bridgeNowMs",boundary*1000-60000,
+            "accounts",JSONArray().put(Json.of("id","a","quota",Json.of("windows",windows)))))
+        val rows = catalog.accounts.single().windows
+        assertEquals(98,rows[0].usedPercent)
+        assertEquals(false,rows[0].expired(catalog.now(catalog.receivedTick)))
+        val after = catalog.now(catalog.receivedTick+61000000000L)
+        assertEquals(true,rows[0].expired(after))
+        assertEquals(false,rows[1].expired(after))
+        assertEquals(null,rows[2].usedPercent)
+        assertEquals(null,rows[2].resetsAt)
+    }
 }

@@ -145,7 +145,7 @@ fun HomeScreen(
     val source = if (archived) state.archivedThreads else state.threads
     val threads = remember(source, state.filter, state.query, state.selectedProject, state.unreadResultIds, state.waiting) {
         val visible = state.visibleThreads
-        if (state.filter == HomeFilter.RUNNING && state.waiting.isNotEmpty()) {
+        if (state.filter in setOf(HomeFilter.RUNNING, HomeFilter.ALL) && state.waiting.isNotEmpty()) {
             val (waiting, running) = visible.partition { state.waitingFor(it).isNotEmpty() }
             waiting + running.sortedByDescending { it.pinned }
         } else if (visible.none { it.pinned }) visible else {
@@ -195,7 +195,7 @@ fun HomeScreen(
         AnimatedVisibility(state.waiting.isNotEmpty()) {
             if (state.waiting.isNotEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = CodexSpacing.pageHorizontal)) {
-                    PendingBanner(state, actions)
+                    PendingBanner(state, actions, clock)
                 }
             }
         }
@@ -513,11 +513,15 @@ private fun HomeFilters(state: HomeUiState, actions: HomeActions) {
 }
 
 @Composable
-private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
+private fun PendingBanner(state: HomeUiState, actions: HomeActions, now: Long) {
     val colors = CodexTheme.colors
-    val first = state.waiting.first()
+    val first = state.waiting.minByOrNull { it.request?.requestedAtMs?.takeIf { ms -> ms > 0 } ?: Long.MAX_VALUE } ?: return
+    val since = first.request?.requestedAtMs?.takeIf { it > 0 && it <= now }?.let {
+        val minutes = (now - it) / 60000
+        if (minutes < 1) "刚刚" else if (minutes < 60) "已等 $minutes 分钟" else "已等 ${minutes / 60} 小时 ${minutes % 60} 分"
+    }
     var expanded by remember(state.connection.profileId, state.synchronization.epoch) { mutableStateOf(false) }
-    if (expanded) PendingInbox(state, actions) { expanded = false }
+    if (expanded) PendingInbox(state, actions, now) { expanded = false }
     val thread = (state.threads.asSequence() + state.archivedThreads.asSequence()).firstOrNull { it.id == first.threadId }
     val project = thread?.projectName.orEmpty()
     val name = thread?.title ?: "Codex 会话"
@@ -538,7 +542,7 @@ private fun PendingBanner(state: HomeUiState, actions: HomeActions) {
         ) {
             Icon(Icons.Rounded.HourglassTop, null, Modifier.size(22.dp), tint = colors.statusPending)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(summary, color = colors.statusPending, style = CodexTypography.tabLabel)
+                Text(listOfNotNull(summary, since).joinToString(" · "), color = colors.statusPending, style = CodexTypography.tabLabel)
                 Text(if (multiple) "共 ${state.waiting.size} 项需要你处理" else label,
                     color = colors.textPrimary, style = CodexTypography.preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

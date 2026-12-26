@@ -49,6 +49,7 @@ internal fun attachmentLimits(features: JSONObject?, methods: Set<String>): Atta
         maxFileBytes = if (chunk > 0) file else inlineDocument,
         maxTotalBytes = if (chunk > 0) total else inline,
         chunkBytes = chunk,
+        uploadWindow = documents.optInt("uploadWindow", 1).coerceIn(1, 4),
         extensions = extensions,
     )
 }

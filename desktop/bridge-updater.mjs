@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 
-export const BRIDGE_VERSION = "3.6.3";
+export const BRIDGE_VERSION = "3.7.0";
 
 const sha256HexPattern = /^[0-9a-f]{64}$/iu;
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -99,6 +99,7 @@ export function stageWorkerFiles(extractedDir, bridgeDir, directory) {
   if (!existsSync(join(home, "Start-CockpitSwitchWorker.ps1"))) return;
   const names = ["cockpit-adapter.mjs", "cockpit-switch-worker.mjs", "Start-CockpitSwitchWorker.ps1"];
   if (names.some(name => !existsSync(join(extractedDir, name)))) throw new Error("Incomplete switch worker update");
+  if (existsSync(join(extractedDir, "Start-InstalledCodex.ps1"))) names.push("Start-InstalledCodex.ps1");
   for (const name of names) atomicCopyFile(join(extractedDir, name), join(home, name));
 }
 
@@ -111,7 +112,7 @@ export async function checkAndStageBridgeUpdate({
   logger,
 } = {}) {
   const base = relayBaseHttpUrl(relayUrl);
-  if (!base || !bridgeDir || typeof fetchImpl !== "function") return { status: "skipped" };
+  if (!base?.startsWith("https://") || !bridgeDir || typeof fetchImpl !== "function") return { status: "skipped" };
 
   const markerPath = join(bridgeDir, ".bridge-update-applied.json");
   let effectiveCurrent = currentVersion;
@@ -126,7 +127,7 @@ export async function checkAndStageBridgeUpdate({
   try {
     const res = await fetchImpl(`${base}/downloads/latest.json`, {
       headers: { Accept: "application/json", "User-Agent": `codex-remote-bridge/${currentVersion}` },
-      signal: AbortSignal.timeout(10_000),
+      redirect: "error", signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return { status: "http_error", code: res.status };
     meta = await res.json();
@@ -150,7 +151,9 @@ export async function checkAndStageBridgeUpdate({
 
   const workDir = mkdtempSync(join(tmpdir(), "codex-bridge-upd-"));
   try {
-    const zipRes = await fetchImpl(downloadUrl, {
+    const url = new URL(downloadUrl, base);
+    if (url.protocol !== "https:" || url.username || url.password) return { status: "unsafe_url" };
+    const zipRes = await fetchImpl(url.href, {
       headers: { "User-Agent": `codex-remote-bridge/${currentVersion}` },
       signal: AbortSignal.timeout(30_000),
     });
@@ -166,8 +169,17 @@ export async function checkAndStageBridgeUpdate({
     writeFileSync(zipPath, buf);
     mkdirSync(extractDir, { recursive: true });
     await extractZip(zipPath, extractDir);
+    // Preflight all files before replacing the first module. The bootstrap
+    // process can continue using its already loaded version until restart.
+    const modules = readdirSync(bridgeDir).filter(name => name.endsWith(".mjs") && !name.endsWith(".test.mjs"));
+    const directory = process.platform === "win32" ? resolveCockpitSwitchDirectory() : undefined;
+    const worker = directory && existsSync(join(bridgeDir, "account-switch.enabled")) &&
+      existsSync(join(directory + "-worker", "Start-CockpitSwitchWorker.ps1"));
+    const required = [...modules, ...(worker ? ["cockpit-adapter.mjs", "cockpit-switch-worker.mjs", "Start-CockpitSwitchWorker.ps1", "Start-InstalledCodex.ps1"] : [])];
+    const files = new Set(readdirSync(extractDir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name));
+    if (required.some(name => !files.has(name))) return { status: "incomplete_package" };
     const updatedFiles = stageMjsModulesFromDir(extractDir, bridgeDir);
-    if (process.platform === "win32") stageWorkerFiles(extractDir, bridgeDir, resolveCockpitSwitchDirectory());
+    if (worker) stageWorkerFiles(extractDir, bridgeDir, directory);
     writeFileSync(
       markerPath,
       JSON.stringify({ version: remoteVersion, appliedAt: new Date().toISOString(), files: updatedFiles.length }) + "\n",

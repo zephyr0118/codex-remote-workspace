@@ -36,6 +36,7 @@ export const attachmentUploadLimits = Object.freeze({
   uploadMaxBytes: 32 * 1024 * 1024,
   uploadMaxTotalBytes: 64 * 1024 * 1024,
   uploadChunkBytes: 256 * 1024,
+  uploadWindow: 4,
 });
 export const attachmentUploadMethods = [
   "remote/attachment/start", "remote/attachment/chunk", "remote/attachment/status", "remote/attachment/cancel",
@@ -259,8 +260,21 @@ export function createAttachmentUploads() {
     } finally { await finish(stage); }
   }
 
+  // WebSocket frames arrive in order. Serialize disk commits, not round trips.
   async function chunk(raw) {
     const stage = get(raw.uploadId);
+    if ((stage.queued ?? 0) >= attachmentUploadLimits.uploadWindow) throw new Error("上一分块仍在处理，请稍后重试");
+    stage.queued = (stage.queued ?? 0) + 1;
+    const write = (stage.tail ?? Promise.resolve()).then(() => {
+      active(stage);
+      return commitChunk(stage, raw);
+    });
+    stage.tail = write.catch(() => {});
+    try { return await write; }
+    finally { stage.queued--; }
+  }
+
+  async function commitChunk(stage, raw) {
     const offset = raw.offset;
     const data = decodeDocumentBytes(raw.data, attachmentUploadLimits.uploadChunkBytes);
     if (!Number.isInteger(offset) || offset < 0 || offset > stage.received || offset + data.length > stage.size) {
@@ -309,7 +323,7 @@ export function createAttachmentUploads() {
         continue;
       }
       const stage = get(document.uploadId);
-      if (stage.operation || stage.received !== stage.size) throw new Error("附件尚未上传完成");
+      if (stage.operation || stage.queued || stage.received !== stage.size) throw new Error("附件尚未上传完成");
       if (stage.threadId !== threadId || stage.originalName !== document.originalName ||
           relative(stage.root.path, workspace.path) || !sameEntry(stage.root.info, workspace.info) ||
           ids.has(stage.uploadId)) throw new Error("上传附件与此会话、目录或文件名不匹配");

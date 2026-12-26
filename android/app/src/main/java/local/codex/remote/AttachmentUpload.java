@@ -3,6 +3,11 @@ package local.codex.remote;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.util.ArrayDeque;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.function.IntConsumer;
 import java.util.Arrays;
 import java.util.Base64;
 
@@ -80,6 +85,50 @@ final class AttachmentUpload {
                 }
             }
             waitToRetry(reply, attempt++);
+        }
+    }
+
+    interface Submit { CompletableFuture<Reply> send(String method, JSONObject args) throws InterruptedException; }
+    private record Flight(int end, CompletableFuture<Reply> reply) {}
+
+    // Only report contiguous, acknowledged bytes. Drain a broken window before
+    // asking for the committed prefix and falling back to stop-and-wait.
+    int pipeline(String id, RandomAccessFile file, int size, int chunk, int width, Submit submit,
+                 IntConsumer progress) throws IOException, InterruptedException {
+        ArrayDeque<Flight> queue = new ArrayDeque<>();
+        int sent = 0, confirmed = 0;
+        boolean recovering = false;
+        while (confirmed < size) {
+            while (!recovering && sent < size && queue.size() < width) {
+                byte[] block = new byte[Math.min(chunk, size - sent)];
+                file.readFully(block);
+                JSONObject args = Json.of("uploadId", id, "offset", sent, "data", Base64.getEncoder().encodeToString(block));
+                sent += block.length;
+                queue.addLast(new Flight(sent, submit.send(CHUNK, args)));
+            }
+            if (queue.isEmpty()) break;
+            Flight first = queue.removeFirst();
+            Reply reply;
+            try { reply = first.reply().get(); }
+            catch (ExecutionException e) { throw new IOException(e); }
+            if (recovering) continue;
+            if (reply.error() != null) {
+                if (!isTemporary(reply.error(), reply.code())) throw new Failure(reply.error());
+                recovering = true;
+                continue;
+            }
+            confirmed = checkedOffset(reply, first.end(), first.end());
+            progress.accept(confirmed);
+        }
+        if (!recovering) return confirmed;
+        for (int attempt = 0; ; attempt++) {
+            Reply status = exchange.send(STATUS, Json.of("uploadId", id));
+            if (status.error() == null) {
+                int committed = checkedOffset(status, confirmed, sent);
+                progress.accept(committed);
+                return committed;
+            }
+            waitToRetry(status, attempt);
         }
     }
 

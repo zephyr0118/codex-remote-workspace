@@ -4,6 +4,8 @@ import android.text.format.DateFormat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -16,8 +18,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,6 +71,9 @@ internal fun CockpitAccountDialog(
     onCheck: () -> Unit,
     onEndReview: () -> Unit,
     onDismiss: () -> Unit,
+    onResumePanel: (() -> Unit)? = null,
+    onDue: () -> Unit = {},
+    onPoll: () -> Unit = {},
 ) {
     var target by remember(state.profile, state.catalog?.currentId, state.pending, online) { mutableStateOf<DesktopAccount?>(null) }
     var endReview by remember(state.profile) { mutableStateOf(false) }
@@ -78,7 +81,7 @@ internal fun CockpitAccountDialog(
     val catalog = state.catalog
     val current = catalog?.currentId
     val service = catalog?.service.orEmpty()
-    val refreshed by rememberUpdatedState(onRefresh)
+    val refreshed by rememberUpdatedState(onResumePanel ?: onRefresh)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val retry = online && state.pending == null && target == null && catalog?.retryable == true && state.refreshError.isEmpty()
     LaunchedEffect(state.profile, retry, lifecycle) {
@@ -86,6 +89,41 @@ internal fun CockpitAccountDialog(
             for (wait in listOf(3500L, 6000L, 10000L, 15000L)) {
                 delay(wait)
                 refreshed()
+            }
+        }
+    }
+    var now by remember(state.profile) { mutableStateOf(catalog?.now() ?: System.currentTimeMillis()) }
+    val latest by rememberUpdatedState(catalog)
+    val canRead = target == null && state.pending == null && online
+    var attempted by remember(state.profile) { mutableStateOf(0) }
+    var lastBoundary by remember(state.profile) { mutableStateOf(0L) }
+    var nextTry by remember(state.profile) { mutableStateOf(0L) }
+    LaunchedEffect(state.profile, lifecycle, canRead, catalog?.bridgeNowMs) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val snapshot = latest
+                now = snapshot?.now() ?: System.currentTimeMillis()
+                val times = snapshot?.accounts.orEmpty().flatMap { it.windows }.mapNotNull { it.resetsAt?.times(1000) }
+                val boundary = times.filter { it <= now }.maxOrNull() ?: 0L
+                if (lastBoundary != boundary) { attempted = 0; lastBoundary = boundary; nextTry = now }
+                if (canRead && boundary > 0 && attempted < 4 && now >= nextTry) {
+                    onDue()
+                    nextTry = now + listOf(30000L, 30000L, 60000L, 120000L)[attempted++]
+                }
+                val next = times.filter { it > now }.minOrNull() ?: (now + 60_000)
+                delay(minOf(next - now, 60_000L, if (nextTry > now) nextTry - now else 60_000L).coerceAtLeast(250))
+            }
+        }
+    }
+    LaunchedEffect(state.profile, lifecycle, online) {
+        if (online) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { onResumePanel?.invoke() }
+    }
+    val syncing = catalog?.accounts?.any { it.syncing } == true
+    LaunchedEffect(state.profile, syncing, canRead, lifecycle) {
+        if (syncing && canRead) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            for (wait in listOf(900L, 2000L, 4000L, 8000L, 10000L, 12000L, 15000L)) {
+                delay(wait)
+                onPoll()
             }
         }
     }
@@ -116,7 +154,7 @@ internal fun CockpitAccountDialog(
                 }
                 if (hasUnsentAttachments) Text("请先处理当前会话的发送或附件任务。")
                 if (state.message.isNotEmpty()) Text(state.message)
-                if (state.loading || state.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (state.loading || state.checking || syncing && online) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (state.pending != null) {
                     if (!state.checking && online) TextButton(onClick = onCheck) { Text("核对切换结果") }
                     if (state.canEndReview && online) TextButton(onClick = { endReview = true }) { Text("结束本次核对") }
@@ -130,29 +168,25 @@ internal fun CockpitAccountDialog(
                         items(rows, key = { it.id }) { account ->
                             val active = account.id == current
                             val enabled = allowed && account.available && !active
-                            ListItem(
-                                colors = ListItemDefaults.colors(containerColor = colors.surfaceBase),
-                                modifier = Modifier.clickable(enabled = enabled) { target = account },
-                                headlineContent = { Text(account.label, style = CodexTypography.listTitle) },
-                                supportingContent = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        if (account.workspace.isNotEmpty()) Text(account.workspace)
-                                        if (!account.available && !active && online && state.refreshError.isEmpty()) {
-                                            val reason = if (service.isNotEmpty() && account.reason == service)
-                                                "暂不可切换" else switchExplanation(account.reason)
-                                            Text(reason, color = colors.statusPending)
-                                        }
-                                        AccountQuota(account)
-                                    }
-                                },
-                                trailingContent = {
+                            Column(Modifier.fillMaxWidth().clickable(enabled = enabled) { target = account }
+                                .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(account.label, Modifier.weight(1f), style = CodexTypography.listTitle)
                                     when {
                                         active -> Text("使用中", color = colors.statusOnline, style = CodexTypography.tabLabel)
                                         enabled -> Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "选择账号", tint = colors.accentPrimary)
                                         else -> Icon(Icons.Rounded.Lock, "暂不可切换", tint = colors.textTertiary)
                                     }
-                                },
-                            )
+                                }
+                                if (account.workspace.isNotEmpty()) Text(account.workspace, style = CodexTypography.preview, color = colors.textSecondary)
+                                if (!account.available && !active && online && state.refreshError.isEmpty()) {
+                                    val reason = if (service.isNotEmpty() && account.reason == service)
+                                        "暂不可切换" else switchExplanation(account.reason)
+                                    Text(reason, color = colors.statusPending, style = CodexTypography.preview)
+                                }
+                                AccountQuota(account, maxOf(now, catalog?.now() ?: now), online)
+                            }
                             HorizontalDivider(color = colors.borderSubtle)
                         }
                     }
@@ -204,24 +238,63 @@ internal fun CockpitAccountDialog(
 }
 
 @Composable
-private fun AccountQuota(account: DesktopAccount) {
+private fun AccountQuota(account: DesktopAccount, now: Long, online: Boolean) {
     val context = LocalContext.current
-    if (account.usageAllowed == false) Text("当前额度已用尽", color = CodexTheme.colors.statusPending)
+    val colors = CodexTheme.colors
+    fun time(ms: Long): String {
+        val date = Date(ms)
+        return DateFormat.format("MM-dd", date).toString() + " " + DateFormat.getTimeFormat(context).format(date)
+    }
+    if (account.usageAllowed == false) Text("上次核实 · 普通用量不可用", color = colors.statusPending)
+    val sources = account.windows.distinctBy { Triple(it.source, it.readAtMs, it.sampledAtMs) }
+    @Composable fun source(window: local.codex.remote.QuotaWindow) {
+        val stamp = window.sampledAtMs ?: window.readAtMs ?: return
+        val label = when {
+            window.source == "codex" -> "Codex 读取"
+            window.sampledAtMs != null -> "Cockpit 采样"
+            else -> "缓存读取"
+        }
+        Text("$label · ${time(stamp)}", style = CodexTypography.preview, color = colors.textSecondary)
+    }
     for (window in account.windows) {
-        val percent = window.usedPercent ?: continue
-        val duration = window.windowMinutes?.let { if (it % 1440 == 0L) "${it / 1440} 天 · " else if (it % 60 == 0L) "${it / 60} 小时 · " else "$it 分钟 · " }.orEmpty()
-        val reset = window.resetsAt?.let {
-            val time = Date(it * 1_000)
-            " · ${DateFormat.getDateFormat(context).format(time)} ${DateFormat.getTimeFormat(context).format(time)} 重置"
-        }.orEmpty()
-        Text("${duration}剩余 ${100 - percent}%$reset")
+        val expired = window.expired(now)
+        val stale = !online || window.historical || account.quotaStatus == "stale"
+        val bucket = window.key.substringBefore('/').takeUnless { it == "codex" || it.isEmpty() }
+        val period = window.windowMinutes?.let {
+            when {
+                it % 1440 == 0L -> "${it / 1440} 天"
+                it % 60 == 0L -> "${it / 60} 小时"
+                else -> "$it 分钟"
+            }
+        } ?: "周期未知"
+        val value = when {
+            expired -> "已到重置时间，待核实"
+            window.usedPercent == null -> "剩余未知"
+            else -> (if (stale) "历史 · " else "") + "剩余 ${100 - window.usedPercent}%"
+        }
+        Text(listOfNotNull(bucket, period, value).joinToString(" · "),
+            style = CodexTypography.preview, color = if (expired) colors.statusPending else colors.textPrimary)
+        window.resetsAt?.let {
+            val minutes = ((it * 1000 - now + 59999) / 60000).coerceAtLeast(0)
+            val interval = when {
+                expired -> "原重置时间"
+                minutes >= 1440 -> "${minutes / 1440} 天 ${minutes % 1440 / 60} 小时后"
+                minutes >= 60 -> "${minutes / 60} 小时 ${minutes % 60} 分后"
+                else -> "$minutes 分钟后"
+            }
+            Text("$interval · ${time(it * 1000)}", style = CodexTypography.preview, color = colors.textSecondary)
+        }
+        if (sources.size > 1) source(window)
     }
+    sources.singleOrNull()?.let { source(it) }
     val detail = when {
-        account.quotaStatus == "stale" && account.windows.any { it.usedPercent != null } -> "上次同步额度"
-        account.windows.any { it.usedPercent != null } || account.usageAllowed == false -> ""
-        account.quotaStatus == "failed" -> "额度查询失败，可刷新重试"
-        account.quotaStatus == "unavailable" -> "此账号暂无可用额度数据"
-        else -> "额度待同步"
+        account.syncing && online -> "正在同步额度…"
+        account.issue == "limited" -> "查询受限，请稍后刷新"
+        account.issue == "timeout" -> "核实超时，请稍后刷新"
+        account.issue == "unsupported" -> "此账号不支持查询额度"
+        account.issue.isNotEmpty() || account.quotaStatus == "failed" -> "额度查询失败，可刷新重试"
+        account.windows.isEmpty() -> "暂无额度数据"
+        else -> ""
     }
-    if (detail.isNotEmpty()) Text(detail, Modifier.padding(top = 2.dp))
+    if (detail.isNotEmpty()) Text(detail, style = CodexTypography.preview, color = colors.textSecondary)
 }

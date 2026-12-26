@@ -47,6 +47,8 @@ internal class ResultMarks(encoded: String = "[]") {
         return true
     }
 
+    fun finished(thread: String, turn: String) = marks[thread]?.turn == turn
+
     fun unread(): Map<String, String> = marks.filterValues { it.unread }.mapValues { it.value.turn }
 
     fun encode(): String = JSONArray().apply {
@@ -62,6 +64,24 @@ internal class ResultInbox(private val settings: SharedPreferences) {
     private var profileId = ""
     private var storageKey = ""
     private var marks = ResultMarks()
+    private val tracking = linkedMapOf<String, String>()
+    fun tracked() = tracking.toMap()
+
+    fun track(thread: String, turn: String) {
+        if (storageKey.isEmpty() || thread.isBlank() || turn.isBlank() || tracking[thread] == turn || marks.finished(thread, turn)) return
+        tracking.remove(thread)
+        tracking[thread] = turn
+        while (tracking.size > 64) tracking.remove(tracking.keys.first())
+        save()
+    }
+
+    fun release(thread: String, turn: String): Boolean {
+        if (tracking[thread] != turn) return false
+        tracking.remove(thread)
+        save()
+        return true
+    }
+
     private val snapshots = MutableStateFlow(UnreadResults())
     val unread = snapshots.asStateFlow()
 
@@ -70,6 +90,11 @@ internal class ResultInbox(private val settings: SharedPreferences) {
         if (key == storageKey) return
         profileId = profile
         storageKey = key
+        tracking.clear()
+        if (key.isNotEmpty()) {
+            val data = runCatching { org.json.JSONObject(settings.getString("tracking/$key", "{}").orEmpty()) }.getOrNull()
+            data?.keys()?.asSequence()?.take(64)?.forEach { tracking[it] = data.optString(it) }
+        }
         marks = ResultMarks(if (key.isEmpty()) "[]" else settings.getString(key, "[]").orEmpty())
         publish()
     }
@@ -85,12 +110,15 @@ internal class ResultInbox(private val settings: SharedPreferences) {
     fun clear() {
         if (profileId.isEmpty()) return
         marks = ResultMarks()
-        settings.edit().remove(storageKey).apply()
+        tracking.clear()
+        settings.edit().remove(storageKey).remove("tracking/$storageKey").apply()
         publish()
     }
 
     private fun save() {
-        settings.edit().putString(storageKey, marks.encode()).apply()
+        if (storageKey.isEmpty()) return
+        settings.edit().putString(storageKey, marks.encode())
+            .putString("tracking/$storageKey", org.json.JSONObject(tracking.toMap()).toString()).apply()
         publish()
     }
 

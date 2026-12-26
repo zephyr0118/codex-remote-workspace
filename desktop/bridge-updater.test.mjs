@@ -136,3 +136,18 @@ test("verified updates refresh only an opted-in worker and preserve its CLI", (t
   for (const name of files) assert.equal(readFileSync(join(home, name), "utf8"), "new");
   assert.equal(readFileSync(join(home, "cockpit-cli.exe"), "utf8"), "keep");
 });
+
+test("incomplete archives cannot leave an installed controller paired to a new bridge", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "partial-"));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  for (const file of ["bridge.mjs","controller.mjs","protocol.mjs"]) writeFileSync(join(dir,file),"old");
+  const buf = Buffer.from("synthetic");
+  const result = await checkAndStageBridgeUpdate({
+    relayUrl:"wss://example.test", bridgeDir:dir,
+    fetchImpl:async()=>({ok:true,json:async()=>({windows:{version:"99.0.0",sha256:createHash("sha256").update(buf).digest("hex")}}),
+      arrayBuffer:async()=>buf}),
+    extractZip:async(_,out)=>{for(const file of ["bridge.mjs","protocol.mjs"]) writeFileSync(join(out,file),"new");},
+  });
+  assert.equal(result.status,"incomplete_package");
+  assert.equal(readFileSync(join(dir,"bridge.mjs"),"utf8"),"old");
+});

@@ -132,9 +132,74 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const activeThreads = new Set();
   const allowedThreads = new Set();
   const checkingThreads = new Map();
+  const heldEvents = new Map();
+  const deniedRequests = new WeakMap();
+  const reloadAfterIdentity = new Set();
+
+
+  // Only dispatch contents after the same owner has been authorized. A gap
+  // during identity verification is repaired from history, never by replaying
+  // the old owner's payloads under a new epoch.
+  function visibleEvent(threadId, publish, bytes = 0) {
+    if (!accountSwitch || !threadId) { publish(); return; }
+    if (accountChanging()) {
+      if (reloadAfterIdentity.size < 128) reloadAfterIdentity.add(threadId);
+      return;
+    }
+    if (allowedThreads.has(threadId) && !heldEvents.has(threadId)) { publish(); return; }
+    const queued = heldEvents.get(threadId);
+    if (queued) {
+      if (queued.actions.length < 64 && queued.bytes + bytes < 65536) {
+        queued.actions.push(publish);
+        queued.bytes += bytes;
+      } else queued.gap = true;
+      return;
+    }
+    if (!uuid.test(threadId) || heldEvents.size >= 32) return;
+    const batch = { actions: [publish], bytes, gap: false };
+    const owner = accountRevision;
+    void checkThreadAccess(threadId, rpc).then(() => {
+      if (owner !== accountRevision || closed || accountChanging()) return;
+      for (const action of batch.actions) action();
+      if (batch.gap) event("remote/reload", { threadId });
+      for (const req of pending.values()) if (!req.visible && req.params.threadId === threadId) {
+        heldEvents.delete(threadId);
+        exposeRequest(req);
+      }
+    }).catch(error => {
+      if (owner !== accountRevision || accountChanging() || error.code !== "ACCOUNT_THREAD_UNAVAILABLE") return;
+      for (const request of pending.values()) {
+        if (!request.visible && request.params.threadId === threadId) deniedRequests.set(request, owner);
+      }
+    }).finally(() => {
+      if (heldEvents.get(threadId) === batch) heldEvents.delete(threadId);
+    });
+    heldEvents.set(threadId, batch);
+  }
+
+  function recoverVisible() {
+    if (closed || accountChanging()) return;
+    for (const id of reloadAfterIdentity) visibleEvent(id, () => event("remote/reload", { threadId: id }));
+    reloadAfterIdentity.clear();
+    for (const item of pending.values()) if (!item.visible && deniedRequests.get(item) !== accountRevision) exposeRequest(item);
+  }
+
+  function visibleApprovals() {
+    return [...pending.values()].filter(item => item.visible).length;
+  }
+
+  function exposeRequest(request) {
+    visibleEvent(request.params.threadId, () => {
+      if (pending.get(request.requestId) !== request || request.visible) return;
+      request.visible = true;
+      event(request.method, { ...request.params, requestId: request.requestId });
+      if (!peerOnline) try { notifyWake("approval_needed", visibleApprovals()); } catch {}
+    });
+  }
+
   const accountSwitch = accountSwitchEnabled ? createAccountSwitch({
     rpc: (method, params, guard) => rpc(method, params, method, guard),
-    checkIdle, activity: () => ({ running: activeThreads.size, approvals: pending.size }), onOwnerChange: resetAccountViews,
+    checkIdle, activity: () => ({ running: activeThreads.size, approvals: visibleApprovals() }), onOwnerChange: resetAccountViews,
     directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
   }) : undefined;
   const sidebarHistory = new Map();
@@ -158,6 +223,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (accountReadBarrier === observed) {
         accountReadBarrier = undefined;
         needsOwnerVerification = !accountSwitch.verifiedScope;
+        recoverVisible();
       }
     });
   }
@@ -170,7 +236,8 @@ export function createController({ send, deliver, experimental = false, sidebarH
     for (const [key, started] of nativeMutations) {
       if (Date.now() - started > 30_000) nativeMutations.delete(key);
     }
-    return pending.size > 0 || (!allowRunning && activeThreads.size > 0) || nativeMutations.size > 0 ||
+    return [...pending.values()].some(req => req.visible || !allowRunning ||
+      deniedRequests.get(req) !== accountRevision) || (!allowRunning && activeThreads.size > 0) || nativeMutations.size > 0 ||
       remoteMutations.size > 0 || Boolean(projectSelection);
   }
 
@@ -220,14 +287,22 @@ export function createController({ send, deliver, experimental = false, sidebarH
     clearTimeout(deltaTimer);
     deltaTimer = undefined;
     queuedDelta = undefined;
-    pending.clear();
-    waiting.clear();
+    // Keep outstanding native requests only inside this app-server lifetime.
+    // Rotate capabilities before a newly authorised context can see them.
+    for (const request of [...pending.values()]) {
+      pending.delete(request.requestId);
+      request.visible = false;
+      request.requestId = randomUUID();
+      pending.set(request.requestId, request);
+    }
     settled.clear();
     operations.clear();
     threadWrites.clear();
     activeThreads.clear();
     allowedThreads.clear();
     checkingThreads.clear();
+    heldEvents.clear();
+    reloadAfterIdentity.clear();
     historyReads.clear();
     projectSelection?.abort();
     workspaceSession.abort();
@@ -329,6 +404,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function rpc(method, params, alias = method, guard) {
+    if (accountSwitch && (method === "thread/list" || method === "thread/search")) {
+      params = { ...params, currentAccountOnly: true };
+    }
     if (!readOnly.has(method) && !accountRpcMethods.has(method)) historyReads.clear();
     if (guard || !historyPageMethods.has(method)) return nativeRpc(method, params, alias, guard);
     const key = JSON.stringify([method, alias, params]);
@@ -410,7 +488,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (!request) return;
     waiting.delete(key);
     pending.delete(request.requestId);
-    event("serverRequest/resolved", { ...params, requestId: request.requestId, threadId: request.params.threadId });
+    if (request.visible) event("serverRequest/resolved", { ...params, requestId: request.requestId, threadId: request.params.threadId });
   }
 
   function desktopInput(frame) {
@@ -447,6 +525,9 @@ export function createController({ send, deliver, experimental = false, sidebarH
       return true;
     }
     if (!frame.method && definedId(frame.id)) nativeMutations.delete(rpcId(frame.id));
+    // An update lacks an unambiguous owner during a switch. Invalidate the
+    // native read instead of applying its payload to the new account.
+    if (frame.method === "account/rateLimits/updated") accountSwitch?.limitsChanged();
     if (["account/updated", "account/login/completed"].includes(frame.method)) {
       observeAccount();
     }
@@ -459,8 +540,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (pending.size >= 64) return false;
       pending.set(request.requestId, request);
       waiting.set(key, request);
-      event(frame.method, { ...params, requestId: request.requestId });
-      if (!peerOnline) try { notifyWake("approval_needed", pending.size); } catch {}
+      exposeRequest(request);
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
       if (frame.method === "thread/settings/updated") rememberPermissions(frame.params.threadId, frame.params.threadSettings);
@@ -479,12 +559,16 @@ export function createController({ send, deliver, experimental = false, sidebarH
         for (const request of waiting.values()) {
           if (request.params.threadId === threadId && request.params.turnId === turn?.id) resolveRequest(request.nativeId);
         }
-        if (!peerOnline) {
-          const failed = turn?.status === "failed" || turn?.status === "systemError";
+      }
+      const thread = frame.params.threadId ?? frame.params.thread?.id;
+      visibleEvent(thread, () => {
+        if (!peerOnline && frame.method === "turn/completed") {
+          const status = frame.params.turn?.status;
+          const failed = status === "failed" || status === "systemError";
           try { notifyWake(failed ? "turn_failed" : "turn_completed", 1); } catch {}
         }
-      }
-      if (!accountChanging()) event(frame.method, frame.params);
+        event(frame.method, frame.params);
+      }, heldEvents.has(thread) ? encodeSize(frame.params) : 0);
       if (sidebarEvents.has(frame.method)) invalidateSidebar(frame.method === "project/changed" || frame.method === "thread/section/changed");
     }
     return false;
@@ -492,7 +576,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   async function answer(params) {
     const request = pending.get(params.requestId);
-    if (!request) throw new Error("这项请求已处理或不再有效");
+    if (!request?.visible) throw new Error("这项请求已处理或不再有效");
     const requiresAnswer = request.method.endsWith("requestUserInput");
     let value;
     if (requiresAnswer) {
@@ -557,12 +641,13 @@ export function createController({ send, deliver, experimental = false, sidebarH
   async function checkThreadAccess(threadId, scopedRpc) {
     if (!accountSwitch || allowedThreads.has(threadId)) return;
     if (!uuid.test(threadId)) throw operationError("无法识别此会话", "INVALID_PARAMS");
+    const owner = accountRevision;
     let check = checkingThreads.get(threadId);
     if (!check) {
       check = Promise.all([false, true].map((archived) => scopedRpc("thread/list", {
-        includedThreadIds: [threadId], currentAccountOnly: false, archived, limit: 1,
+        includedThreadIds: [threadId], currentAccountOnly: true, archived, limit: 1,
       }))).then((pages) => {
-        if (!pages.some((page) => page?.data?.some((thread) => thread.id === threadId && isDesktopConversation(thread)))) {
+        if (closed || owner !== accountRevision || accountChanging() || !pages.some((page) => page?.data?.some((thread) => thread.id === threadId && isDesktopConversation(thread)))) {
           throw operationError("桌面目录中找不到此会话，请刷新后重试", "ACCOUNT_THREAD_UNAVAILABLE");
         }
         if (allowedThreads.size >= 10_000) allowedThreads.clear();
@@ -628,6 +713,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === "remote/status") {
       const accountScope = await accountSwitch?.scope();
       if (accountSwitch?.verifiedScope && !accountReadBarrier) needsOwnerVerification = false;
+      recoverVisible();
       return {
       ...(accountScope ? { accountScope } : {}),
       protocol: 1, epoch, connected: true, accountChanged: accountRevision > 0,
@@ -657,7 +743,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     }
     if (method === "remote/sidebar/get") return sidebar(params);
     if (method === "remote/pending/list") {
-      return { data: [...pending.values()].map(({ nativeId, ...item }) => item) };
+      return { data: [...pending.values()].filter(item => item.visible).map(({ nativeId, visible, ...item }) => item) };
     }
     if (method === "remote/pending/respond") return answer(params);
     if (method === projectCreate) return requestProjectSelection(params, id);
@@ -695,14 +781,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
       if (waitingLocalReads.has(id)) return;
       if (waitingLocalReads.size >= 24) { reject("ACCOUNT_BUSY", "电脑端正在核对账号"); return; }
       waitingLocalReads.add(id);
-      const operation = method === "remote/account/list" ? () => accountSwitch.list()
+      const operation = method === "remote/account/list" ? () => accountSwitch.list(params)
         : method === "remote/account/switch" ? () => accountSwitch.start(params) : () => accountSwitch.status(params);
       Promise.resolve().then(operation).then((result) => {
         reply({ type: "result", id, ok: true, result });
       }, (error) => {
         const code = accountFaults.has(error?.code) ? error.code : "REQUEST_FAILED";
         reject(code, accountFaults.has(error?.code) ? error.message : "无法读取电脑上的账号状态，请刷新重试");
-      }).finally(() => { waitingLocalReads.delete(id); });
+      }).finally(() => { waitingLocalReads.delete(id); recoverVisible(); });
       return;
     }
     const mutate = !readOnly.has(method);

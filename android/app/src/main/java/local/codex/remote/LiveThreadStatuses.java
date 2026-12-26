@@ -31,7 +31,9 @@ final class LiveThreadStatuses {
                 boolean started = method.equals("turn/started");
                 if (!started && previous != null && Timeline.isRunningStatus(previous.status()) &&
                     !turn.isEmpty() && !previousTurn.isEmpty() && !turn.equals(previousTurn)) return false;
-                status = started ? "inProgress" : Json.first(Json.string(nativeTurn, "status"), "completed");
+                if (ended && !turn.isEmpty() && turn.equals(previousTurn)) return false;
+                status = started ? "inProgress" : Json.string(nativeTurn, "status");
+                if (!started && (turn.isEmpty() || !Timeline.terminal(status))) return false;
                 ended = !started;
             }
             case "thread/status/changed" -> {
@@ -39,7 +41,13 @@ final class LiveThreadStatuses {
                 attention = ThreadAttention.from(params.optJSONObject("status"));
                 turn = previousTurn;
             }
-            case "thread/closed", "thread/archived", "thread/deleted" -> {
+            case "thread/closed" -> {
+                // The subscription ended. A desktop writer can still publish this turn.
+                if (ended) return false;
+                status = "unverified";
+                turn = previousTurn;
+            }
+            case "thread/archived", "thread/deleted" -> {
                 status = "idle";
                 turn = previousTurn;
                 ended = true;
