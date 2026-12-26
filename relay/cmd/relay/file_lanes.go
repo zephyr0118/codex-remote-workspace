@@ -55,6 +55,15 @@ func (h *relay) serveLane(s *socket) {
 		h.mu.Unlock()
 	}()
 	s.conn.SetReadLimit(maxFileEnvelope)
+	// A phone only reads data. Its WebSocket pings, not application writes,
+	// must keep a long download alive beyond the normal idle deadline.
+	replyPing := s.conn.PingHandler()
+	s.conn.SetPingHandler(func(data string) error {
+		if err := s.conn.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
+			return err
+		}
+		return replyPing(data)
+	})
 	if s.write([]byte(`{"type":"fileReady"}`)) != nil {
 		return
 	}
@@ -123,6 +132,7 @@ func (h *relay) forwardFile(parent *socket, b []byte) {
 	var compat []byte
 	for p := range h.phones {
 		if p.queueFile(b) {
+			parent.forwarded.Add(1)
 			continue
 		}
 		if compat == nil {
@@ -130,6 +140,8 @@ func (h *relay) forwardFile(parent *socket, b []byte) {
 			compat = append(compat, '"', '}')
 		}
 		// File reads alone can be repeated. Never disconnect chat on lane overflow.
-		p.enqueue(compat)
+		if p.enqueue(compat) {
+			parent.forwarded.Add(1)
+		}
 	}
 }

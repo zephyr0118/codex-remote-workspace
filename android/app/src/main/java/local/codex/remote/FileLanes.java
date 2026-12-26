@@ -1,6 +1,7 @@
 package local.codex.remote;
 
 import android.os.Handler;
+import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.function.Consumer;
 import okhttp3.OkHttpClient;
@@ -22,6 +23,7 @@ final class FileLanes {
     private final ArrayList<Runnable> waiting = new ArrayList<>();
     private final Runnable flush = this::flush;
     private int confirmed;
+    private long lastProgress;
     private boolean warming;
     private final Runnable stop = this::close;
     private String transfer = "";
@@ -39,6 +41,7 @@ final class FileLanes {
 
     void start(String id) {
         transfer = id;
+        lastProgress = SystemClock.uptimeMillis();
         keepAlive();
         if (lanes.isEmpty()) {
             warming = true;
@@ -90,6 +93,25 @@ final class FileLanes {
         if (id.isEmpty() || !transfer.equals(id) || lanes.isEmpty()) return false;
         keepAlive();
         return true;
+    }
+
+    void received(String id) {
+        if (transfer.equals(id)) lastProgress = SystemClock.uptimeMillis();
+    }
+
+    // Keep the first slow window from triggering a second wave of reads.
+    // Never postpone the fallback indefinitely if one lane is a straggler.
+    void rescue(Object owner, Runnable retry) {
+        long start = SystemClock.uptimeMillis();
+        Runnable check = new Runnable() {
+            @Override public void run() {
+                long now = SystemClock.uptimeMillis();
+                long due = Math.min(start + 18000, lastProgress + 3500);
+                if (due > now) main.postAtTime(this, owner, due);
+                else retry.run();
+            }
+        };
+        main.postAtTime(check, owner, start + 8000);
     }
 
     void close() {

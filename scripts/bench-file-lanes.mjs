@@ -82,6 +82,7 @@ try {
     console.error(JSON.stringify({counts,dropped,requests}));
   }else{
     const pending=new Map();
+    let progress=0;
     const finish=(id,result)=>pending.get(id)?.(result);
     function decode(data) {
       const b=Buffer.from(data);
@@ -91,6 +92,7 @@ try {
       assert.deepEqual([...body.subarray(0,3)],[0,70,49]);
       const end=5+body.readUInt16BE(3);
       const meta=JSON.parse(body.subarray(5,end));
+      progress=performance.now();
       finish(meta.request,{...meta,block:body.subarray(end)});
     }
     const url="ws://"+host+":"+proxyPort+"/v1/phone";
@@ -120,8 +122,14 @@ try {
       const base={id,method,params,acceptFile:"raw-v1"};
       return new Promise((resolve,reject)=>{
         const alarm=setTimeout(()=>reject(Error(method+" timeout")),45000);
-        const rescue=parallel && method==="remote/file/chunk" ?
-          setTimeout(()=>main.send(seal(key,base)),8000):null;
+        const start=performance.now();
+        let rescue;
+        function check(){
+          const due=Math.min(start+18000,progress+3500)-performance.now();
+          if(due>0) rescue=setTimeout(check,Math.ceil(due));
+          else main.send(seal(key,base));
+        }
+        if(parallel && method==="remote/file/chunk")rescue=setTimeout(check,8000);
         pending.set(id,result=>{clearTimeout(alarm);clearTimeout(rescue);pending.delete(id);resolve(result);});
         main.send(seal(key,parallel?{...base,acceptLanes:1}:base));
       });

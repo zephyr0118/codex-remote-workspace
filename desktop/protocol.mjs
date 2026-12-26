@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
+import http from "node:http";
 import { isIPv4 } from "node:net";
 import { gzipSync, gunzipSync } from "node:zlib";
 
@@ -120,9 +121,36 @@ export function serviceUrl(value) {
   return url;
 }
 
+// Only honor a user-configured, credential-free loopback HTTPS proxy. Keep
+// local endpoints direct. Scope Node's dispatcher to synchronous construction
+// of this one socket; it is restored before any asynchronous work can run.
+export function loopbackProxy(endpoint, env = process.env) {
+  const url = new URL(endpoint);
+  if (url.protocol !== "wss:" || loopback.has(url.hostname) || privateIpv4(url.hostname) ||
+      url.hostname.endsWith(".local") || url.hostname.startsWith("127.") || url.hostname.startsWith("169.254.") ||
+      url.hostname.includes(":") ||
+      env.CODEX_REMOTE_DIRECT === "1" || env.NODE_USE_ENV_PROXY === "1") return null;
+  const proxy = env.https_proxy || env.HTTPS_PROXY || "";
+  if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}\/?$/iu.test(proxy)) return null;
+  try { return new URL(proxy).href; } catch { return null; }
+}
+
+export function relaySocket(endpoint, useProxy = true) {
+  const proxy = useProxy && loopbackProxy(endpoint);
+  let reset;
+  if (proxy && typeof http.setGlobalProxyFromEnv === "function") {
+    const skip = process.env.no_proxy || process.env.NO_PROXY || "";
+    try {
+      reset = http.setGlobalProxyFromEnv({ https_proxy: proxy, HTTPS_PROXY: proxy, no_proxy: skip, NO_PROXY: skip });
+    } catch { /* Older Node versions retain their normal transport. */ }
+  }
+  try { return new WebSocket(endpoint); }
+  finally { reset?.(); }
+}
+
 // Child sockets carry only encrypted successful file replies. A fresh primary
 // owns a fresh ticket. Never put credentials in query strings or replay queues.
-export function fileLanes(endpoint, token, ticket) {
+export function fileLanes(endpoint, token, ticket, useProxy) {
   const lanes = [];
   let idle, warm, cursor = 0, lastAttempt = 0;
   const waiting = [];
@@ -159,7 +187,7 @@ export function fileLanes(endpoint, token, ticket) {
     lastAttempt = Date.now();
     while (lanes.length < 4) {
       let ws;
-      try { ws = new WebSocket(endpoint); } catch { return; }
+      try { ws = relaySocket(endpoint, useProxy); } catch { return; }
       const lane = { ws, ready: false };
       lanes.push(lane);
       lane.timeout = setTimeout(() => ws.close(), 6000).unref();
@@ -202,6 +230,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   let stopped = false;
   let delay = 250;
   let attempts = 0;
+  let proxyBackoff = 0;
   let phase = "connecting";
   let code;
   let lastHeartbeat = 0;
@@ -264,6 +293,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   function retire(attempt, code, reason, observedCode = code) {
     if (active !== attempt) return;
     active = undefined;
+    if (!stopped && !attempt.ready && attempt.useProxy) proxyBackoff = Date.now() + 5 * 60_000;
     clearTimeout(attempt.handshake);
     clearInterval(attempt.watchdog);
     attempt.files?.close();
@@ -308,7 +338,8 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     try {
       const primary = new URL(endpoint);
       if (!lan) primary.searchParams.set("files", "1");
-      socket = new WebSocket(primary);
+      attempt.useProxy = Date.now() >= proxyBackoff && Boolean(loopbackProxy(primary));
+      socket = relaySocket(primary, attempt.useProxy);
     }
     catch { retire(attempt, 4000, "Relay connection failed"); return; }
     attempt.socket = socket;
@@ -328,7 +359,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
           } else if (attempt.authenticated && frame.type === "ready") {
             attempt.ready = true;
             if (!lan && typeof frame.fileTicket === "string" && /^[a-f0-9]{64}$/u.test(frame.fileTicket)) {
-              attempt.files = fileLanes(endpoint, config.token, frame.fileTicket);
+              attempt.files = fileLanes(endpoint, config.token, frame.fileTicket, attempt.useProxy);
             }
             attempt.heartbeat = frame.heartbeat === true;
             attempt.received = attempt.lastCheck = attempt.lastPing = Date.now();

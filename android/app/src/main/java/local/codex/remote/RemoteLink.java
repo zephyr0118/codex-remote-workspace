@@ -518,6 +518,9 @@ public final class RemoteLink {
                     item.callback.done(null, "文件请求不匹配。", "INVALID_RESULT");
                     return;
                 }
+                if ("remote/file/chunk".equals(item.method) && fileLanes != null) {
+                    fileLanes.received(value.optString("id"));
+                }
                 if ("remote/file/open".equals(item.method) && !fileTicket.isEmpty()
                     && value.optInt("fileLanes") == 1 && value.optLong("size") >= 2 * 1024 * 1024) {
                     if (fileLanes == null) fileLanes = new FileLanes(main, socketClient(activeTarget), activeTarget,
@@ -690,9 +693,9 @@ public final class RemoteLink {
                     "epoch", plain.optString("epoch", ""), "acceptFile", "raw-v1"), key, false) : null;
                 Runnable send = () -> {
                     if (pending.get(id) != operation || operation.cancelled.get() || target != socket) return;
-                    if (rescue != null) main.postAtTime(() -> {
+                    if (rescue != null && fileLanes != null) fileLanes.rescue(operation, () -> {
                         if (pending.get(id) == operation && !operation.cancelled.get() && target == socket) target.send(rescue);
-                    }, operation, SystemClock.uptimeMillis() + 8000);
+                    });
                     if (!target.send(encrypted)) {
                         failUnsent(id, operation, "消息未能发送。");
                     } else if (BuildConfig.DEBUG) {
@@ -714,6 +717,7 @@ public final class RemoteLink {
             operation.cancelled.set(true);
             main.post(() -> {
                 if (!pending.remove(id, operation)) return;
+                main.removeCallbacksAndMessages(operation);
                 main.removeCallbacks(expiry);
             });
         };
@@ -781,6 +785,7 @@ public final class RemoteLink {
         for (Pending item : unsettled) {
             item.cancelled.set(true);
             main.removeCallbacks(item.expiry);
+            main.removeCallbacksAndMessages(item);
             item.callback.done(null, error, "CONNECTION_LOST");
         }
     }
