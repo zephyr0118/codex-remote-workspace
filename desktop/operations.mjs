@@ -36,7 +36,7 @@ export const attachmentUploadLimits = Object.freeze({
   uploadMaxBytes: 32 * 1024 * 1024,
   uploadMaxTotalBytes: 64 * 1024 * 1024,
   uploadChunkBytes: 256 * 1024,
-  uploadWindow: 4,
+  uploadWindow: 8,
 });
 export const attachmentUploadMethods = [
   "remote/attachment/start", "remote/attachment/chunk", "remote/attachment/status", "remote/attachment/cancel",
@@ -178,6 +178,7 @@ export function createAttachmentUploads() {
 
   async function discard(stage) {
     stage.discarded = true;
+    for (const release of stage.gaps?.values() ?? []) release();
     if (stage.operation) return;
     stage.operation = "cleanup";
     try {
@@ -211,13 +212,15 @@ export function createAttachmentUploads() {
     return stage;
   }
 
-  async function start(raw, rpc) {
+  async function start(raw, rpc, duplex = false) {
     const { threadId, bytes: size, uploadId = randomUUID() } = select(raw, {
       threadId: id,
       bytes: (value) => Number.isInteger(value) && value > 0 && value <= attachmentUploadLimits.uploadMaxBytes,
       uploadId: id,
     }, ["threadId", "bytes"]);
     const { originalName } = documentName(raw.name);
+    const lanes = duplex && size >= 512 * 1024 ? (size >= 6 * 1024 * 1024 ? 8 : 4) : 0;
+    const receipt = stage => stage.lanes ? { uploadId, uploadLanes: stage.lanes } : { uploadId };
     const previous = stages.get(uploadId);
     if (previous) {
       active(previous);
@@ -226,12 +229,12 @@ export function createAttachmentUploads() {
       }
       if (previous.operation === "start") throw new Error("电脑正在准备附件上传，请稍后重试");
       previous.touched = Date.now();
-      return { uploadId };
+      return receipt(previous);
     }
     if (closed || stages.size >= uploadSlots || reserved + size > attachmentUploadLimits.uploadMaxTotalBytes) {
       throw new Error("待发送的附件过多，请先发送或移除已选附件");
     }
-    const stage = { uploadId, threadId, originalName, size, received: 0, operation: "start" };
+    const stage = { uploadId, threadId, originalName, size, lanes, gaps: new Map(), received: 0, operation: "start" };
     stages.set(uploadId, stage);
     reserved += size;
     timer ??= setInterval(() => {
@@ -253,16 +256,38 @@ export function createAttachmentUploads() {
       stage.fileInfo = await stage.file.stat({ bigint: true });
       active(stage);
       lastTransferProgress = Date.now();
-      return { uploadId };
+      return receipt(stage);
     } catch (error) {
       stage.discarded = true;
       throw error;
     } finally { await finish(stage); }
   }
 
-  // WebSocket frames arrive in order. Serialize disk commits, not round trips.
+  // Hold a bounded number of out-of-order blocks off the disk queue. Never
+  // advance the acknowledged prefix across a gap, even on a duplicate retry.
+  async function waitForPrefix(stage, offset) {
+    if (!Number.isSafeInteger(offset) || offset >= stage.size ||
+        offset - stage.received >= attachmentUploadLimits.uploadWindow * attachmentUploadLimits.uploadChunkBytes ||
+        stage.gaps.size >= attachmentUploadLimits.uploadWindow - 1 || stage.gaps.has(offset)) {
+      throw new Error("附件分块的位置无效");
+    }
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        stage.gaps.delete(offset);
+        reject(new Error("上一分块仍在处理，请稍后重试"));
+      }, 24000).unref();
+      stage.gaps.set(offset, () => {
+        stage.gaps.delete(offset);
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+    active(stage);
+  }
+
   async function chunk(raw) {
     const stage = get(raw.uploadId);
+    if (stage.lanes && raw.offset > stage.received) await waitForPrefix(stage, raw.offset);
     if ((stage.queued ?? 0) >= attachmentUploadLimits.uploadWindow) throw new Error("上一分块仍在处理，请稍后重试");
     stage.queued = (stage.queued ?? 0) + 1;
     const write = (stage.tail ?? Promise.resolve()).then(() => {
@@ -291,10 +316,11 @@ export function createAttachmentUploads() {
       } else {
         await writeBytes(stage.file, data, offset);
         stage.received += data.length;
+        for (const [position, release] of stage.gaps) if (position <= stage.received) release();
       }
       active(stage);
       lastTransferProgress = Date.now();
-      return { received: stage.received };
+      return { received: stage.lanes ? offset + data.length : stage.received };
     } finally { await finish(stage); }
   }
 
@@ -323,7 +349,7 @@ export function createAttachmentUploads() {
         continue;
       }
       const stage = get(document.uploadId);
-      if (stage.operation || stage.queued || stage.received !== stage.size) throw new Error("附件尚未上传完成");
+      if (stage.operation || stage.queued || stage.gaps.size || stage.received !== stage.size) throw new Error("附件尚未上传完成");
       if (stage.threadId !== threadId || stage.originalName !== document.originalName ||
           relative(stage.root.path, workspace.path) || !sameEntry(stage.root.info, workspace.info) ||
           ids.has(stage.uploadId)) throw new Error("上传附件与此会话、目录或文件名不匹配");

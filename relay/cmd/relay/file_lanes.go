@@ -30,7 +30,11 @@ func (h *relay) attachLane(s *socket) *socket {
 	if parent == nil || parent.fileTicket != s.laneTicket {
 		return nil
 	}
+	s.duplex = parent.duplex
 	for i, child := range parent.lanes {
+		if i >= 4 && !parent.duplex {
+			break
+		}
 		if child == nil {
 			parent.lanes[i] = s
 			return parent
@@ -55,7 +59,7 @@ func (h *relay) serveLane(s *socket) {
 		h.mu.Unlock()
 	}()
 	s.conn.SetReadLimit(maxFileEnvelope)
-	// A phone only reads data. Its WebSocket pings, not application writes,
+	// For a receive-only socket, WebSocket pings rather than application writes
 	// must keep a long download alive beyond the normal idle deadline.
 	replyPing := s.conn.PingHandler()
 	s.conn.SetPingHandler(func(data string) error {
@@ -70,12 +74,18 @@ func (h *relay) serveLane(s *socket) {
 	// One writer per lane. A slow lane cannot stall presence, chat or another lane.
 	go func() {
 		defer s.close(websocket.CloseGoingAway, "file lane closed")
+		ping := time.NewTicker(pingInterval)
+		defer ping.Stop()
 		for {
 			select {
 			case <-s.done:
 				return
 			case <-parent.done:
 				return
+			case <-ping.C:
+				if s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)) != nil {
+					return
+				}
 			case b := <-s.out:
 				_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				if s.conn.WriteMessage(websocket.BinaryMessage, b) != nil {
@@ -93,11 +103,15 @@ func (h *relay) serveLane(s *socket) {
 		if err != nil {
 			return
 		}
-		if s.role != desktop || typ != websocket.BinaryMessage || len(b) < 29 || len(b) > maxFileEnvelope {
+		if (s.role == phone && (!s.duplex || len(b) > 262144+512+5+28)) || typ != websocket.BinaryMessage || len(b) < 29 || len(b) > maxFileEnvelope {
 			s.close(websocket.ClosePolicyViolation, "invalid file frame")
 			return
 		}
-		h.forwardFile(parent, b)
+		if s.role == phone {
+			h.forwardUpload(parent, b)
+		} else {
+			h.forwardFile(parent, b)
+		}
 	}
 }
 
@@ -143,5 +157,18 @@ func (h *relay) forwardFile(parent *socket, b []byte) {
 		if p.enqueue(compat) {
 			parent.forwarded.Add(1)
 		}
+	}
+}
+
+// Uploads never enter the generic command stream via a child socket.
+// If the receiving desktop has not warmed up, only the sender can retry.
+func (h *relay) forwardUpload(parent *socket, b []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, live := h.phones[parent]; !live || h.closing || h.desktopConn == nil || !h.desktopConn.duplex {
+		return
+	}
+	if h.desktopConn.queueFile(b) {
+		parent.forwarded.Add(1)
 	}
 }

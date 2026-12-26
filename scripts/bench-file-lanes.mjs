@@ -13,7 +13,7 @@ import {connectRelay,seal,unseal} from "../desktop/protocol.mjs";
 import {createController} from "../desktop/controller.mjs";
 
 const [exe,rate="320",size="8",runs="1",mode="normal"]=process.argv.slice(2);
-assert.ok(["normal","drop","shared","android","android-drop","android-shared"].includes(mode));
+assert.ok(["normal","drop","shared","android","android-drop","android-shared","android-uploss"].includes(mode));
 assert.ok(["3","8","26","48"].includes(size));
 assert.match(rate,/^\d{1,6}$/);
 assert.match(runs,/^[1-9]\d?$/);
@@ -30,7 +30,8 @@ writeFileSync(join(cwd,sample),bytes);
 const child=spawn(exe,[],{stdio:"ignore",windowsHide:true,env:{SystemRoot:process.env.SystemRoot,
   RELAY_LISTEN:addr,RELAY_DESKTOP_TOKEN:token,RELAY_PHONE_TOKEN:phone}});
 let dropped=0,shared=0,primary,controller,requests=0;
-const peers=[],counts=[],tcp=new Set();
+const peers=[],counts=[],sent=[],tcp=new Set();
+let sharedUp=0,uploads=0;
 const proxy=createServer(socket=>{
   const upstream=connect(port,host);
   for (const s of [socket,upstream]) {
@@ -38,8 +39,21 @@ const proxy=createServer(socket=>{
     s.on("error",()=>s.destroy());
     s.on("close",()=>{tcp.delete(s);upstream.destroy();socket.destroy();});
   }
-  socket.pipe(upstream);
   const index=counts.length;
+  sent.push(0);
+  let nextUp=0;
+  socket.on("data",b=>{
+    sent[index]+=b.length;
+    if(mode==="android-uploss" && !dropped && index>=1 && sent[index]>16384){
+      dropped++;socket.destroy();return;
+    }
+    if(!+rate){upstream.write(b);return;}
+    socket.pause();
+    const now=performance.now();
+    nextUp=Math.max(now,mode.includes("shared")?sharedUp:nextUp)+b.length*1000/(1024*rate);
+    if(mode.includes("shared"))sharedUp=nextUp;
+    setTimeout(()=>{if(!upstream.destroyed){upstream.write(b);socket.resume();}},nextUp-now);
+  });
   counts.push(0);
   let next=0;
   upstream.on("data",b=>{
@@ -68,6 +82,13 @@ try {
   },deliver:(msg,opts)=>primary.deliver(msg,opts)});
   primary=connectRelay({relayUrl:"ws://"+addr,key:key.toString("base64"),token},cmd=>{
     if(cmd.method==="remote/file/chunk")requests++;
+    if(cmd.method==="remote/attachment/chunk"){
+      const b=Buffer.from(cmd.params.data,"base64");
+      if(!b.equals(bytes.subarray(cmd.params.offset,cmd.params.offset+b.length))){
+        console.error("upload content mismatch");process.exitCode=1;return;
+      }
+      uploads++;
+    }
     controller.receive(cmd);
   },online=>controller.peerChanged(online),e=>{if(e.phase==="ready")ready.resolve();});
   await Promise.race([ready.promise,wait(8000,undefined,{ref:false}).then(()=>{throw Error("bridge offline")})]);
@@ -79,7 +100,7 @@ try {
       size:String(bytes.length),sample}));
     await once(process.stdin,"data");
     process.stdin.pause();
-    console.error(JSON.stringify({counts,dropped,requests}));
+    console.error(JSON.stringify({counts,dropped,requests,sent,uploads}));
   }else{
     const pending=new Map();
     let progress=0;

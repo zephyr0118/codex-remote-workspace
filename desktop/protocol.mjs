@@ -63,7 +63,7 @@ function encryptEnvelope(key, plain) {
 // Reconstruct only the upload operation. The client cannot inject a method,
 // destination path or a different set of parameters in a compact header.
 function unpackUpload(plain) {
-  if (plain.length < 7 || plain[1] !== 85 || plain[2] !== 49) throw new Error("Invalid block prefix");
+  if (plain.length < 7 || plain[0] !== 0 || plain[1] !== 85 || plain[2] !== 49) throw new Error("Invalid block prefix");
   const length = plain.readUInt16BE(3), start = 5 + length;
   if (length > 512 || start >= plain.length || plain.length - start > 262144) throw new Error("Invalid upload size");
   const { id, uploadId, epoch, offset } = JSON.parse(plain.toString("utf8", 5, start));
@@ -79,13 +79,22 @@ export function unseal(key, sealed) {
   const maximum = Math.ceil((plainLimit + 28) / 3) * 4;
   // Per-character validation avoids regex recursion on large attachments.
   if (typeof sealed !== "string" || sealed.length < 40 || sealed.length > maximum || /[^A-Za-z0-9+/=]/u.test(sealed)) throw new Error("加密数据格式无效");
-  const frame = Buffer.from(sealed, "base64");
+  return openEnvelope(key, Buffer.from(sealed, "base64"));
+}
+
+export function openUpload(key, frame) {
+  if (!Buffer.isBuffer(frame) || frame.length > 262144 + 545) throw new Error("Invalid upload envelope");
+  return openEnvelope(key, frame, true);
+}
+
+function openEnvelope(key, frame, uploadOnly = false) {
   if (frame.length < 28) throw new Error("加密数据格式无效");
   const cipher = createDecipheriv("aes-256-gcm", key, frame.subarray(0, 12));
   cipher.setAuthTag(frame.subarray(-16));
   const plain = Buffer.concat([cipher.update(frame.subarray(12, -16)), cipher.final()]);
   if (plain.length > plainLimit) throw new Error("加密内容过大");
   if (plain[0] === 0) return unpackUpload(plain);
+  if (uploadOnly) throw new Error("Only compact upload blocks are allowed");
   const frameData = JSON.parse(plain.toString("utf8"));
   if (typeof frameData?.gzip !== "string") return frameData;
   const decoded = gunzipSync(Buffer.from(frameData.gzip, "base64"), { maxOutputLength: plainLimit });
@@ -148,11 +157,11 @@ export function relaySocket(endpoint, useProxy = true) {
   finally { reset?.(); }
 }
 
-// Child sockets carry only encrypted successful file replies. A fresh primary
+// Child sockets carry only authenticated file blocks. A fresh primary
 // owns a fresh ticket. Never put credentials in query strings or replay queues.
-export function fileLanes(endpoint, token, ticket, useProxy) {
+export function fileLanes(endpoint, token, ticket, useProxy, receiveUpload) {
   const lanes = [];
-  let idle, warm, cursor = 0, lastAttempt = 0;
+  let idle, warm, cursor = 0, lastAttempt = 0, width = 4;
   const waiting = [];
   function close() {
     clearTimeout(idle);
@@ -180,14 +189,20 @@ export function fileLanes(endpoint, token, ticket, useProxy) {
     clearTimeout(warm);
     for (const { block, fallback } of waiting.splice(0)) if (!dispatch(block)) fallback();
   }
-  function prepare() {
+  function touch() {
     clearTimeout(idle);
     idle = setTimeout(close, 20000).unref();
-    if (lanes.length >= 4 || Date.now() - lastAttempt < 4000) return;
+  }
+  function prepare(requested = width) {
+    touch();
+    const next = receiveUpload && requested === 8 ? 8 : 4;
+    if (lanes.length >= next || (next <= width && Date.now() - lastAttempt < 4000)) return;
+    width = next;
     lastAttempt = Date.now();
-    while (lanes.length < 4) {
+    while (lanes.length < width) {
       let ws;
       try { ws = relaySocket(endpoint, useProxy); } catch { return; }
+      ws.binaryType = "arraybuffer";
       const lane = { ws, ready: false };
       lanes.push(lane);
       lane.timeout = setTimeout(() => ws.close(), 6000).unref();
@@ -195,6 +210,10 @@ export function fileLanes(endpoint, token, ticket, useProxy) {
         if (lanes.includes(lane)) ws.send(JSON.stringify({ lane: ticket, credential: token }));
       };
       ws.onmessage = ({data}) => {
+        if (lane.ready && receiveUpload && data instanceof ArrayBuffer && lanes.includes(lane)) {
+          try { receiveUpload(Buffer.from(data)); touch(); } catch { ws.close(); }
+          return;
+        }
         if (data !== '{"type":"fileReady"}' || !lanes.includes(lane)) { ws.close(); return; }
         clearTimeout(lane.timeout);
         lane.ready = true;
@@ -337,7 +356,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     let socket;
     try {
       const primary = new URL(endpoint);
-      if (!lan) primary.searchParams.set("files", "1");
+      if (!lan) primary.search = "?files=1&duplex=1";
       attempt.useProxy = Date.now() >= proxyBackoff && Boolean(loopbackProxy(primary));
       socket = relaySocket(primary, attempt.useProxy);
     }
@@ -359,7 +378,11 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
           } else if (attempt.authenticated && frame.type === "ready") {
             attempt.ready = true;
             if (!lan && typeof frame.fileTicket === "string" && /^[a-f0-9]{64}$/u.test(frame.fileTicket)) {
-              attempt.files = fileLanes(endpoint, config.token, frame.fileTicket, attempt.useProxy);
+              attempt.duplex = frame.duplex === 8;
+              attempt.files = fileLanes(endpoint, config.token, frame.fileTicket, attempt.useProxy,
+                attempt.duplex ? bytes => {
+                  if (active === attempt && attempt.peer) receive(openUpload(key, bytes));
+                } : undefined);
             }
             attempt.heartbeat = frame.heartbeat === true;
             attempt.received = attempt.lastCheck = attempt.lastPing = Date.now();
@@ -378,7 +401,14 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
           if (attempt.peer) flushOutbound(attempt);
           else cancelDrain(attempt);
           if (active === attempt) onPeer(attempt.peer);
-        } else if (typeof frame.sealed === "string") receive(unseal(key, frame.sealed));
+        } else if (typeof frame.sealed === "string") {
+          const command = unseal(key, frame.sealed);
+          if (!attempt.duplex && command && typeof command === "object") {
+            delete command.uploadLanes;
+            delete command.wideDownload;
+          }
+          receive(command);
+        }
         else if (frame.type === "pong" && attempt.heartbeat) lastHeartbeat = Date.now();
         else return;
         attempt.received = Date.now();
@@ -423,7 +453,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     deliver(message, { gzip = false, fileBlock = false, prepareLanes = false, parallel = false } = {}) {
       const attempt = active;
       if (attempt?.files && attempt.peer) {
-        if (prepareLanes) attempt.files.prepare();
+        if (prepareLanes) attempt.files.prepare(prepareLanes);
         if (parallel && fileBlock) {
           try {
             const block = encryptEnvelope(key, packFile(message));

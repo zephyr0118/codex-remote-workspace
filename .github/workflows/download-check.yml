@@ -2,7 +2,7 @@ name: 加密下载回归
 on:
   workflow_dispatch:
   push:
-    branches: [qa/file-lanes-372]
+    branches: [qa/file-lanes-373]
 permissions:
   contents: read
 jobs:
@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: relay/go.mod
+          cache-dependency-path: relay/go.sum
       - name: 构建隔离中转与前后两个调试包
         run: |
           set -euo pipefail
@@ -34,7 +35,7 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --channel=3 --licenses >/dev/null 2>&1 || true
           sdkmanager --channel=3 'platforms;android-37.0' 'emulator' 'system-images;android-36;default;x86_64' 'platform-tools'
-          git worktree add --detach "$RUNNER_TEMP/before" c6441f159b1bc804d1cebabcdce333007706024d
+          git worktree add --detach "$RUNNER_TEMP/before" 78f23068badae2428d2a615328c51b9edfb9feea
           (cd "$RUNNER_TEMP/before/android" && bash gradlew :app:assembleDebug)
           (cd android && bash gradlew :app:assembleDebug :app:assembleDebugAndroidTest)
       - name: 一加 12 尺寸实测单连接、多连接与断流补块
@@ -61,13 +62,17 @@ jobs:
           function measure_download {
             node scripts/bench-android.mjs "$RUNNER_TEMP/relay" 0 "$2" "$3" "$4" "$5" 2>&1 | tee "results/$1.txt"
           }
-          measure_download before 3 3 300 android
+          measure_download before 2 8 300 android
+          measure_download unrestricted-before 3 8 0 android
           measure_download large-before 1 26 2048 android
           adb -s emulator-5592 install -r -t android/app/build/outputs/apk/debug/app-debug.apk
-          measure_download after 3 3 300 android
+          measure_download after 2 8 300 android
+          measure_download unrestricted-after 3 8 0 android
           measure_download large-after 1 26 2048 android
           measure_download loss 1 3 4096 android-drop
-          measure_download shared 1 3 300 android-shared
+          measure_download uploss 1 8 4096 android-uploss
+          grep -q '"dropped":1' results/uploss.txt
+          measure_download shared 1 8 1024 android-shared
           grep -q '"dropped":1' results/loss.txt
       - uses: actions/upload-artifact@v4
         if: always()

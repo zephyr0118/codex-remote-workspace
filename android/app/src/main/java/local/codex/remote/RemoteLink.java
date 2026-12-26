@@ -89,6 +89,7 @@ public final class RemoteLink {
     private ConnectionConfig config;
     private WebSocket socket;
     private String fileTicket = "";
+    private boolean duplex;
     private FileLanes fileLanes;
     private java.util.function.Consumer<byte[]> fileReceiver;
     private Call primaryProbe;
@@ -340,7 +341,7 @@ public final class RemoteLink {
         setState(State.CONNECTING, fallbackActive ? "正在连接公网备用中转" : "正在连接服务器");
         if (candidate != config || socket != null) return;
         Request.Builder request = new Request.Builder().url(target.socketUrl() +
-            (target.mode() == RelayEndpoint.Mode.LAN ? "" : "?files=1"));
+            (target.mode() == RelayEndpoint.Mode.LAN ? "" : "?files=1&duplex=1"));
         if (target.mode() != RelayEndpoint.Mode.TLS) request.header("Host", target.uri().getRawAuthority());
         socket = socketClient(target).newWebSocket(request.build(), new WebSocketListener() {
             private record Packet(JSONObject frame, boolean encrypted, int chars) {}
@@ -470,6 +471,7 @@ public final class RemoteLink {
                     ready = true;
                     String ticket = frame.optString("fileTicket", "");
                     if (activeTarget.mode() != RelayEndpoint.Mode.LAN && ticket.matches("[a-f0-9]{64}")) fileTicket = ticket;
+                    duplex = !fileTicket.isEmpty() && frame.optInt("duplex") == 8;
                     relayHeartbeat = frame.optBoolean("heartbeat");
                     failures = 0;
                     if (!dualPrimary()) main.removeCallbacks(handshake);
@@ -521,11 +523,15 @@ public final class RemoteLink {
                 if ("remote/file/chunk".equals(item.method) && fileLanes != null) {
                     fileLanes.received(value.optString("id"));
                 }
-                if ("remote/file/open".equals(item.method) && !fileTicket.isEmpty()
-                    && value.optInt("fileLanes") == 1 && value.optLong("size") >= 2 * 1024 * 1024) {
+                if ("remote/attachment/chunk".equals(item.method) && fileLanes != null) fileLanes.acknowledged();
+                boolean upload = "remote/attachment/start".equals(item.method) && duplex &&
+                    value.optInt("uploadLanes") >= 4;
+                if (upload || ("remote/file/open".equals(item.method) && !fileTicket.isEmpty()
+                    && value.optInt("fileLanes") == 1 && value.optLong("size") >= 2 * 1024 * 1024)) {
                     if (fileLanes == null) fileLanes = new FileLanes(main, socketClient(activeTarget), activeTarget,
                         fileTicket, config.token, fileReceiver);
-                    fileLanes.start(value.optString("id"));
+                    fileLanes.start(value.optString(upload ? "uploadId" : "id"),
+                        value.optInt(upload ? "uploadLanes" : "downloadWidth", 4), upload);
                 }
                 if ("remote/status".equals(item.method)) {
                     JSONObject features = value.optJSONObject("features");
@@ -661,6 +667,9 @@ public final class RemoteLink {
         boolean parallel = "remote/file/chunk".equals(method) && fileLanes != null &&
             fileLanes.active(params.optString("id"));
         try {
+            if (duplex && "remote/file/open".equals(method)) plain.put("wideDownload", true);
+            if (duplex && compactUpload && "remote/attachment/start".equals(method) && params.has("uploadId"))
+                plain.put("uploadLanes", true);
             if (parallel || ("remote/file/open".equals(method) && !fileTicket.isEmpty())) plain.put("acceptLanes", 1);
             if ("remote/file/chunk".equals(method)) plain.put("acceptFile", "raw-v1");
             else plain.put("acceptCompression", "gzip");
@@ -671,6 +680,7 @@ public final class RemoteLink {
         }
         SecretKeySpec key = config.wireKey;
         boolean raw = compactUpload && "remote/attachment/chunk".equals(method);
+        boolean outgoing = raw && duplex && fileLanes != null && fileLanes.uploading(params.optString("uploadId"));
         boolean compress = gzip && !"remote/attachment/chunk".equals(method);
         Pending operation = new Pending(complete, expiry, method, new AtomicBoolean());
         pending.put(id, operation);
@@ -686,14 +696,30 @@ public final class RemoteLink {
         encryption.execute(() -> {
             if (operation.cancelled.get()) return;
             try {
-                String encrypted = raw ? sealBytes(WirePayload.encodeUpload(plain), key) : seal(plain, key, compress);
-                // Only an idempotent, scoped file read may be rescued on the primary.
-                // Keep its request id: a late copy is discarded by pending.remove().
+                byte[] block = outgoing ? encryptBytes(WirePayload.encodeUpload(plain), key) : null;
+                okio.ByteString binary = outgoing ? okio.ByteString.of(block) : null;
+                String encrypted = outgoing ? null : raw ? sealBytes(WirePayload.encodeUpload(plain), key) : seal(plain, key, compress);
+                // File reads and idempotent attachment blocks only. Never replay a turn or an approval.
                 String rescue = parallel ? seal(Json.of("id", id, "method", method, "params", params,
                     "epoch", plain.optString("epoch", ""), "acceptFile", "raw-v1"), key, false) : null;
                 Runnable send = () -> {
                     if (pending.get(id) != operation || operation.cancelled.get() || target != socket) return;
-                    if (rescue != null && fileLanes != null) fileLanes.rescue(operation, () -> {
+                    if (binary != null) {
+                        Runnable fallback = () -> {
+                            if (pending.get(id) != operation || operation.cancelled.get() || target != socket) return;
+                            encryption.execute(() -> {
+                                String wrapped = wrapEnvelope(block);
+                                main.post(() -> {
+                                    if (pending.get(id) == operation && !operation.cancelled.get() && target == socket &&
+                                        !target.send(wrapped)) failUnsent(id, operation, "消息未能发送。");
+                                });
+                            });
+                        };
+                        if (fileLanes != null && fileLanes.send(binary)) fileLanes.rescue(operation, true, fallback);
+                        else fallback.run();
+                        return;
+                    }
+                    if (rescue != null && fileLanes != null) fileLanes.rescue(operation, false, () -> {
                         if (pending.get(id) == operation && !operation.cancelled.get() && target == socket) target.send(rescue);
                     });
                     if (!target.send(encrypted)) {
@@ -703,7 +729,7 @@ public final class RemoteLink {
                     }
                 };
                 main.post(() -> {
-                    if (parallel && target == socket && fileLanes != null) fileLanes.whenReady(send);
+                    if ((parallel || outgoing) && target == socket && fileLanes != null) fileLanes.whenReady(send);
                     else send.run();
                 });
             } catch (WirePayload.TooLarge problem) {
@@ -758,6 +784,7 @@ public final class RemoteLink {
         WebSocket previous = socket;
         if (fileLanes != null) fileLanes.close();
         fileTicket = "";
+        duplex = false;
         fileLanes = null;
         fileReceiver = null;
         socket = null;
@@ -809,6 +836,10 @@ public final class RemoteLink {
     }
 
     private static String sealBytes(byte[] plain, SecretKeySpec key) throws Exception {
+        return wrapEnvelope(encryptBytes(plain, key));
+    }
+
+    private static byte[] encryptBytes(byte[] plain, SecretKeySpec key) throws Exception {
         byte[] iv = new byte[12];
         RANDOM.nextBytes(iv);
         Cipher cipher = CIPHERS.get();
@@ -817,6 +848,10 @@ public final class RemoteLink {
         byte[] envelope = new byte[12 + encrypted.length];
         System.arraycopy(iv, 0, envelope, 0, 12);
         System.arraycopy(encrypted, 0, envelope, 12, encrypted.length);
+        return envelope;
+    }
+
+    private static String wrapEnvelope(byte[] envelope) {
         return "{\"sealed\":\"" + Base64.encodeToString(envelope, Base64.NO_WRAP) + "\"}";
     }
 

@@ -22,7 +22,10 @@ final class FileLanes {
     private final ArrayList<WebSocket> lanes = new ArrayList<>();
     private final ArrayList<Runnable> waiting = new ArrayList<>();
     private final Runnable flush = this::flush;
-    private int confirmed;
+    private final ArrayList<WebSocket> confirmed = new ArrayList<>();
+    private int width, cursor;
+    private String upload = "";
+    private long lastUpload;
     private long lastProgress;
     private boolean warming;
     private final Runnable stop = this::close;
@@ -39,21 +42,28 @@ final class FileLanes {
         endpoint = request.build();
     }
 
-    void start(String id) {
-        transfer = id;
-        lastProgress = SystemClock.uptimeMillis();
+    void start(String id, int requested, boolean sending) {
+        if (sending) {
+            upload = id;
+            lastUpload = SystemClock.uptimeMillis();
+        } else {
+            transfer = id;
+            lastProgress = SystemClock.uptimeMillis();
+        }
         keepAlive();
-        if (lanes.isEmpty()) {
+        width = requested == 8 ? 8 : 4;
+        if (confirmed.size() < width && !warming) {
             warming = true;
-            confirmed = 0;
             main.postDelayed(flush, 1500);
         }
-        while (lanes.size() < 4) {
+        while (lanes.size() < width) {
             WebSocket channel = client.newWebSocket(endpoint, new WebSocketListener() {
                 @Override public void onOpen(WebSocket ws, Response response) { ws.send(hello); }
                 @Override public void onMessage(WebSocket ws, String text) {
                     if ("{\"type\":\"fileReady\"}".equals(text)) main.post(() -> {
-                        if (lanes.contains(ws) && ++confirmed == 4) flush();
+                        if (!lanes.contains(ws) || confirmed.contains(ws)) return;
+                        confirmed.add(ws);
+                        if (confirmed.size() >= width) flush();
                     });
                 }
                 @Override public void onMessage(WebSocket ws, ByteString bytes) {
@@ -62,14 +72,42 @@ final class FileLanes {
                 }
                 @Override public void onClosing(WebSocket ws, int code, String reason) {
                     ws.close(1000, null);
-                    main.post(() -> lanes.remove(ws));
+                    main.post(() -> remove(ws));
                 }
                 @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
-                    main.post(() -> lanes.remove(ws));
+                    main.post(() -> remove(ws));
                 }
             });
             lanes.add(channel);
         }
+    }
+
+    private void remove(WebSocket ws) {
+        confirmed.remove(ws);
+        lanes.remove(ws);
+    }
+
+    boolean uploading(String id) {
+        if (id.isEmpty() || !upload.equals(id) || lanes.isEmpty()) return false;
+        keepAlive();
+        return true;
+    }
+
+    boolean send(ByteString block) {
+        int n = confirmed.size();
+        long best = 768 * 1024;
+        int index = -1;
+        for (int i = 0; i < n; i++) {
+            int j = (cursor + i) % n;
+            long queued = confirmed.get(j).queueSize();
+            if (queued < best) {
+                best = queued;
+                index = j;
+            }
+        }
+        if (index < 0) return false;
+        cursor = (index + 1) % n;
+        return confirmed.get(index).send(block);
     }
 
     void whenReady(Runnable request) {
@@ -101,12 +139,14 @@ final class FileLanes {
 
     // Keep the first slow window from triggering a second wave of reads.
     // Never postpone the fallback indefinitely if one lane is a straggler.
-    void rescue(Object owner, Runnable retry) {
+    void acknowledged() { lastUpload = SystemClock.uptimeMillis(); }
+
+    void rescue(Object owner, boolean sending, Runnable retry) {
         long start = SystemClock.uptimeMillis();
         Runnable check = new Runnable() {
             @Override public void run() {
                 long now = SystemClock.uptimeMillis();
-                long due = Math.min(start + 18000, lastProgress + 3500);
+                long due = Math.min(start + 18000, (sending ? lastUpload : lastProgress) + 3500);
                 if (due > now) main.postAtTime(this, owner, due);
                 else retry.run();
             }
@@ -120,6 +160,8 @@ final class FileLanes {
         warming = false;
         waiting.clear();
         transfer = "";
+        upload = "";
+        confirmed.clear();
         for (WebSocket channel : lanes) channel.cancel();
         lanes.clear();
     }

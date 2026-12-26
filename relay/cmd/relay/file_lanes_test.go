@@ -80,3 +80,46 @@ func TestFileLaneIsolation(t *testing.T) {
 	expectClose(t, phones[1], websocket.CloseGoingAway)
 	openLane(t, server.URL, "phone", testPhone, pt, false)
 }
+
+func TestDuplexChannels(t *testing.T) {
+	h := testRelay()
+	server := httptest.NewServer(router(h, "", nil))
+	defer server.Close()
+	open := func(role, token string) (*websocket.Conn, string) {
+		c := connect(t, server.URL, role+"?files=1&duplex=1", token)
+		var ready struct {
+			FileTicket string
+			Duplex     int
+		}
+		if err := c.ReadJSON(&ready); err != nil || ready.Duplex != 8 || len(ready.FileTicket) != 64 {
+			t.Fatal("duplex handshake")
+		}
+		return c, ready.FileTicket
+	}
+	pc, dt := open("desktop", testDesktop)
+	receive(t, pc, offlineMessage)
+	mobile, pt := open("phone", testPhone)
+	receive(t, mobile, onlineMessage)
+	receive(t, pc, onlineMessage)
+	var pcs, mobs []*websocket.Conn
+	for range 8 {
+		pcs = append(pcs, openLane(t, server.URL, "desktop", testDesktop, dt, true))
+		mobs = append(mobs, openLane(t, server.URL, "phone", testPhone, pt, true))
+	}
+	openLane(t, server.URL, "phone", testPhone, pt, false)
+	for i := range pcs {
+		b := bytes.Repeat([]byte{byte(i)}, 262144+545)
+		if err := mobs[i].WriteMessage(websocket.BinaryMessage, b); err != nil {
+			t.Fatal(err)
+		}
+		pcs[i].SetReadDeadline(time.Now().Add(3 * time.Second))
+		typ, data, err := pcs[i].ReadMessage()
+		if err != nil || typ != websocket.BinaryMessage || !bytes.Equal(b, data) {
+			t.Fatal("wrong upload", err)
+		}
+	}
+	transmit(t, mobs[0], sealed(30, false))
+	expectClose(t, mobs[0], websocket.ClosePolicyViolation)
+	transmit(t, mobile, sealed(31, false))
+	receive(t, pc, sealed(31, false))
+}

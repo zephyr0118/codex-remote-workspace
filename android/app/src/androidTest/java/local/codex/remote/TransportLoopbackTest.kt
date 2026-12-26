@@ -51,7 +51,8 @@ class TransportLoopbackTest {
             runBlocking(Dispatchers.IO) {
                 main.post { link.connect(config) }
                 withTimeout(30000) { connected.await() }
-                call("remote/status", Json.of("legacy",legacy))
+                val status = call("remote/status", Json.of("legacy",legacy))
+                if (status.has("epoch")) main.post { link.setEpoch(status.getString("epoch")) }
                 repeat(args.getString("samples","5").toInt()) { round ->
                     val expected = args.getString("size","1048576").toLong()
                     if (expected > 8L * 1048576 || expected == 3L * 1048576) {
@@ -69,7 +70,7 @@ class TransportLoopbackTest {
                     }
                     val out = ByteArrayOutputStream()
                     val start = SystemClock.elapsedRealtime()
-                    receiveFile(Json.of("threadId",thread,"path","sample.txt"),out,{ _,_ -> },::call)
+                    receiveFile(Json.of("threadId",thread,"path",args.getString("sample", "sample.txt")),out,{ _,_ -> },::call)
                     val elapsed = SystemClock.elapsedRealtime() - start
                     val bytes = out.toByteArray()
                     val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -87,7 +88,7 @@ class TransportLoopbackTest {
                     val parts = listOf(AttachmentTransfer.Part("sample.txt",file,bytes.size))
                     val ctor = AttachmentTransfer::class.java.constructors.single()
                     val transfer = if (legacy) ctor.newInstance(main,wire,thread,parts,65536,true,listener)
-                        else ctor.newInstance(main,wire,thread,parts,if (installedCode >= 77) 262144 else 131072,true,4,listener)
+                        else ctor.newInstance(main,wire,thread,parts,if (installedCode >= 77) 262144 else 131072,true,if (installedCode >= 79) 8 else 4,listener)
                     val sentAt = SystemClock.elapsedRealtime()
                     (transfer as AttachmentTransfer).start()
                     val id = withTimeout(120000) { receipt.await() }

@@ -149,7 +149,8 @@ type socket struct {
 	role          role
 	fileTicket    string
 	laneTicket    string
-	lanes         [4]*socket // guarded by relay.mu
+	duplex        bool
+	lanes         [8]*socket // guarded by relay.mu
 	nextLane      int
 	conn          *websocket.Conn
 	done          chan struct{}
@@ -488,6 +489,10 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 		}
 		s.fileTicket = hex.EncodeToString(ticket[:])
 		ready = []byte(`{"type":"ready","heartbeat":true,"fileTicket":"` + s.fileTicket + `"}`)
+		if req.URL.Query().Get("duplex") == "1" {
+			s.duplex = true
+			ready = []byte(`{"type":"ready","heartbeat":true,"duplex":8,"fileTicket":"` + s.fileTicket + `"}`)
+		}
 	}
 	if s.write(ready) != nil {
 		return

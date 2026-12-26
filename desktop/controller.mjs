@@ -709,7 +709,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return { pending: true, requestId: id };
   }
 
-  async function handle(method, params, id, scopedRpc) {
+  async function handle(method, params, id, scopedRpc, uploadLanes) {
     if (method === "remote/status") {
       const accountScope = await accountSwitch?.scope();
       if (accountSwitch?.verifiedScope && !accountReadBarrier) needsOwnerVerification = false;
@@ -752,7 +752,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (typeof params.threadId === "string") await checkThreadAccess(params.threadId, scopedRpc);
     if (downloadMethods.includes(method)) return downloads.request(method, params, scopedRpc);
-    if (method === "remote/attachment/start") return uploads.start(params, scopedRpc);
+    if (method === "remote/attachment/start") return uploads.start(params, scopedRpc, uploadLanes);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
@@ -772,9 +772,14 @@ export function createController({ send, deliver, experimental = false, sidebarH
     const reply = (message) => {
       const lanes = command.acceptLanes === 1 && message.ok === true;
       const prepare = lanes && method === "remote/file/open" && message.result?.size >= 2 * 1024 * 1024;
-      if (prepare) message.result.fileLanes = 1;
+      const downloadWidth = prepare && command.wideDownload === true && message.result.size >= 6 * 1024 * 1024 ? 8 : 4;
+      const uploadWidth = method === "remote/attachment/start" && message.ok ? message.result?.uploadLanes : 0;
+      if (prepare) {
+        message.result.fileLanes = 1;
+        if (downloadWidth === 8) message.result.downloadWidth = 8;
+      }
       return deliver(message, {
-        ...(prepare ? { prepareLanes: true } : {}),
+        ...(prepare || uploadWidth ? { prepareLanes: uploadWidth || downloadWidth } : {}),
         gzip: command.acceptCompression === "gzip" && message.ok === true,
         ...(method === "remote/file/chunk" && command.acceptFile === "raw-v1" && message.ok === true
           ? { fileBlock: true, ...(lanes ? { parallel: true } : {}) } : {}),
@@ -870,7 +875,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     }
     Promise.resolve().then(async () => {
       checkOwner();
-      const native = await handle(method, params, id, scopedRpc);
+      const native = await handle(method, params, id, scopedRpc, command.uploadLanes === true);
       applied = true;
       const result = removeUnpublishedDetails(native);
       const response = { type: "result", id, ok: true, result };

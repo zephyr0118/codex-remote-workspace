@@ -74,7 +74,8 @@ internal suspend fun receiveFile(args: JSONObject, output: OutputStream, progres
     val started = System.nanoTime()
     val announced = info.optInt("chunkBytes").takeIf { it in 16384..294912 }
     // A bounded first batch removes the probe RTT on capable bridges.
-    val initial = if (announced != null) (0 until 4).mapNotNull { index ->
+    val wide = info.optInt("downloadWidth") == 8 && size >= 6L * 1024 * 1024
+    val initial = if (announced != null) (0 until if (wide) 8 else 4).mapNotNull { index ->
         val offset = index.toLong() * announced
         if (offset >= size) null else async { fetch(offset, minOf(announced.toLong(), size - offset).toInt()) }
     } else emptyList()
@@ -86,7 +87,9 @@ internal suspend fun receiveFile(args: JSONObject, output: OutputStream, progres
     var done = 0L
     var block = first
     // Leave headroom for the bridge's 45 s reply timeout on slow links.
-    val window = minOf(FILE_WINDOW, 2304 * 1024 / first.size, (10_000 / firstMillis).toInt()).coerceAtLeast(1)
+    // A wide binary window stays below 3.4 MiB. Keep the v1 bound on older connections.
+    val window = if (wide) minOf(12, 3456 * 1024 / first.size, (32_000 / firstMillis).toInt()).coerceAtLeast(1)
+        else minOf(FILE_WINDOW, 2304 * 1024 / first.size, (10_000 / firstMillis).toInt()).coerceAtLeast(1)
     while (true) {
         currentCoroutineContext().ensureActive()
         while (next < size && pending.size < window) {

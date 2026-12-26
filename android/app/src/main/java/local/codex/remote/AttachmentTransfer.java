@@ -37,7 +37,7 @@ public final class AttachmentTransfer {
         this.main = main;
         this.remote = remote;
         this.resumable = resumable;
-        this.window = resumable ? Math.max(1, Math.min(window, 4)) : 1;
+        this.window = resumable ? Math.max(1, Math.min(window, 8)) : 1;
         int chunk = Math.min(MAX_CHUNK, chunkSize);
         if (chunk < 1 || parts.isEmpty()) throw new IllegalArgumentException("Missing upload parts or chunk size");
         worker = new Thread(() -> run(threadId, parts, chunk, listener), "document-upload");
