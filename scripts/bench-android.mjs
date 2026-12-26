@@ -14,12 +14,16 @@ assert.match(adb("shell","wm","density"),/640/);
 const version = adb("shell","dumpsys","package","local.codex.remote.debug").match(/versionName=(\S+)/)?.[1];
 assert.ok(version);
 const [relay, latency="120",samples="5", sizeMiB="1",wireKiB="0",mode="auto"] = process.argv.slice(2);
-assert.ok(["1","8","26","48"].includes(sizeMiB) && ["auto","legacy"].includes(mode));
+const lanes = ["android","android-drop","android-shared"].includes(mode);
+assert.ok(lanes ? ["3","26","48"].includes(sizeMiB) && latency==="0" :
+  ["1","8","26","48"].includes(sizeMiB) && ["auto","legacy"].includes(mode));
 assert.match(wireKiB,/^\d{1,6}$/);
 const size=Number(sizeMiB)*1048576;
 assert.match(samples,/^[1-9][0-9]?$/);
-const fixture = spawn(process.execPath,[fileURLToPath(new URL("./bench-transport.mjs",import.meta.url)),
-  relay, latency,samples,"android",sizeMiB,wireKiB,mode],{windowsHide:true,stdio:["pipe","pipe","inherit"]});
+const fixture = spawn(process.execPath,lanes ?
+  [fileURLToPath(new URL("./bench-file-lanes.mjs",import.meta.url)),relay,wireKiB,sizeMiB,samples,mode] :
+  [fileURLToPath(new URL("./bench-transport.mjs",import.meta.url)),
+  relay, latency,samples,"android",sizeMiB,wireKiB,mode],{env:{...process.env,CODEX_LAB_PIPE:"1"},windowsHide:true,stdio:["pipe","pipe","inherit"]});
 try {
   const stream = createInterface({input:fixture.stdout});
   const [line] = await once(stream,"line",{signal:AbortSignal.timeout(20000)});
@@ -35,7 +39,7 @@ try {
   if(!log.includes("OK (1 test)")) throw Error(log.slice(-2000));
   const rows=[...log.matchAll(/LAB370 (\d+) (up|down) (\d+)/g)].map(([,round,direction,ms])=>
     ({round:+round,direction,ms:+ms,KiBs:Math.round(size*1000/1024/ms)}));
-  assert.equal(rows.length,Number(samples)*(Number(sizeMiB)<=8?2:1));
+  assert.equal(rows.length,Number(samples)*(!lanes && Number(sizeMiB)<=8?2:1));
   console.log(JSON.stringify({version,latency:+latency,bytes:size,wireKiB:+wireKiB,mode,rows},null,2));
 } finally {
   fixture.stdin.end("done\n");

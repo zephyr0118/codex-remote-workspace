@@ -39,7 +39,7 @@ internal data class PhoneFile(val source: String, val name: String, val bitmap: 
 }
 
 internal data class FileProgress(val file: PhoneFile, val done: Long = 0, val total: Long = -1,
-    val uri: Uri? = null, val error: String = "", val savedName: String = "", val bytesPerSecond: Long = 0, val compact: Boolean? = null)
+    val uri: Uri? = null, val error: String = "", val savedName: String = "", val bytesPerSecond: Long = 0, val compact: Boolean? = null, val accelerated: Boolean = false)
 
 // Eight 288 KiB blocks fit in the existing 4 MiB inbound queue after Base64,
 // leaving room for messages. Never buffer the whole download in memory.
@@ -132,12 +132,14 @@ internal class PhoneDownloads(private val scope: CoroutineScope) {
     val state = MutableStateFlow<FileProgress?>(null)
     private var job: Job? = null
     var pending: PhoneFile? = null
+    @Volatile var accelerated = false
     @Volatile var compactTransfer: Boolean? = null
 
     fun start(context: Context, file: PhoneFile, destination: Uri?,
         prepare: suspend () -> String, remote: suspend (OutputStream, (Long, Long) -> Unit) -> Unit) {
         if (job?.isActive == true) return
         val resolver = context.contentResolver
+        accelerated = false
         compactTransfer = null
         state.value = FileProgress(file)
         job = scope.launch(Dispatchers.IO) {
@@ -170,7 +172,7 @@ internal class PhoneDownloads(private val scope: CoroutineScope) {
                             lastBytes = n
                         }
                         startedWriting = n > 0
-                        state.value = FileProgress(file, n, size, bytesPerSecond = speed, compact = compactTransfer)
+                        state.value = FileProgress(file, n, size, bytesPerSecond = speed, compact = compactTransfer, accelerated = accelerated)
                     }
                 }
                 checkNotNull(resolver.openOutputStream(target, "w")).buffered(128 * 1024).use { out ->
@@ -256,7 +258,7 @@ internal fun DownloadStatus(downloads: PhoneDownloads, retry: (PhoneFile) -> Uni
                             seconds < 60 -> " · 约剩 $seconds 秒"
                             else -> " · 约剩 ${seconds / 60} 分 ${seconds % 60} 秒"
                         }
-                        Text(if (value.compact == true) "加密分块$eta" else "兼容传输$eta，更新电脑桥接并重启 Codex 可减少流量。",
+                        Text(if (value.accelerated) "并行加密下载$eta" else if (value.compact == true) "加密分块$eta" else "兼容传输$eta，更新电脑桥接并重启 Codex 可减少流量。",
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }

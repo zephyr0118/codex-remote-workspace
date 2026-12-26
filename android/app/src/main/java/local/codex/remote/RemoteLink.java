@@ -88,6 +88,9 @@ public final class RemoteLink {
     private final Runnable retry = this::open;
     private ConnectionConfig config;
     private WebSocket socket;
+    private String fileTicket = "";
+    private FileLanes fileLanes;
+    private java.util.function.Consumer<byte[]> fileReceiver;
     private Call primaryProbe;
     private int primaryHealthySamples;
     private final Runnable verifyPrimaryRoute = this::probePrimary;
@@ -336,7 +339,8 @@ public final class RemoteLink {
         listener.onRoute(target.uri().toString(), target.mode() == RelayEndpoint.Mode.LAN, fallbackActive);
         setState(State.CONNECTING, fallbackActive ? "正在连接公网备用中转" : "正在连接服务器");
         if (candidate != config || socket != null) return;
-        Request.Builder request = new Request.Builder().url(target.socketUrl());
+        Request.Builder request = new Request.Builder().url(target.socketUrl() +
+            (target.mode() == RelayEndpoint.Mode.LAN ? "" : "?files=1"));
         if (target.mode() != RelayEndpoint.Mode.TLS) request.header("Host", target.uri().getRawAuthority());
         socket = socketClient(target).newWebSocket(request.build(), new WebSocketListener() {
             private record Packet(JSONObject frame, boolean encrypted, int chars) {}
@@ -397,6 +401,17 @@ public final class RemoteLink {
                         ws.cancel();
                         return;
                     }
+                    fileReceiver = envelope -> {
+                        try {
+                            WirePayload.Decoded decoded = unsealBytes(envelope, candidate.wireKey);
+                            JSONObject result = decoded.frame().optJSONObject("result");
+                            if (result == null || !(result.opt("rawBlock") instanceof byte[])) return;
+                            result.put("binaryDownload", true);
+                            enqueue(ws, new Packet(decoded.frame(), true, decoded.chars()));
+                        } catch (Exception ignored) {
+                            // Never act on malformed data. Only the missing read may be retried.
+                        }
+                    };
                     JSONObject hello = target.mode() == RelayEndpoint.Mode.LAN
                         ? Json.of("type", "hello") : Json.of("token", candidate.token);
                     if (!ws.send(hello.toString())) lose(ws, "连接已中断。", true);
@@ -451,7 +466,10 @@ public final class RemoteLink {
                         lose(ws, "中转未启用局域网质询验证。", false);
                         return;
                     }
+                    if (ready) return;
                     ready = true;
+                    String ticket = frame.optString("fileTicket", "");
+                    if (activeTarget.mode() != RelayEndpoint.Mode.LAN && ticket.matches("[a-f0-9]{64}")) fileTicket = ticket;
                     relayHeartbeat = frame.optBoolean("heartbeat");
                     failures = 0;
                     if (!dualPrimary()) main.removeCallbacks(handshake);
@@ -492,12 +510,19 @@ public final class RemoteLink {
             Pending item = pending.remove(Json.string(frame, "id"));
             if (item == null) return;
             main.removeCallbacks(item.expiry);
+            main.removeCallbacksAndMessages(item);
             if (frame.optBoolean("ok")) {
                 Object result = frame.opt("result");
                 JSONObject value = result instanceof JSONObject object ? object : Json.of("value", result);
                 if (value.opt("rawBlock") instanceof byte[] && !"remote/file/chunk".equals(item.method)) {
                     item.callback.done(null, "文件请求不匹配。", "INVALID_RESULT");
                     return;
+                }
+                if ("remote/file/open".equals(item.method) && !fileTicket.isEmpty()
+                    && value.optInt("fileLanes") == 1 && value.optLong("size") >= 2 * 1024 * 1024) {
+                    if (fileLanes == null) fileLanes = new FileLanes(main, socketClient(activeTarget), activeTarget,
+                        fileTicket, config.token, fileReceiver);
+                    fileLanes.start(value.optString("id"));
                 }
                 if ("remote/status".equals(item.method)) {
                     JSONObject features = value.optJSONObject("features");
@@ -630,7 +655,10 @@ public final class RemoteLink {
         // File chunks already carry Base64. Repacking compressed binaries as gzip
         // plus another Base64 envelope wastes CPU on the desktop event loop.
         JSONObject plain = Json.of("id", id, "method", method, "params", params);
+        boolean parallel = "remote/file/chunk".equals(method) && fileLanes != null &&
+            fileLanes.active(params.optString("id"));
         try {
+            if (parallel || ("remote/file/open".equals(method) && !fileTicket.isEmpty())) plain.put("acceptLanes", 1);
             if ("remote/file/chunk".equals(method)) plain.put("acceptFile", "raw-v1");
             else plain.put("acceptCompression", "gzip");
         } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -656,13 +684,24 @@ public final class RemoteLink {
             if (operation.cancelled.get()) return;
             try {
                 String encrypted = raw ? sealBytes(WirePayload.encodeUpload(plain), key) : seal(plain, key, compress);
-                main.post(() -> {
-                    if (pending.get(id) != operation || target != socket) return;
+                // Only an idempotent, scoped file read may be rescued on the primary.
+                // Keep its request id: a late copy is discarded by pending.remove().
+                String rescue = parallel ? seal(Json.of("id", id, "method", method, "params", params,
+                    "epoch", plain.optString("epoch", ""), "acceptFile", "raw-v1"), key, false) : null;
+                Runnable send = () -> {
+                    if (pending.get(id) != operation || operation.cancelled.get() || target != socket) return;
+                    if (rescue != null) main.postAtTime(() -> {
+                        if (pending.get(id) == operation && !operation.cancelled.get() && target == socket) target.send(rescue);
+                    }, operation, SystemClock.uptimeMillis() + 8000);
                     if (!target.send(encrypted)) {
                         failUnsent(id, operation, "消息未能发送。");
                     } else if (BuildConfig.DEBUG) {
                         android.util.Log.d("CodexRemotePreview", "发送 " + method);
                     }
+                };
+                main.post(() -> {
+                    if (parallel && target == socket && fileLanes != null) fileLanes.whenReady(send);
+                    else send.run();
                 });
             } catch (WirePayload.TooLarge problem) {
                 main.post(() -> failUnsent(id, operation, "文字与附件合计超过单次发送上限，请减少内容后重试。"));
@@ -713,6 +752,10 @@ public final class RemoteLink {
         main.removeCallbacks(heartbeat);
         resetPrimaryProbe();
         WebSocket previous = socket;
+        if (fileLanes != null) fileLanes.close();
+        fileTicket = "";
+        fileLanes = null;
+        fileReceiver = null;
         socket = null;
         activeTarget = null;
         ready = false;
@@ -773,7 +816,10 @@ public final class RemoteLink {
     }
 
     private static WirePayload.Decoded unseal(JSONObject frame, SecretKeySpec key) throws Exception {
-        byte[] envelope = Base64.decode(frame.getString("sealed"), Base64.NO_WRAP);
+        return unsealBytes(Base64.decode(frame.getString("sealed"), Base64.NO_WRAP), key);
+    }
+
+    private static WirePayload.Decoded unsealBytes(byte[] envelope, SecretKeySpec key) throws Exception {
         if (envelope.length < 29 || envelope.length > WirePayload.MAX_PLAIN_BYTES + 28) throw new IllegalArgumentException("Invalid envelope size");
         Cipher cipher = CIPHERS.get();
         cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, envelope, 0, 12));

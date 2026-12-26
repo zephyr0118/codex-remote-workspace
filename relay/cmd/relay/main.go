@@ -147,6 +147,10 @@ func newRelay(desktopToken, phoneToken [sha256.Size]byte) *relay {
 
 type socket struct {
 	role          role
+	fileTicket    string
+	laneTicket    string
+	lanes         [4]*socket // guarded by relay.mu
+	nextLane      int
 	conn          *websocket.Conn
 	done          chan struct{}
 	once          sync.Once
@@ -472,7 +476,20 @@ func (h *relay) websocket(which role, w http.ResponseWriter, req *http.Request) 
 	_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
 	conn.SetReadLimit(maxWireBytes)
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(pongTimeout)) })
-	if s.write(readyMessage) != nil {
+	if s.laneTicket != "" {
+		h.serveLane(s)
+		return
+	}
+	ready := readyMessage
+	if req.URL.Query().Get("files") == "1" && !h.requireChallenge {
+		var ticket [32]byte
+		if _, err := rand.Read(ticket[:]); err != nil {
+			return
+		}
+		s.fileTicket = hex.EncodeToString(ticket[:])
+		ready = []byte(`{"type":"ready","heartbeat":true,"fileTicket":"` + s.fileTicket + `"}`)
+	}
+	if s.write(ready) != nil {
 		return
 	}
 	initialPresence, closeCode := h.join(s)
@@ -579,7 +596,12 @@ func (h *relay) authenticate(s *socket) *relay {
 	}
 	token, valid := decodeField(data, "token")
 	if !valid {
-		return nil
+		// Distinct first frame. Even when rolled back, a lane cannot replace the desktop.
+		var lane struct{ Lane, Credential string }
+		if json.Unmarshal(data, &lane) != nil || len(lane.Lane) != 64 || lane.Credential == "" {
+			return nil
+		}
+		token, s.laneTicket = lane.Credential, lane.Lane
 	}
 	provided := sha256.Sum256([]byte(token))
 	return h.matchPair(s.role, func(secret [sha256.Size]byte) bool {

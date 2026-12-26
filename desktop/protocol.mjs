@@ -50,9 +50,13 @@ export function seal(key, message, compression = false, fileBlock = false) {
     const packed = Buffer.from(JSON.stringify({ ...header, gzip: data }));
     if (packed.length < plain.length) plain = packed;
   }
+  return JSON.stringify({ sealed: encryptEnvelope(key, plain).toString("base64") });
+}
+
+function encryptEnvelope(key, plain) {
   const nonce = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  return JSON.stringify({ sealed: Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]).toString("base64") });
+  return Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
 }
 
 // Reconstruct only the upload operation. The client cannot inject a method,
@@ -114,6 +118,77 @@ export function serviceUrl(value) {
   }
   url.pathname = "/v1/desktop";
   return url;
+}
+
+// Child sockets carry only encrypted successful file replies. A fresh primary
+// owns a fresh ticket. Never put credentials in query strings or replay queues.
+export function fileLanes(endpoint, token, ticket) {
+  const lanes = [];
+  let idle, warm, cursor = 0, lastAttempt = 0;
+  const waiting = [];
+  function close() {
+    clearTimeout(idle);
+    clearTimeout(warm);
+    waiting.length = 0;
+    for (const lane of lanes.splice(0)) {
+      clearTimeout(lane.timeout);
+      try { lane.ws.close(); } catch {}
+    }
+  }
+  function dispatch(block) {
+    let best, load = 768 * 1024;
+    for (let i = 0; i < lanes.length; i++) {
+      const lane = lanes[(cursor + i) % lanes.length];
+      if (lane.ready && lane.ws.readyState === WebSocket.OPEN && lane.ws.bufferedAmount < load) {
+        best = lane;
+        load = lane.ws.bufferedAmount;
+      }
+    }
+    if (!best) return false;
+    cursor = (lanes.indexOf(best) + 1) % lanes.length;
+    try { best.ws.send(block); return true; } catch { return false; }
+  }
+  function flush() {
+    clearTimeout(warm);
+    for (const { block, fallback } of waiting.splice(0)) if (!dispatch(block)) fallback();
+  }
+  function prepare() {
+    clearTimeout(idle);
+    idle = setTimeout(close, 20000).unref();
+    if (lanes.length >= 4 || Date.now() - lastAttempt < 4000) return;
+    lastAttempt = Date.now();
+    while (lanes.length < 4) {
+      let ws;
+      try { ws = new WebSocket(endpoint); } catch { return; }
+      const lane = { ws, ready: false };
+      lanes.push(lane);
+      lane.timeout = setTimeout(() => ws.close(), 6000).unref();
+      ws.onopen = () => {
+        if (lanes.includes(lane)) ws.send(JSON.stringify({ lane: ticket, credential: token }));
+      };
+      ws.onmessage = ({data}) => {
+        if (data !== '{"type":"fileReady"}' || !lanes.includes(lane)) { ws.close(); return; }
+        clearTimeout(lane.timeout);
+        lane.ready = true;
+        if (lanes.every(item => item.ready)) flush();
+      };
+      ws.onerror = () => {};
+      ws.onclose = () => {
+        clearTimeout(lane.timeout);
+        const index = lanes.indexOf(lane);
+        if (index >= 0) lanes.splice(index, 1);
+      };
+    }
+  }
+  return { prepare, close, send(block, fallback) {
+    prepare();
+    if (Date.now() - lastAttempt < 1500 && lanes.some(lane => !lane.ready) && waiting.length < 8) {
+      if (!waiting.length) warm = setTimeout(flush, 1500).unref();
+      waiting.push({ block, fallback });
+      return true;
+    }
+    return dispatch(block);
+  } };
 }
 
 export function connectRelay(config, receive, onPeer = () => {}, onConnection = () => {}) {
@@ -191,6 +266,7 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
     active = undefined;
     clearTimeout(attempt.handshake);
     clearInterval(attempt.watchdog);
+    attempt.files?.close();
     cancelDrain(attempt);
     if (code !== undefined) attempt.socket?.close(code, reason);
     if (!stopped) {
@@ -229,7 +305,11 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
   function attach(attempt, endpoint) {
     if (active !== attempt) return;
     let socket;
-    try { socket = new WebSocket(endpoint); }
+    try {
+      const primary = new URL(endpoint);
+      if (!lan) primary.searchParams.set("files", "1");
+      socket = new WebSocket(primary);
+    }
     catch { retire(attempt, 4000, "Relay connection failed"); return; }
     attempt.socket = socket;
     socket.addEventListener("open", () => {
@@ -247,6 +327,9 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
             send(attempt, { type: "authenticate", proof });
           } else if (attempt.authenticated && frame.type === "ready") {
             attempt.ready = true;
+            if (!lan && typeof frame.fileTicket === "string" && /^[a-f0-9]{64}$/u.test(frame.fileTicket)) {
+              attempt.files = fileLanes(endpoint, config.token, frame.fileTicket);
+            }
             attempt.heartbeat = frame.heartbeat === true;
             attempt.received = attempt.lastCheck = attempt.lastPing = Date.now();
             lastHeartbeat = attempt.received;
@@ -306,8 +389,19 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
       }
       return false;
     },
-    deliver(message, { gzip = false, fileBlock = false } = {}) {
+    deliver(message, { gzip = false, fileBlock = false, prepareLanes = false, parallel = false } = {}) {
       const attempt = active;
+      if (attempt?.files && attempt.peer) {
+        if (prepareLanes) attempt.files.prepare();
+        if (parallel && fileBlock) {
+          try {
+            const block = encryptEnvelope(key, packFile(message));
+            if (attempt.files.send(block, () => {
+              if (attempt === active && attempt.peer) this.deliver(message, { fileBlock: true });
+            })) return true;
+          } catch { return false; }
+        }
+      }
       let sealed;
       try { sealed = seal(key, message, gzip, fileBlock); } catch { return false; }
       // A request can arrive before the relay's presence update reaches this socket.

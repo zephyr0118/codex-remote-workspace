@@ -54,7 +54,7 @@ class TransportLoopbackTest {
                 call("remote/status", Json.of("legacy",legacy))
                 repeat(args.getString("samples","5").toInt()) { round ->
                     val expected = args.getString("size","1048576").toLong()
-                    if (expected > 8L * 1048576) {
+                    if (expected > 8L * 1048576 || expected == 3L * 1048576) {
                         val digest = MessageDigest.getInstance("SHA-256")
                         var saved = 0L
                         val started = SystemClock.elapsedRealtime()

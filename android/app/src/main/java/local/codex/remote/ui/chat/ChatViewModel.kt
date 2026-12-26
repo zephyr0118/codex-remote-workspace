@@ -1442,6 +1442,7 @@ class ChatViewModel(
             receiveFile(args, out, progress) { method, params ->
                 if (method == "remote/file/open") opened ?: repository.readForPeer(peer, method, params)
                 else repository.readForPeer(peer, method, params).also {
+                    if (it.optBoolean("binaryDownload")) downloads.accelerated = true
                     downloads.compactTransfer = it.opt("rawBlock") is ByteArray
                 }
             }
