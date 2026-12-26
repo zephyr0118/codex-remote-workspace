@@ -32,7 +32,8 @@ class TransportLoopbackTest {
         val config = ConnectionConfig("ws://10.0.2.2:$port", args.getString("testToken"), args.getString("testKey"))
         val file = File.createTempFile("transport", ".txt", device.targetContext.cacheDir)
         val thread = args.getString("threadId")!!
-        val legacy = device.targetContext.run { packageManager.getPackageInfo(packageName, 0).versionCode < 76 }
+        val installedCode = device.targetContext.run { packageManager.getPackageInfo(packageName, 0).versionCode }
+        val legacy = installedCode < 76
         val wire = AttachmentTransfer.Call { method, params, callback ->
             link.request(method, params, null, false, callback)
         }
@@ -52,13 +53,27 @@ class TransportLoopbackTest {
                 withTimeout(30000) { connected.await() }
                 call("remote/status", Json.of("legacy",legacy))
                 repeat(args.getString("samples","5").toInt()) { round ->
+                    val expected = args.getString("size","1048576").toLong()
+                    if (expected > 8L * 1048576) {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var saved = 0L
+                        val started = SystemClock.elapsedRealtime()
+                        java.security.DigestOutputStream(file.outputStream().buffered(131072), digest).use { stream ->
+                            receiveFile(Json.of("threadId",thread,"path",args.getString("sample")),stream,{ n,_ -> saved=n },::call)
+                        }
+                        val ms = SystemClock.elapsedRealtime() - started
+                        check(saved == expected && file.length() == expected)
+                        check(digest.digest().joinToString("") { "%02x".format(it) } == args.getString("hash"))
+                        report("$round down $ms")
+                        return@repeat
+                    }
                     val out = ByteArrayOutputStream()
                     val start = SystemClock.elapsedRealtime()
                     receiveFile(Json.of("threadId",thread,"path","sample.txt"),out,{ _,_ -> },::call)
                     val elapsed = SystemClock.elapsedRealtime() - start
                     val bytes = out.toByteArray()
                     val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-                    check(hash == args.getString("hash") && bytes.size == 1048576)
+                    check(hash == args.getString("hash") && bytes.size.toLong() == expected)
                     report("$round down $elapsed")
                     file.writeBytes(bytes)
                     val receipt = CompletableDeferred<String>()
@@ -72,7 +87,7 @@ class TransportLoopbackTest {
                     val parts = listOf(AttachmentTransfer.Part("sample.txt",file,bytes.size))
                     val ctor = AttachmentTransfer::class.java.constructors.single()
                     val transfer = if (legacy) ctor.newInstance(main,wire,thread,parts,65536,true,listener)
-                        else ctor.newInstance(main,wire,thread,parts,131072,true,4,listener)
+                        else ctor.newInstance(main,wire,thread,parts,if (installedCode >= 77) 262144 else 131072,true,4,listener)
                     val sentAt = SystemClock.elapsedRealtime()
                     (transfer as AttachmentTransfer).start()
                     val id = withTimeout(120000) { receipt.await() }

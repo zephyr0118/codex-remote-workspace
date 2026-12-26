@@ -959,7 +959,7 @@ internal class DashboardHost(
                             chatState.composer.attachments.isNotEmpty() || chatState.composer.preparing || chatState.composer.sending
                         } ?: false,
                         onSwitch = ::requestAccountSwitch,
-                        onRefresh = accounts::manualRefresh,
+                        onRefresh = accounts::manualRefresh, onRefreshAccount = accounts::refreshAccount,
                         onResumePanel = accounts::refresh, onDue = accounts::refreshDue, onPoll = accounts::poll,
                         onCheck = accounts::checkStatus,
                         onEndReview = accounts::endReview,

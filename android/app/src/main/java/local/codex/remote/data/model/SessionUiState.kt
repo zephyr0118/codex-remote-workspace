@@ -197,6 +197,7 @@ data class SessionUiState(
     val attachmentLimits: AttachmentLimits = AttachmentLimits(),
     val models: ModelListUiState = ModelListUiState(),
     val speedControl: Boolean = false,
+    val speedNotice: String = "",
     val queue: QueueUiState = QueueUiState(),
     val resolvingRequestId: String? = null,
     val answeringQuestion: String? = null,

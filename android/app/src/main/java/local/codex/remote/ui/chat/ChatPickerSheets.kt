@@ -209,7 +209,9 @@ fun ChatModelSheet(
             }
             val speedHelp = when {
                 model.isBlank() -> "选择支持 Fast 的模型后可使用 Fast。速度设置在开始新一轮时生效。"
-                speed == ResponseSpeed.FAST -> current?.fastDescription.orEmpty()
+                speed == ResponseSpeed.FAST -> current?.fastDescription.orEmpty().ifBlank {
+                    "无法核实 Fast 时使用标准速度，保留所选模型和推理强度。"
+                }
                 else -> "速度设置在开始新一轮时生效。"
             }
             if (speedHelp.isNotBlank()) Text(speedHelp, style = CodexTypography.captionMeta, color = colors.textSecondary)

@@ -410,6 +410,36 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun refreshOnlyTheLastAccount() {
+        val clock = 1798250400000L
+        val last = DesktopAccount("r", "r***@example.test", "", true, "available", null,
+            listOf(QuotaWindow(30, 10080, clock / 1000 + 69000, "codex/secondary", "cockpit", clock - 3600000)))
+        val first = last.copy(id = "c", label = "c***@example.test",
+            windows = listOf(QuotaWindow(39, 43200, clock / 1000 + 1100000, "codex/primary", "cockpit", clock)))
+        val state = mutableStateOf(DesktopAccounts("c", listOf(first,last), bridgeNowMs=clock,targetedQuota=true))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    CodexRemoteTheme(darkTheme = false) {
+                        local.codex.remote.ui.home.CockpitAccountDialog("电脑 A",
+                            AccountSwitchUiState("lab", state.value), true, false, { _, _ -> error("no switching") },
+                            { error("no bulk refresh") }, {}, {}, {}, onRefreshAccount = { id ->
+                                check(id == last.id)
+                                state.value = state.value.copy(accounts = listOf(first, last.copy(
+                                    windows = listOf(last.windows.single().copy(usedPercent=0,sampledAtMs=clock)))))
+                            })
+                    }
+                }
+            }
+            await("历史 · 剩余 70%", false)
+            capture("weekly-history")
+            tap("单独核实 r***@example.test 额度")
+            await("剩余 100%", false)
+            await("剩余 61%", false)
+            capture("weekly-confirmed")
+        }
+    }
+
     @Test fun quotaBoundaryIsNotARefill() {
         val clock = 1798250400000L
         val initial = DesktopAccount("a", "开发组", "工作区 A", true, "available", null,

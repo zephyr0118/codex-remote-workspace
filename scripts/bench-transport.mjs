@@ -22,9 +22,13 @@ const relay = spawn(process.argv[2],[],{windowsHide:true,stdio:"ignore",env:{
 }});
 const uploads = createAttachmentUploads(), downloads = createFileDownloads();
 const cwd = mkdtempSync(join(tmpdir(),"transport-")), threadId=randomUUID();
-const bytes=randomBytes(1024*1024);
+const large = process.argv[5]==="android" && ["26","48"].includes(process.argv[6]);
+const bytes=randomBytes((large || process.argv[6]==="8" ? Number(process.argv[6]) : 1)*1024*1024);
+const wireKiB = Number(process.argv[7] || 0);
+const sample = large ? "sample.apk" : "sample.txt";
+let wireFree=0, compact=0, blocks=0, uploadWire=0, uploadBlocks=0;
 const rpc=async()=>({thread:{cwd}});
-writeFileSync(join(cwd,"sample.txt"),bytes);
+writeFileSync(join(cwd,sample),bytes);
 const pending=new Map(), clients=[];
 let wire=0, requests=0;
 const rtt=Number(process.argv[3] || 120);
@@ -39,7 +43,13 @@ function connect(role, handler) {
     ws.onmessage=({data})=>{
       const frame=JSON.parse(data);
       if(frame.type==="ready") resolve(ws);
-      if(frame.sealed) handler(unseal(key,frame.sealed));
+      if(frame.sealed) {
+        const decoded=unseal(key,frame.sealed);
+        if(role==="desktop" && decoded.method==="remote/attachment/chunk"){
+          uploadWire+=data.length;uploadBlocks++;
+        }
+        handler(decoded);
+      }
     };
   });
 }
@@ -50,10 +60,10 @@ try {
   }
   const android = process.argv[5] === "android";
   let legacy = false;
-  const desktop=await connect("desktop",async ({id,method,params,acceptCompression})=>{
+  const desktop=await connect("desktop",async ({id,method,params,acceptCompression,acceptFile})=>{
     if (method==="remote/status") {
       legacy = params.legacy === true;
-      desktop.send(seal(key,{id,type:"result",ok:true,result:{features:{compression:["gzip"]}}}));
+      desktop.send(seal(key,{id,type:"result",ok:true,result:{features:{compression:["gzip"],compactUpload:process.argv[8]==="legacy"?undefined:"raw-v1"}}}));
       return;
     }
     if (android && method==="remote/attachment/chunk") {
@@ -63,17 +73,24 @@ try {
     const result = method.startsWith("remote/file/") ? await downloads.request(method,params,rpc)
       : await uploads[method.split("/").at(-1)](params,rpc);
     if (legacy && method==="remote/file/open") delete result.chunkBytes;
-    const msg=seal(key,{id,type:"result",ok:true,result},acceptCompression==="gzip");
+    const fileBlock = method==="remote/file/chunk" && acceptFile==="raw-v1" && process.argv[8]!=="legacy";
+    if(method==="remote/file/chunk")blocks++;
+    if(fileBlock)compact++;
+    const msg=seal(key,{id,type:"result",ok:true,result},acceptCompression==="gzip",fileBlock);
     wire+=msg.length;
-    setTimeout(()=>desktop.send(msg),rtt);
+    if (!wireKiB && !rtt) { desktop.send(msg); return; }
+    const now=performance.now();
+    wireFree=Math.max(wireFree,now)+(wireKiB?msg.length*1000/(wireKiB*1024):0);
+    setTimeout(()=>desktop.send(msg),rtt+wireFree-now);
   });
   if (android) {
     // Ephemeral loopback-only test data; no desktop profile or deployed relay.
     console.log(JSON.stringify({port:addr.split(":")[1],testToken:tokens.phone,
-      testKey:key.toString("base64url"),hash:digest(bytes),threadId}));
+      testKey:key.toString("base64url"),hash:digest(bytes),threadId,size:String(bytes.length),sample}));
     await Promise.race([wait(15*60000,undefined,{ref:false}),new Promise(resolve=>desktop.onclose=resolve),
       new Promise(resolve=>process.stdin.once("data",resolve))]);
     process.stdin.pause();
+    console.error(JSON.stringify({wire,blocks,compact,uploadWire,uploadBlocks}));
   } else {
   const phone=await connect("phone",({id,result})=>{pending.get(id)?.(result);pending.delete(id);});
   function call(method,params,compress=false){
@@ -141,5 +158,5 @@ try {
   for(const ws of clients) ws.close();
   uploads.close();downloads.clear();
   relay.kill();
-  unlinkSync(join(cwd,"sample.txt"));rmdirSync(cwd);
+  unlinkSync(join(cwd,sample));rmdirSync(cwd);
 }

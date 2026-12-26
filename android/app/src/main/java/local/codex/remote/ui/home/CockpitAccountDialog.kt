@@ -14,6 +14,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -74,6 +76,7 @@ internal fun CockpitAccountDialog(
     onResumePanel: (() -> Unit)? = null,
     onDue: () -> Unit = {},
     onPoll: () -> Unit = {},
+    onRefreshAccount: (String) -> Unit = {},
 ) {
     var target by remember(state.profile, state.catalog?.currentId, state.pending, online) { mutableStateOf<DesktopAccount?>(null) }
     var endReview by remember(state.profile) { mutableStateOf(false) }
@@ -144,6 +147,7 @@ internal fun CockpitAccountDialog(
                     val notice = when {
                         state.refreshError.isNotEmpty() -> state.refreshError
                         catalog != null && catalog.approvals > 0 -> "电脑有待审批或待输入的请求，请处理后刷新。"
+                        catalog != null && catalog.bridgeNowMs == null -> "旧桥接未提供采样时间，刷新可能仍是缓存。请更新电脑端并完全退出后重开 Codex。"
                         service.isNotEmpty() -> switchExplanation(service)
                         else -> ""
                     }
@@ -173,6 +177,11 @@ internal fun CockpitAccountDialog(
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically) {
                                     Text(account.label, Modifier.weight(1f), style = CodexTypography.listTitle)
+                                    if (catalog?.targetedQuota == true && online && (account.windows.isNotEmpty() || account.available || active)) {
+                                        IconButton(onClick = { onRefreshAccount(account.id) }, enabled = !account.syncing && !state.loading) {
+                                            Icon(Icons.Rounded.Refresh, "单独核实 ${account.label} 额度", tint = colors.accentPrimary)
+                                        }
+                                    }
                                     when {
                                         active -> Text("使用中", color = colors.statusOnline, style = CodexTypography.tabLabel)
                                         enabled -> Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "选择账号", tint = colors.accentPrimary)
@@ -258,7 +267,9 @@ private fun AccountQuota(account: DesktopAccount, now: Long, online: Boolean) {
     }
     for (window in account.windows) {
         val expired = window.expired(now)
-        val stale = !online || window.historical || account.quotaStatus == "stale"
+        val stale = !online || window.historical || account.quotaStatus == "stale" ||
+            window.readAtMs == null && window.sampledAtMs == null ||
+            window.sampledAtMs?.let { now - it > 600_000L } == true
         val bucket = window.key.substringBefore('/').takeUnless { it == "codex" || it.isEmpty() }
         val period = window.windowMinutes?.let {
             when {
@@ -289,6 +300,8 @@ private fun AccountQuota(account: DesktopAccount, now: Long, online: Boolean) {
     sources.singleOrNull()?.let { source(it) }
     val detail = when {
         account.syncing && online -> "正在同步额度…"
+        account.issue == "unchanged" -> "上游仍返回旧采样，暂未核实"
+        account.issue == "aged" -> "上次采样已超过 10 分钟，可单独核实"
         account.issue == "limited" -> "查询受限，请稍后刷新"
         account.issue == "timeout" -> "核实超时，请稍后刷新"
         account.issue == "unsupported" -> "此账号不支持查询额度"

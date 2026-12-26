@@ -25,10 +25,25 @@ export function decodeKey(value) {
   return key;
 }
 
-export function seal(key, message, compression = false) {
-  let plain = Buffer.from(JSON.stringify(message));
+// Only offered by a file/chunk caller. The authenticated outer envelope is
+// unchanged, but already-compressed APK bytes need no inner Base64 pass.
+function packFile(message) {
+  const { id, offset, sha256, data } = message.result;
+  if (message.type !== "result" || message.ok !== true || !uuid.test(message.id) || !uuid.test(id) ||
+      !Number.isSafeInteger(offset) || offset < 0 || !/^[a-f0-9]{64}$/u.test(sha256) ||
+      typeof data !== "string" || data.length > 393216) throw new Error("Invalid file block");
+  const header = Buffer.from(JSON.stringify({ request: message.id, id, offset, sha256 }));
+  const bytes = Buffer.from(data, "base64");
+  if (!bytes.length || bytes.length > 294912 || header.length > 512) throw new Error("Invalid file size");
+  const prefix = Buffer.from([0, 70, 49, 0, 0]);
+  prefix.writeUInt16BE(header.length, 3);
+  return Buffer.concat([prefix, header, bytes]);
+}
+
+export function seal(key, message, compression = false, fileBlock = false) {
+  let plain = fileBlock ? packFile(message) : Buffer.from(JSON.stringify(message));
   if (plain.length > plainLimit) throw new Error("内容超过单次传输上限");
-  if (compression && plain.length > 4096) {
+  if (!fileBlock && compression && plain.length > 4096) {
     const data = gzipSync(plain, { level: 1 }).toString("base64");
     // Keep result IDs readable after decryption for other paired devices using older clients.
     const header = message.type === "result" ? { type: "result", id: message.id, ok: message.ok } : {};
@@ -38,6 +53,21 @@ export function seal(key, message, compression = false) {
   const nonce = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   return JSON.stringify({ sealed: Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]).toString("base64") });
+}
+
+// Reconstruct only the upload operation. The client cannot inject a method,
+// destination path or a different set of parameters in a compact header.
+function unpackUpload(plain) {
+  if (plain.length < 7 || plain[1] !== 85 || plain[2] !== 49) throw new Error("Invalid block prefix");
+  const length = plain.readUInt16BE(3), start = 5 + length;
+  if (length > 512 || start >= plain.length || plain.length - start > 262144) throw new Error("Invalid upload size");
+  const { id, uploadId, epoch, offset } = JSON.parse(plain.toString("utf8", 5, start));
+  if (typeof id !== "string" || !uuid.test(id) || typeof uploadId !== "string" || !uuid.test(uploadId) ||
+      typeof epoch !== "string" || epoch.length > 128 || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error("Invalid upload header");
+  }
+  return { id, method: "remote/attachment/chunk", ...(epoch ? { epoch } : {}),
+    params: { uploadId, offset, data: plain.toString("base64", start) } };
 }
 
 export function unseal(key, sealed) {
@@ -50,6 +80,7 @@ export function unseal(key, sealed) {
   cipher.setAuthTag(frame.subarray(-16));
   const plain = Buffer.concat([cipher.update(frame.subarray(12, -16)), cipher.final()]);
   if (plain.length > plainLimit) throw new Error("加密内容过大");
+  if (plain[0] === 0) return unpackUpload(plain);
   const frameData = JSON.parse(plain.toString("utf8"));
   if (typeof frameData?.gzip !== "string") return frameData;
   const decoded = gunzipSync(Buffer.from(frameData.gzip, "base64"), { maxOutputLength: plainLimit });
@@ -275,10 +306,10 @@ export function connectRelay(config, receive, onPeer = () => {}, onConnection = 
       }
       return false;
     },
-    deliver(message, { gzip = false } = {}) {
+    deliver(message, { gzip = false, fileBlock = false } = {}) {
       const attempt = active;
       let sealed;
-      try { sealed = seal(key, message, gzip); } catch { return false; }
+      try { sealed = seal(key, message, gzip, fileBlock); } catch { return false; }
       // A request can arrive before the relay's presence update reaches this socket.
       if (attempt?.ready && !attempt.peer && message.type === "result" &&
           attempt.socket.readyState === WebSocket.OPEN && attempt.socket.bufferedAmount <= outboundHighWater) {

@@ -70,6 +70,7 @@ internal data class DesktopAccounts(
     val bridgeNowMs: Long? = null,
     val receivedAtMs: Long = System.currentTimeMillis(),
     val receivedTick: Long = elapsedNanos(),
+    val targetedQuota: Boolean = false,
 ) {
     fun now(tick: Long = elapsedNanos()) = (bridgeNowMs ?: receivedAtMs) +
         ((tick - receivedTick) / 1_000_000).coerceAtLeast(0)
@@ -97,7 +98,7 @@ internal data class DesktopAccounts(
             return DesktopAccounts((response.opt("currentId") as? String)?.takeIf { it.isNotEmpty() && it.length <= 160 }, accounts,
                 Json.string(response, "service").take(48), response.opt("runningSwitch") == true,
                 response.optInt("running").coerceAtLeast(0), response.optInt("approvals").coerceAtLeast(0),
-                response.optLong("bridgeNowMs").takeIf { it > 0 })
+                response.optLong("bridgeNowMs").takeIf { it > 0 }, targetedQuota = response.optBoolean("targetedQuota"))
         }
     }
 }
@@ -181,6 +182,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
     private var pending: PendingAccountSwitch? = null
     private var loadJob: Job? = null
     private var queuedRefresh = false
+    private var queuedTarget: String? = null
     private var loadMode = ""
     private var switchJob: Job? = null
 
@@ -227,20 +229,25 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
 
     fun refresh() = requestCatalog("")
     fun manualRefresh() = requestCatalog("refresh")
+    fun refreshAccount(id: String) = requestCatalog("refresh", id)
     fun refreshDue() = requestCatalog("due")
     fun poll() = requestCatalog("poll")
 
-    private fun requestCatalog(mode: String) {
+    private fun requestCatalog(mode: String, targetId: String? = null) {
         val marker = generation
         if (!matchesDesktop(marker) || !available() || pending != null) return
         if (loadJob?.isActive == true) {
-            if (mode == "refresh" && loadMode != "refresh") queuedRefresh = true
+            if (mode == "refresh" && loadMode != "refresh") {
+                queuedRefresh = true
+                queuedTarget = targetId
+            }
             return
         }
         queuedRefresh = false
         loadMode = mode
         val peer = repository.peerScope()
         val args = if (mode.isEmpty()) JSONObject() else Json.of(mode, true)
+        if (targetId != null) args.put("targetId", targetId)
         loadJob = viewModelScope.launch {
             status.value = status.value.copy(loading = mode != "poll")
             try {
@@ -262,7 +269,7 @@ internal class AccountSwitchViewModel(private val repository: RemoteRepository) 
                     status.value = status.value.copy(loading = false)
                     if (queuedRefresh && matchesDesktop(marker) && peer == repository.peerScope()) {
                         loadJob = null
-                        manualRefresh()
+                        requestCatalog("refresh", queuedTarget)
                     }
                 }
             }

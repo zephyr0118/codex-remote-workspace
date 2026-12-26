@@ -54,7 +54,7 @@
 
 ### 附件与下载
 
-- 在支持断点续传且明确公布 uploadWindow 时，手机可对同一 uploadId 连续发出最多 4 个 remote/attachment/chunk。公网单块不超过 128 KiB，局域网仍受 uploadChunkBytes 限制。桌面按接收顺序写入、验证偏移和重复块内容，仅在写入后返回 received。进度只累加连续确认的字节。临时失败先收齐在途响应、读取 remote/attachment/status，再从确认的前缀串行续传。上传完成不表示任务已执行。
+- 在支持断点续传且明确公布 uploadWindow 时，手机可对同一 uploadId 连续发出最多 4 个 remote/attachment/chunk。3.7.0 公网单块不超过 128 KiB。3.7.1 对支持并发及断点查询的桥接使用其 uploadChunkBytes，公网和局域网均不超过 256 KiB。桌面按接收顺序写入、验证偏移和重复块内容，仅在写入后返回 received。进度只累加连续确认的字节。临时失败先收齐在途响应、读取 remote/attachment/status，再从确认的前缀串行续传。上传完成不表示任务已执行。
 - 旧版没有窗口能力时使用串行确认。remote/file/open 可返回 chunkBytes，手机先并发读取最多 4 块，再按首块耗时调整，最多 8 块。旧桥接先探测一块。按 id、offset、长度和 SHA-256 校验，按序写入，校验失败不发布残缺文件。传输沿用 JSON / Base64，带宽统计应区分原文件与线上密文字节。
 - 会话变更废弃旧传输。发送、插入、停止、切号与审批的结果不确定时先核对原操作回执，禁止通过重新生成操作 ID 自动重发。
 
@@ -67,3 +67,11 @@ remote/account/list 的可选布尔参数 refresh 触发上游强刷，due 只�
 手机按电脑、账号作用域、桥接 epoch、事件 seq、threadId 和 turnId 核对结果。切换后重置订阅与可见缓存，隔离旧能力令牌。通过 currentAccountOnly 的目录检查后才转发线程内容。切换期间到达的请求只在同一 app-server 生命周期内保留，重新确认权限后换用新 requestId。进程重启后以新进程实际提供的请求为准。
 
 turn/interrupt 返回成功仅确认操作收到。turn/completed 的明确状态和对应轮次的历史是终态证据。没有完成时间的 interrupted 历史、非标准 cancelled、监听中断和空快照不能单独证明停止。手机保留待核实线索，同一轮后续流可恢复执行显示。按账号隔离待核实任务和未读标记。协议依据见 [Codex app-server 文档](https://developers.openai.com/codex/app-server/) 与本机 0.180.0-alpha.5 导出的 schema。accountSession/list 和 accountSession/switch 属实验能力，不能假定每台电脑支持。
+
+### 3.7.1 双向文件分块
+
+外层仍为原有的加密 JSON 信封，中转无须升级。手机对每个 remote/file/chunk 请求在顶层携带 acceptFile 值 raw-v1。仅成功的文件读取可以使用紧凑回复。电脑在 remote/status 的 features 中标出 compactUpload 值 raw-v1 后，手机才能对 remote/attachment/chunk 使用紧凑请求。断开时清除该能力。未协商时使用原 JSON。无固定每秒速率限制，窗口、单帧大小、内存队列、磁盘确认、失败后的退避及超时仍有效。
+
+认证解密后的明文首三字节依次为 00 46 31（下载）或 00 55 31（上传），随后两字节为无符号大端头长度，UTF-8 JSON 头至多 512 字节，余下为非空分块原始字节。下载头包含 request、id、offset、sha256，分别为请求编号、下载编号、偏移和该块摘要，块长不超过 288 KiB。上传头包含 id、uploadId、offset、epoch，块长不超过 256 KiB。桥接只重建上传分块操作，继续按原会话、归属、偏移及文件限制检查。下载端仍校验编号、偏移、长度与摘要。失败回复沿用普通格式。
+
+remote/account/list 返回 targetedQuota 为 true 时，refresh 为 true 可带 targetId（当前列表中的不透明账号编号）只刷新指定账号。未匹配时不会转为刷新全部。采样超过 10 分钟提示历史。强刷仍收到旧采样提示未核实。重置日期允许上游修正，已有新周期不会被过期窗口覆盖。

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 
-export const BRIDGE_VERSION = "3.7.0";
+export const BRIDGE_VERSION = "3.7.1";
 
 const sha256HexPattern = /^[0-9a-f]{64}$/iu;
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");

@@ -244,6 +244,12 @@ internal fun ChatScreen(
         val current = sheet as? ChatOverlay.Approval
         if (current != null && state.pending.none { it.id == current.id }) closeSheet()
     }
+    LaunchedEffect(state.speedNotice) {
+        if (state.speedNotice.isNotBlank()) {
+            snackbar.showSnackbar(state.speedNotice)
+            viewModel.clearSpeedNotice()
+        }
+    }
     LaunchedEffect(state.actionError) {
         if (state.actionError.isNotEmpty() && sheet !is ChatOverlay.Approval) {
             snackbar.showSnackbar(state.actionError)

@@ -104,6 +104,7 @@ public final class RemoteLink {
     private boolean lanProofSent;
     private boolean relayHeartbeat;
     private boolean gzip;
+    private boolean compactUpload;
     private long probeStarted = -1;
     private int consecutiveMissedProbes;
     private boolean handoverProbe;
@@ -494,9 +495,14 @@ public final class RemoteLink {
             if (frame.optBoolean("ok")) {
                 Object result = frame.opt("result");
                 JSONObject value = result instanceof JSONObject object ? object : Json.of("value", result);
+                if (value.opt("rawBlock") instanceof byte[] && !"remote/file/chunk".equals(item.method)) {
+                    item.callback.done(null, "文件请求不匹配。", "INVALID_RESULT");
+                    return;
+                }
                 if ("remote/status".equals(item.method)) {
                     JSONObject features = value.optJSONObject("features");
                     var formats = features == null ? null : features.optJSONArray("compression");
+                    compactUpload = features != null && "raw-v1".equals(features.optString("compactUpload"));
                     gzip = formats != null && "gzip".equals(formats.optString(0));
                 }
                 item.callback.done(value, null, null);
@@ -624,15 +630,16 @@ public final class RemoteLink {
         // File chunks already carry Base64. Repacking compressed binaries as gzip
         // plus another Base64 envelope wastes CPU on the desktop event loop.
         JSONObject plain = Json.of("id", id, "method", method, "params", params);
-        if (!"remote/file/chunk".equals(method)) {
-            try { plain.put("acceptCompression", "gzip"); }
-            catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
-        }
+        try {
+            if ("remote/file/chunk".equals(method)) plain.put("acceptFile", "raw-v1");
+            else plain.put("acceptCompression", "gzip");
+        } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         if (epoch != null) {
             try { plain.put("epoch", epoch); }
             catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
         SecretKeySpec key = config.wireKey;
+        boolean raw = compactUpload && "remote/attachment/chunk".equals(method);
         boolean compress = gzip && !"remote/attachment/chunk".equals(method);
         Pending operation = new Pending(complete, expiry, method, new AtomicBoolean());
         pending.put(id, operation);
@@ -648,7 +655,7 @@ public final class RemoteLink {
         encryption.execute(() -> {
             if (operation.cancelled.get()) return;
             try {
-                String encrypted = seal(plain, key, compress);
+                String encrypted = raw ? sealBytes(WirePayload.encodeUpload(plain), key) : seal(plain, key, compress);
                 main.post(() -> {
                     if (pending.get(id) != operation || target != socket) return;
                     if (!target.send(encrypted)) {
@@ -744,12 +751,16 @@ public final class RemoteLink {
 
     private void setState(State state, String detail) {
         if (this.state == state && state == State.ONLINE) return;
+        if (state != State.ONLINE) compactUpload = false;
         this.state = state;
         listener.onState(state, detail);
     }
 
     static String seal(JSONObject frame, SecretKeySpec key, boolean gzip) throws Exception {
-        byte[] plain = WirePayload.encode(frame, gzip);
+        return sealBytes(WirePayload.encode(frame, gzip), key);
+    }
+
+    private static String sealBytes(byte[] plain, SecretKeySpec key) throws Exception {
         byte[] iv = new byte[12];
         RANDOM.nextBytes(iv);
         Cipher cipher = CIPHERS.get();

@@ -723,7 +723,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
         (name !== projectCreate || supportsProjectPicker()) && (name !== workspaceList || workspace.enabled) &&
         (name !== workspaceProject || supportsWorkspaceProject())),
       experimental,
-      features: { serviceTiers: true, compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
+      features: { serviceTiers: true, compactUpload: "raw-v1", compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
         sidebar: { incremental: true, threadMetadata: true, paged: true }, wakeNotifications: true,
         ...(accountSwitch ? { accountSwitch: true } : {}) },
       };
@@ -769,7 +769,11 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (closed || !object(command) || typeof command.id !== "string" || !uuid.test(command.id) ||
         !(remoteMethods.includes(command.method) || accountSwitch && accountMethods.includes(command.method))) return;
     const { id, method } = command;
-    const reply = (message) => deliver(message, { gzip: command.acceptCompression === "gzip" && message.ok === true });
+    const reply = (message) => deliver(message, {
+      gzip: command.acceptCompression === "gzip" && message.ok === true,
+      ...(method === "remote/file/chunk" && command.acceptFile === "raw-v1" && message.ok === true
+        ? { fileBlock: true } : {}),
+    });
     const reject = (code, error) => reply({ type: "result", id, ok: false, code, error });
     const params = command.params ?? {};
     if (!object(params)) { reject("INVALID_PARAMS", "操作参数格式无效"); return; }

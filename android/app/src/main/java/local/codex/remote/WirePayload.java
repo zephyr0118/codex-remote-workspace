@@ -25,7 +25,37 @@ final class WirePayload {
         return packed.length < plain.length ? packed : plain;
     }
 
+    static byte[] encodeUpload(JSONObject command) throws Exception {
+        JSONObject params = command.getJSONObject("params");
+        byte[] header = Json.of("id", command.getString("id"), "epoch", command.optString("epoch", ""),
+            "uploadId", params.getString("uploadId"), "offset", params.getInt("offset"))
+            .toString().getBytes(StandardCharsets.UTF_8);
+        byte[] data = Base64.getDecoder().decode(params.getString("data"));
+        if (header.length > 512 || data.length == 0 || data.length > 262144) throw new TooLarge();
+        return java.nio.ByteBuffer.allocate(5 + header.length + data.length)
+            .put((byte) 0).put((byte) 'U').put((byte) '1').putShort((short) header.length)
+            .put(header).put(data).array();
+    }
+
     record Decoded(JSONObject frame, int chars) {}
+
+    // Called after the same authenticated decryption as regular JSON. Rebuild
+    // only a successful file reply, never arbitrary commands or notifications.
+    private static Decoded decodeFileBlock(byte[] plain) throws Exception {
+        if (plain.length < 7 || plain[1] != 'F' || plain[2] != '1') throw new IllegalArgumentException("Bad file prefix");
+        int length = (plain[3] & 255) * 256 + (plain[4] & 255);
+        int start = 5 + length;
+        if (length > 512 || start >= plain.length || plain.length - start > 294912) throw new TooLarge();
+        JSONObject meta = new JSONObject(new String(plain, 5, length, StandardCharsets.UTF_8));
+        String request = meta.getString("request"), id = meta.getString("id"), hash = meta.getString("sha256");
+        long offset = meta.getLong("offset");
+        if (!java.util.UUID.fromString(request).toString().equalsIgnoreCase(request) ||
+            !java.util.UUID.fromString(id).toString().equalsIgnoreCase(id) ||
+            offset < 0 || !hash.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Bad file header");
+        JSONObject result = Json.of("id", id, "offset", offset, "sha256", hash,
+            "rawBlock", java.util.Arrays.copyOfRange(plain, start, plain.length));
+        return new Decoded(Json.of("type", "result", "ok", true, "id", request, "result", result), plain.length);
+    }
 
     static JSONObject decode(byte[] plain) throws Exception {
         return decodeSized(plain).frame();
@@ -33,6 +63,7 @@ final class WirePayload {
 
     static Decoded decodeSized(byte[] plain) throws Exception {
         if (plain.length > MAX_PLAIN_BYTES) throw new TooLarge();
+        if (plain.length > 0 && plain[0] == 0) return decodeFileBlock(plain);
         String json = new String(plain, StandardCharsets.UTF_8);
         JSONObject frame = new JSONObject(json);
         String gzip = Json.string(frame, "gzip");

@@ -69,25 +69,38 @@ function safeQuota(result, source = "cockpit") {
 }
 
 // A reset belongs to a bucket and slot. Do not roll the entire account forward.
-function mergeQuota(previous, next, at) {
+const maxQuotaAge = 10 * 60_000;
+function mergeQuota(previous, next, at, force) {
+  const sampled = next?.sampledAtMs;
+  const aged = sampled && at - sampled > maxQuotaAge;
+  const unchanged = force && sampled && at - sampled > 30_000 &&
+    previous?.sampledAtMs && sampled <= previous.sampledAtMs;
+  let rejected = false;
   const old = new Map(previous?.windows.map(w => [w.key, w]));
   const windows = [];
   for (const window of next?.windows ?? []) {
     const prior = old.get(window.key);
     old.delete(window.key);
-    if (prior && (prior.resetsAt && window.resetsAt && prior.resetsAt > window.resetsAt ||
-        prior.sampledAtMs && next.sampledAtMs && prior.sampledAtMs > next.sampledAtMs)) {
-      windows.push(prior);
+    // A reset is a forecast, not a sequence number. A newer observation can
+    // correct it backwards, but a past cycle must never replace a live one.
+    const earlierReset = prior?.resetsAt && window.resetsAt && prior.resetsAt > window.resetsAt;
+    const newer = prior?.sampledAtMs && sampled && sampled > prior.sampledAtMs;
+    if (prior && ((earlierReset && (!newer || window.resetsAt * 1000 <= at)) ||
+        (prior.sampledAtMs && (sampled ? prior.sampledAtMs > sampled : prior.source === "cockpit")) ||
+        (prior.usedPercent != null && window.usedPercent == null && prior.resetsAt === window.resetsAt))) {
+      rejected = true;
+      windows.push({ ...prior, historical: true });
     } else {
       windows.push({ ...window, source: next.source, readAtMs: at,
         ...(next.sampledAtMs ? { sampledAtMs: next.sampledAtMs } : {}),
-        ...(next.status !== "available" ? { historical: true } : {}) });
+        ...(next.status !== "available" || aged || unchanged ? { historical: true } : {}) });
     }
   }
   for (const prior of old.values()) windows.push({ ...prior, historical: true });
   const sampledAtMs = Math.max(0, ...windows.map(w => w.sampledAtMs ?? 0));
   return { ...next, status: next?.status ?? "failed", windows: windows.slice(0, 16),
-    ...(sampledAtMs ? { sampledAtMs } : {}), readAtMs: at };
+    ...(sampledAtMs ? { sampledAtMs } : {}), readAtMs: at,
+    ...(!next?.issue && (unchanged || rejected || aged) ? { issue: force ? "unchanged" : "aged" } : {}) };
 }
 
 function createReceipts(directory, now) {
@@ -416,7 +429,8 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
               : /TIMEOUT/.test(code) ? "timeout" : /UNSUPPORTED|-32601/.test(code) ? "unsupported" : "offline" };
           }
           if (closed || generation !== readGeneration || jobs.get(key) !== job) return;
-          samples.set(key, { ...mergeQuota(samples.get(key), result, now()), forced: force });
+          samples.set(key, { ...mergeQuota(samples.get(key), result, now(), force), forced: force,
+            forcedAt: force ? now() : samples.get(key)?.forcedAt });
         } finally {
           if (jobs.get(key) === job) jobs.delete(key);
           resolve();
@@ -428,7 +442,7 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
     return job.promise;
   }
 
-  async function list({ refresh = false, poll = false, due = false } = {}) {
+  async function list({ refresh = false, poll = false, due = false, targetId } = {}) {
     const native = await snapshot(true);
     const generation = readGeneration;
     const { combined, service } = await targets(native);
@@ -437,16 +451,18 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
     const keys = new Set([nativeKey, ...entries.map(e => e.sourceId).filter(Boolean)]);
     for (const key of samples.keys()) if (!keys.has(key)) samples.delete(key);
     const reads = [];
+    const single = refresh === true && typeof targetId === "string";
     if (poll !== true && !changing) {
-      if (native.accountId) reads.push(sample(nativeKey, refresh === true || due === true, generation, async () =>
+      if (native.accountId && (!single || native.accountId === targetId)) reads.push(sample(nativeKey, refresh === true || due === true, generation, async () =>
         safeQuota(await rpc("account/rateLimits/read", {}), "codex")));
       for (const entry of entries) {
         const key = entry.sourceId;
-        if (!key || !provider?.quota) continue;
+        if (!key || !provider?.quota || (single && entry.id !== targetId)) continue;
         const old = samples.get(key) ?? entry.quota;
         const expired = old?.windows.some(w => w.resetsAt && w.resetsAt * 1000 <= now());
         if (due && !expired) continue;
-        const force = refresh === true || !!expired && (!old.forced || now() - old.readAtMs >= 30000);
+        const aged = old?.sampledAtMs && now() - old.sampledAtMs > maxQuotaAge;
+        const force = refresh === true || !!(expired || aged) && (!old.forcedAt || now() - old.forcedAt >= (expired ? 30_000 : maxQuotaAge));
         reads.push(sample(key, force, generation, async () => safeQuota(await provider.quota(key, { refresh: force }))));
       }
     }
@@ -456,7 +472,7 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
     if (closed || generation !== readGeneration || currentId !== native.accountId) throw newFault("ACCOUNT_CHANGED", messages.ACCOUNT_CHANGED);
     const bridgeNowMs = now();
     const live = samples.get(nativeKey);
-    return { bridgeNowMs, runningSwitch: true, ...activity(), ...(service ? { service } : {}),
+    return { bridgeNowMs, targetedQuota: true, runningSwitch: true, ...activity(), ...(service ? { service } : {}),
       ...(native.accountId ? { currentId: native.accountId } : {}), accounts: entries.map((entry) => {
       const cached = samples.get(entry.sourceId);
       let quota = cached?.windows.length ? cached : entry.quota ?? cached;
@@ -467,7 +483,8 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
           const windows = live.windows.map(w => {
             const alt = other.get(w.key);
             other.delete(w.key);
-            return alt?.resetsAt > w.resetsAt && alt.usedPercent != null ? alt : w;
+            return alt?.usedPercent != null && !alt.historical &&
+              (w.historical || w.usedPercent == null || (w.resetsAt * 1000 <= bridgeNowMs && alt.resetsAt * 1000 > bridgeNowMs)) ? alt : w;
           });
           quota = { ...live, windows: [...windows, ...other.values()] };
         } else quota = { ...quota, ordinaryUsageAllowed: live.ordinaryUsageAllowed };

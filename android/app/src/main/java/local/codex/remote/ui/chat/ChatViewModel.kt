@@ -346,6 +346,7 @@ class ChatViewModel(
     }
     fun replaceAttachments(attachments: List<AttachmentUiState>) { editComposer { it.copy(attachments = attachments.toList()) } }
     fun setUploadProgress(progress: UploadProgress?) { editComposer { it.copy(upload = progress) } }
+    fun clearSpeedNotice() { mutableState.update { it.copy(speedNotice = "") } }
     fun clearActionError() { mutableState.update { it.copy(actionError = "") } }
 
     fun hasUnfinishedComposerWork(): Boolean = with(uiState.value) {
@@ -993,7 +994,7 @@ class ChatViewModel(
         mutableState.update { it.copy(history = HistoryUiState(), resolvingRequestId = null, answeringQuestion = null, quotaExhausted = false,
             responseStartedAt = null, completedResponse = null, completedThinking = null,
             composer = it.composer.copy(sending = false, upload = null, preparing = false),
-            models = it.models.copy(loading = false), queue = it.queue.copy(loading = false, actionInProgress = null), output = null) }
+            models = ModelListUiState(), queue = it.queue.copy(loading = false, actionInProgress = null), output = null) }
         queueJob?.cancel()
         queueJob = null
         queueRefreshAgain = false
@@ -1125,9 +1126,11 @@ class ChatViewModel(
         }
     }
 
-    fun loadModels() {
+    fun loadModels() = requestModels(false)
+
+    private fun requestModels(force: Boolean) {
         val currentScope = repository.peerScope()
-        repository.getCachedModels(currentScope)?.let { cached ->
+        if (!force) repository.getCachedModels(currentScope)?.let { cached ->
             mutableState.update { it.copy(models = ModelListUiState(cached)) }
             return
         }
@@ -1142,7 +1145,7 @@ class ChatViewModel(
                 while (models.size < 500 && cursors.size < 16 && cursors.add(cursor)) {
                     val args = Json.of("limit", 60)
                     if (cursor.isNotEmpty()) args.put("cursor", cursor)
-                    val result = repository.call("model/list", args)
+                    val result = repository.readForPeer(currentScope, "model/list", args)
                     for (row in Json.rows(result.optJSONArray("data"))) {
                         val id = Json.first(Json.string(row, "model"), Json.string(row, "id"))
                         if (id.isEmpty() || row.optBoolean("hidden")) continue
@@ -1161,6 +1164,7 @@ class ChatViewModel(
                     if (cursor.isEmpty()) break
                 }
                 val list = models.values.toList()
+                if (requestGeneration != generation || currentScope != repository.peerScope()) return@launch
                 repository.putCachedModels(currentScope, list)
                 if (requestGeneration == generation) mutableState.update { it.copy(models = ModelListUiState(list)) }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -1196,19 +1200,7 @@ class ChatViewModel(
             return
         }
         val modelSettings = original ?: composer
-        val serviceTier = if (mode == SendMode.START) {
-            val state = uiState.value
-            when (modelSettings.speed) {
-                ResponseSpeed.DESKTOP -> null
-                ResponseSpeed.STANDARD -> "default"
-                ResponseSpeed.FAST -> state.models.items.firstOrNull { it.id == modelSettings.model }?.fastTier
-            }.also { tier ->
-                if (modelSettings.speed != ResponseSpeed.DESKTOP && (!state.speedControl || tier == null)) {
-                    errorMessage("当前桌面连接或模型无法使用此速度设置，请重新选择。")
-                    return
-                }
-            }
-        } else null
+        val modelScope = repository.peerScope()
         val limits = uiState.value.attachmentLimits
         val staged = selected.mapNotNull { item -> item.snapshot?.let { AttachmentTransfer.Part(item.state.name, it, item.bytes) } }
         if (selected.size > limits.maxCount || selected.filter { it.snapshot == null }.sumOf { it.bytes } > limits.maxInlineBytes ||
@@ -1223,8 +1215,8 @@ class ChatViewModel(
         val wire = epochCallbacks(requestEpoch, requestProfile)
         val resumable = supports("remote/attachment/status")
         val window = if (resumable) limits.uploadWindow else 1
-        val attachmentChunk = if (repository.connection.value.lanMode) limits.chunkBytes
-            else minOf(limits.chunkBytes, if (window > 1) 128 * 1024 else 64 * 1024)
+        val attachmentChunk = if (window > 1 || repository.connection.value.lanMode) limits.chunkBytes
+            else minOf(limits.chunkBytes, 64 * 1024)
         editComposer { it.copy(sending = true) }
         mutableState.update { it.copy(answeringQuestion = question, actionError = "") }
         val requestGeneration = generation
@@ -1233,6 +1225,14 @@ class ChatViewModel(
             var consumed = false
             var waitingForReceipt = false
             try {
+                // An unopened picker must not block a restored Fast draft.
+                if (mode == SendMode.START && modelSettings.speed == ResponseSpeed.FAST && uiState.value.speedControl &&
+                    repository.getCachedModels(modelScope)?.firstOrNull { it.id == modelSettings.model }?.fastTier == null) {
+                    requestModels(true)
+                    withTimeoutOrNull(4000) { modelJob?.join() }
+                }
+                if (closed || requestGeneration != generation || modelScope != repository.peerScope() ||
+                    !sameUploadPeer(requestEpoch, requestProfile)) throw RemoteException("连接已变化，请核对原会话。")
                 if (staged.isNotEmpty()) ids = upload(staged, attachmentChunk, resumable, window, wire)
                 if (closed || requestGeneration != generation || !sameUploadPeer(requestEpoch, requestProfile) ||
                     (mode == SendMode.START && turnIsActive()) || (mode == SendMode.STEER && active != timeline.activeTurn()) ||
@@ -1246,11 +1246,12 @@ class ChatViewModel(
                     else -> Json.of("threadId", threadId, "input", input, "clientUserMessageId", clientId)
                 }
                 if (mode == SendMode.STEER) args.put("expectedTurnId", active)
-                if (mode == SendMode.START && modelSettings.model.isNotEmpty()) {
-                    args.put("model", modelSettings.model)
-                    if (modelSettings.effort.isNotEmpty()) args.put("effort", modelSettings.effort)
-                }
-                if (serviceTier != null) args.put("serviceTier", serviceTier)
+                if (modelScope != repository.peerScope()) throw RemoteException("账号已变化，请核对原会话。")
+                val speedNotice = if (mode == SendMode.START) {
+                    val model = repository.getCachedModels(modelScope)?.firstOrNull { it.id == modelSettings.model }
+                    applyTurnSettings(args, modelSettings.model, modelSettings.effort, modelSettings.speed,
+                        uiState.value.speedControl, model?.fastTier)
+                } else ""
                 setUploadProgress(null)
                 val revision = timeline.revision()
                 val precedingItem = if (mode == SendMode.STEER) timeline.lastChatItemInTurn(active) else ""
@@ -1259,7 +1260,7 @@ class ChatViewModel(
                 val response = receipt.result
                 consumed = true
                 if (requestGeneration != generation) return@launch
-                mutableState.update { it.copy(uncertainOperationId = null) }
+                mutableState.update { it.copy(uncertainOperationId = null, speedNotice = speedNotice) }
                 if (mode == SendMode.QUEUE) refreshQueue() else {
                     val receivedTurn = response.optJSONObject("turn")
                     receivedTurn?.let { timeline.syncLatestTurn(it, revision) }
@@ -1440,7 +1441,9 @@ class ChatViewModel(
             checkConnection()
             receiveFile(args, out, progress) { method, params ->
                 if (method == "remote/file/open") opened ?: repository.readForPeer(peer, method, params)
-                else repository.readForPeer(peer, method, params)
+                else repository.readForPeer(peer, method, params).also {
+                    downloads.compactTransfer = it.opt("rawBlock") is ByteArray
+                }
             }
         }
     }

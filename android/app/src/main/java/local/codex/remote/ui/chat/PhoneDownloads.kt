@@ -39,7 +39,7 @@ internal data class PhoneFile(val source: String, val name: String, val bitmap: 
 }
 
 internal data class FileProgress(val file: PhoneFile, val done: Long = 0, val total: Long = -1,
-    val uri: Uri? = null, val error: String = "", val savedName: String = "", val bytesPerSecond: Long = 0)
+    val uri: Uri? = null, val error: String = "", val savedName: String = "", val bytesPerSecond: Long = 0, val compact: Boolean? = null)
 
 // Eight 288 KiB blocks fit in the existing 4 MiB inbound queue after Base64,
 // leaving room for messages. Never buffer the whole download in memory.
@@ -58,7 +58,7 @@ internal suspend fun receiveFile(args: JSONObject, output: OutputStream, progres
     suspend fun fetch(offset: Long, expected: Int? = null): ByteArray {
         val chunk = call("remote/file/chunk", Json.of("threadId", thread, "id", id, "offset", offset))
         currentCoroutineContext().ensureActive()
-        val bytes = decoder.decode(chunk.getString("data"))
+        val bytes = chunk.opt("rawBlock") as? ByteArray ?: decoder.decode(chunk.getString("data"))
         val sha = chunk.getString("sha256")
         check(chunk.getString("id") == id && chunk.getLong("offset") == offset &&
             bytes.isNotEmpty() && bytes.size <= size - offset && (expected == null || bytes.size == expected) &&
@@ -132,11 +132,13 @@ internal class PhoneDownloads(private val scope: CoroutineScope) {
     val state = MutableStateFlow<FileProgress?>(null)
     private var job: Job? = null
     var pending: PhoneFile? = null
+    @Volatile var compactTransfer: Boolean? = null
 
     fun start(context: Context, file: PhoneFile, destination: Uri?,
         prepare: suspend () -> String, remote: suspend (OutputStream, (Long, Long) -> Unit) -> Unit) {
         if (job?.isActive == true) return
         val resolver = context.contentResolver
+        compactTransfer = null
         state.value = FileProgress(file)
         job = scope.launch(Dispatchers.IO) {
             var uri = destination
@@ -168,7 +170,7 @@ internal class PhoneDownloads(private val scope: CoroutineScope) {
                             lastBytes = n
                         }
                         startedWriting = n > 0
-                        state.value = FileProgress(file, n, size, bytesPerSecond = speed)
+                        state.value = FileProgress(file, n, size, bytesPerSecond = speed, compact = compactTransfer)
                     }
                 }
                 checkNotNull(resolver.openOutputStream(target, "w")).buffered(128 * 1024).use { out ->
@@ -246,6 +248,16 @@ internal fun DownloadStatus(downloads: PhoneDownloads, retry: (PhoneFile) -> Uni
                         Text(Formatter.formatShortFileSize(context, value.done) +
                             if (value.total > 0) " / " + Formatter.formatShortFileSize(context, value.total) else "")
                         if (value.bytesPerSecond > 0) Text(Formatter.formatShortFileSize(context, value.bytesPerSecond) + "/s")
+                    }
+                    if (value.compact != null && value.done > 0 && value.done < value.total) {
+                        val seconds = (value.total - value.done) / value.bytesPerSecond.coerceAtLeast(1)
+                        val eta = when {
+                            value.bytesPerSecond <= 0 || seconds < 2 -> ""
+                            seconds < 60 -> " · 约剩 $seconds 秒"
+                            else -> " · 约剩 ${seconds / 60} 分 ${seconds % 60} 秒"
+                        }
+                        Text(if (value.compact == true) "加密分块$eta" else "兼容传输$eta，更新电脑桥接并重启 Codex 可减少流量。",
+                            style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
