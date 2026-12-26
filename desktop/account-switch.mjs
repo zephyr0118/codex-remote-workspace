@@ -223,7 +223,8 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
       accountWorkspace === active.selectedWorkspaceAccountId && active.workspaces?.length === 1 &&
       active.workspaces[0]?.accountId === accountWorkspace && mailbox(account.email) === mailbox(active.email) &&
       sessions.sessions.length === rows.length && rows.filter((item) => mailbox(item.email) === mailbox(email)).length === 1;
-    return { verified, accountId, accounts, identity, email, singleWorkspace };
+    return { verified, accountId, accounts, identity, email, singleWorkspace,
+      providerOnly: ["apiKey", "amazonBedrock", "gcp"].includes(account?.type) };
   }
 
   async function selectedSource(native) {
@@ -646,6 +647,8 @@ export function createAccountSwitch({ rpc, checkIdle, activity = () => ({}), onO
     get busy() { return !!job || changing || inFlight(); },
     get committing() { return changing || inFlight(); },
     get verifiedScope() { return cached?.verified === true; },
+    get verifiedOwner() { return cached?.verified ? cached.accountId : undefined; },
+    get providerOnly() { return cached?.providerOnly === true; },
     observe() {
       invalidate();
       return snapshot(true).catch(() => undefined);

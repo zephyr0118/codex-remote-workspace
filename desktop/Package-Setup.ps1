@@ -29,6 +29,8 @@ try {
         'Add-Computer.cmd' = 'setup/Add-Computer.cmd'
         'Show-PhoneQr.ps1' = 'setup/Show-PhoneQr.ps1'
         'Check-BridgeUpdate.ps1' = 'setup/Check-BridgeUpdate.ps1'
+        'Set-LocalHistory.ps1' = 'setup/Set-LocalHistory.ps1'
+        '设置本机会话范围.cmd' = 'setup/设置本机会话范围.cmd'
         'Set-CockpitAccountSwitch.ps1' = 'setup/Set-CockpitAccountSwitch.ps1'
         'Start-CockpitSwitchWorker.ps1' = 'setup/Start-CockpitSwitchWorker.ps1'
         'Start-InstalledCodex.ps1' = 'setup/Start-InstalledCodex.ps1'

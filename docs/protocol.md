@@ -64,7 +64,15 @@ remote/account/list 的可选布尔参数 refresh 触发上游强刷，due 只�
 
 ### 切号与终态
 
-手机按电脑、账号作用域、桥接 epoch、事件 seq、threadId 和 turnId 核对结果。切换后重置订阅与可见缓存，隔离旧能力令牌。通过 currentAccountOnly 的目录检查后才转发线程内容。切换期间到达的请求只在同一 app-server 生命周期内保留，重新确认权限后换用新 requestId。进程重启后以新进程实际提供的请求为准。
+手机按电脑、账号作用域、桥接 epoch、事件 seq、threadId 和 turnId 核对结果。切换后重置订阅与可见缓存，隔离旧能力令牌。启用切号的电脑默认使用 `currentAccountOnly: true` 核对目录与单条会话。切换期间到达的请求只在同一 app-server 生命周期内保留，重新确认权限后换用新 requestId。进程重启后以新进程实际提供的请求为准。
+
+**个人电脑可选的本机历史共享**
+
+从 3.7.4 起，Windows 正式包的「设置本机会话范围.cmd」可在每台电脑切换该选项。`remote/account/list.localThreadHistory` 是当前生效范围，旧桥接缺失该字段时手机不推断范围。在启用账号切换的 Windows 桥接安装目录中，本机用户可创建普通文件 `local-history.enabled`，内容仅为 `paired-local-history-v1`（UTF-8 无 BOM）。删除此文件可恢复默认隔离。两种操作均在下次正常重启 Codex 后生效。安装包不包含该文件，手机和中转无权更改该配置。授权覆盖这台桥接已配对的手机。关闭后不会追溯删除已交付给手机的历史副本。
+
+核实当前 ChatGPT 身份后，`remote/status.features.localThreadHistory` 为 true。目录、归档、搜索、按 ID 打开和实时事件以本机 Codex 返回的可用主会话为限。`thread/list` 使用 `currentAccountOnly: false` 与 `modelProviders: []`，`thread/search` 只调整前者。临时会话、附属会话与子代理不列入。仅使用 API Key 等提供方凭据时保留原目录范围。退出登录时不开放共享。
+
+手机可读取和恢复旧会话，并以当前账号发起新一轮。继续沿用原有发送确认、运行中检查、操作去重与账号切换屏障。共享目录不授权回退、修改权限或处理旧账号的审批与提问。新一轮的控制权依据同一 epoch 内实际收到的 `turn/start` 回执和对应 turnId 核对。切号不会迁移草稿、待发消息、审批凭据或旧事件。可运行 `node --test desktop/account-switch.test.mjs` 使用隔离数据回归。
 
 turn/interrupt 返回成功仅确认操作收到。turn/completed 的明确状态和对应轮次的历史是终态证据。没有完成时间的 interrupted 历史、非标准 cancelled、监听中断和空快照不能单独证明停止。手机保留待核实线索，同一轮后续流可恢复执行显示。按账号隔离待核实任务和未读标记。协议依据见 [Codex app-server 文档](https://developers.openai.com/codex/app-server/) 与本机 0.180.0-alpha.5 导出的 schema。accountSession/list 和 accountSession/switch 属实验能力，不能假定每台电脑支持。
 

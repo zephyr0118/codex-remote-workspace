@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { relative } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { attachmentUploadLimits, conversationHistory, createAttachmentUploads, createSelectedProject, documentAttachments, execute, methods, object, permissionSummary, projectName } from "./operations.mjs";
 import { plainLimit, uuid } from "./protocol.mjs";
 import { accountMethods, createAccountSwitch } from "./account-switch.mjs";
@@ -86,6 +87,16 @@ function removeUnpublishedDetails(value) {
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, removeUnpublishedDetails(entry)]));
 }
 
+// This is a local installation choice. Never accept it from the phone or a relay.
+function localHistoryEnabled(directory) {
+  if (!directory) return false;
+  try {
+    const path = join(directory, "local-history.enabled");
+    const stat = lstatSync(path);
+    return stat.isFile() && stat.size <= 64 && readFileSync(path, "utf8").trim() === "paired-local-history-v1";
+  } catch { return false; }
+}
+
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
   selectProjectFolder, workspaceRoots, onRpc = () => {}, onNativeTurn = () => {},
   codexVersion, bridgeMode = "stdio", notifyWake = () => {}, accountSwitchEnabled = false,
@@ -135,14 +146,40 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const heldEvents = new Map();
   const deniedRequests = new WeakMap();
   const reloadAfterIdentity = new Set();
+  const approvalChecks = new WeakMap();
+  const shareHistory = accountSwitchEnabled && localHistoryEnabled(accountStateDir);
+  // Only native receipts for phone-initiated turns in this epoch grant control
+  // of a continuation. A delayed turn/started event is not proof of ownership.
+  const turnOwners = new Map();
+  const requestOwners = new WeakMap();
 
+  function historyUnavailable() {
+    return shareHistory && !accountSwitch.verifiedOwner && !accountSwitch.providerOnly;
+  }
 
-  // Only dispatch contents after the same owner has been authorized. A gap
+  function localHistoryActive() {
+    return shareHistory && !!accountSwitch.verifiedOwner && !accountChanging();
+  }
+
+  function isContinuation(threadId, turnId) {
+    const origin = turnOwners.get(threadId);
+    return !!turnId && origin?.id === turnId && origin.continuationEpoch === epoch;
+  }
+
+  function rememberTurn(threadId, id, fromPhone = false) {
+    if (!id || !threadId || !localHistoryActive()) return;
+    const known = turnOwners.get(threadId);
+    if (known?.id === id && !fromPhone) return;
+    if (!known && turnOwners.size >= 1024) turnOwners.delete(turnOwners.keys().next().value);
+    turnOwners.set(threadId, { id, owner: accountSwitch.verifiedOwner, continuationEpoch: fromPhone ? epoch : undefined });
+  }
+
+  // Only dispatch contents after the active scope has been authorized. A gap
   // during identity verification is repaired from history, never by replaying
   // the old owner's payloads under a new epoch.
   function visibleEvent(threadId, publish, bytes = 0) {
     if (!accountSwitch || !threadId) { publish(); return; }
-    if (accountChanging()) {
+    if (accountChanging() || historyUnavailable()) {
       if (reloadAfterIdentity.size < 128) reloadAfterIdentity.add(threadId);
       return;
     }
@@ -178,7 +215,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function recoverVisible() {
-    if (closed || accountChanging()) return;
+    if (closed || accountChanging() || historyUnavailable()) return;
     for (const id of reloadAfterIdentity) visibleEvent(id, () => event("remote/reload", { threadId: id }));
     reloadAfterIdentity.clear();
     for (const item of pending.values()) if (!item.visible && deniedRequests.get(item) !== accountRevision) exposeRequest(item);
@@ -189,17 +226,42 @@ export function createController({ send, deliver, experimental = false, sidebarH
   }
 
   function exposeRequest(request) {
-    visibleEvent(request.params.threadId, () => {
+    const { threadId, turnId } = request.params;
+    const publish = () => {
       if (pending.get(request.requestId) !== request || request.visible) return;
+      if (localHistoryActive()) requestOwners.set(request, accountSwitch.verifiedOwner);
       request.visible = true;
       event(request.method, { ...request.params, requestId: request.requestId });
       if (!peerOnline) try { notifyWake("approval_needed", visibleApprovals()); } catch {}
+    };
+    if (shareHistory && (accountChanging() || historyUnavailable())) return;
+    if (requestOwners.has(request) && requestOwners.get(request) !== accountSwitch.verifiedOwner) {
+      deniedRequests.set(request, accountRevision);
+      return;
+    }
+    if (!shareHistory || isContinuation(threadId, turnId)) {
+      visibleEvent(threadId, publish);
+      return;
+    }
+    // A shared sidebar entry must never authorize another account's pending action.
+    const owner = accountRevision;
+    if (approvalChecks.get(request) === owner) return;
+    approvalChecks.set(request, owner);
+    void checkThreadAccess(threadId, rpc, true).then(() => {
+      if (!closed && !accountChanging() && !historyUnavailable() && owner === accountRevision) publish();
+    }).catch(error => {
+      if (owner === accountRevision && !accountChanging() && error.code === "ACCOUNT_THREAD_UNAVAILABLE") {
+        deniedRequests.set(request, owner);
+      }
+    }).finally(() => {
+      if (approvalChecks.get(request) === owner) approvalChecks.delete(request);
     });
   }
 
   const accountSwitch = accountSwitchEnabled ? createAccountSwitch({
     rpc: (method, params, guard) => rpc(method, params, method, guard),
-    checkIdle, activity: () => ({ running: activeThreads.size, approvals: visibleApprovals() }), onOwnerChange: resetAccountViews,
+    checkIdle, activity: () => ({ running: activeThreads.size, approvals: visibleApprovals(),
+      localThreadHistory: localHistoryActive() }), onOwnerChange: resetAccountViews,
     directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
   }) : undefined;
   const sidebarHistory = new Map();
@@ -405,7 +467,11 @@ export function createController({ send, deliver, experimental = false, sidebarH
 
   function rpc(method, params, alias = method, guard) {
     if (accountSwitch && (method === "thread/list" || method === "thread/search")) {
-      params = { ...params, currentAccountOnly: true };
+      const currentAccountOnly = params.currentAccountOnly === true || !localHistoryActive();
+      // An omitted provider list silently restricts thread/list to the active provider.
+      // thread/search has no such parameter.
+      params = { ...params, currentAccountOnly,
+        ...(!currentAccountOnly && method === "thread/list" ? { modelProviders: [] } : {}) };
     }
     if (!readOnly.has(method) && !accountRpcMethods.has(method)) historyReads.clear();
     if (guard || !historyPageMethods.has(method)) return nativeRpc(method, params, alias, guard);
@@ -538,13 +604,18 @@ export function createController({ send, deliver, experimental = false, sidebarH
       const request = { requestId: randomUUID(), method: frame.method, params, nativeId: frame.id };
       nativeActivityRevision += 1;
       if (pending.size >= 64) return false;
+      const origin = turnOwners.get(params.threadId);
+      if (origin && origin.id === params.turnId) requestOwners.set(request, origin.owner);
       pending.set(request.requestId, request);
       waiting.set(key, request);
       exposeRequest(request);
     } else if (frame.method === "serverRequest/resolved") resolveRequest(frame.params?.requestId, frame.params);
     else if (eventsAllowed.has(frame.method) && object(frame.params)) {
       if (frame.method === "thread/settings/updated") rememberPermissions(frame.params.threadId, frame.params.threadSettings);
-      if (frame.method === "thread/closed") recentPermissions.delete(frame.params.threadId);
+      if (frame.method === "thread/closed") {
+        recentPermissions.delete(frame.params.threadId);
+        turnOwners.delete(frame.params.threadId);
+      }
       historyReads.clear();
       if (accountSwitch) {
         const { threadId, status } = frame.params;
@@ -554,8 +625,11 @@ export function createController({ send, deliver, experimental = false, sidebarH
           else activeThreads.delete(threadId);
         }
       }
+      // A task can outlive a switch, including on a thread in both catalogs.
+      if (frame.method === "turn/started") rememberTurn(frame.params.threadId, frame.params.turn?.id);
       if (frame.method === "turn/completed") {
         const { threadId, turn } = frame.params;
+        if (turnOwners.get(threadId)?.id === turn?.id) turnOwners.delete(threadId);
         for (const request of waiting.values()) {
           if (request.params.threadId === threadId && request.params.turnId === turn?.id) resolveRequest(request.nativeId);
         }
@@ -638,22 +712,25 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return experimental && workspace.enabled && !unavailable.has(workspaceProject);
   }
 
-  async function checkThreadAccess(threadId, scopedRpc) {
-    if (!accountSwitch || allowedThreads.has(threadId)) return;
+  async function checkThreadAccess(threadId, scopedRpc, ownerOnly = false) {
+    if (!accountSwitch || (!ownerOnly && allowedThreads.has(threadId))) return;
     if (!uuid.test(threadId)) throw operationError("无法识别此会话", "INVALID_PARAMS");
     const owner = accountRevision;
-    let check = checkingThreads.get(threadId);
+    const key = ownerOnly ? "owner:" + threadId : threadId;
+    let check = checkingThreads.get(key);
     if (!check) {
       check = Promise.all([false, true].map((archived) => scopedRpc("thread/list", {
-        includedThreadIds: [threadId], currentAccountOnly: true, archived, limit: 1,
+        includedThreadIds: [threadId], currentAccountOnly: ownerOnly, archived, limit: 1,
       }))).then((pages) => {
         if (closed || owner !== accountRevision || accountChanging() || !pages.some((page) => page?.data?.some((thread) => thread.id === threadId && isDesktopConversation(thread)))) {
-          throw operationError("桌面目录中找不到此会话，请刷新后重试", "ACCOUNT_THREAD_UNAVAILABLE");
+          throw operationError(ownerOnly ? "请在原账号下管理此会话" : "桌面目录中找不到此会话，请刷新后重试",
+            "ACCOUNT_THREAD_UNAVAILABLE");
         }
+        if (ownerOnly) return;
         if (allowedThreads.size >= 10_000) allowedThreads.clear();
         allowedThreads.add(threadId);
-      }).finally(() => { if (checkingThreads.get(threadId) === check) checkingThreads.delete(threadId); });
-      checkingThreads.set(threadId, check);
+      }).finally(() => { if (checkingThreads.get(key) === check) checkingThreads.delete(key); });
+      checkingThreads.set(key, check);
     }
     await check;
   }
@@ -725,7 +802,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       experimental,
       features: { serviceTiers: true, compactUpload: "raw-v1", compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
         sidebar: { incremental: true, threadMetadata: true, paged: true }, wakeNotifications: true,
-        ...(accountSwitch ? { accountSwitch: true } : {}) },
+        ...(accountSwitch ? { accountSwitch: true } : {}), ...(localHistoryActive() ? { localThreadHistory: true } : {}) },
       };
     }
     if (method === "remote/sync") return synchronize(params);
@@ -750,13 +827,31 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (method === workspaceList) return workspace.list(params);
     if (projectFileMethods.includes(method)) return inspectProject(method, params, scopedRpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
-    if (typeof params.threadId === "string") await checkThreadAccess(params.threadId, scopedRpc);
+    if (typeof params.threadId === "string") {
+      const continueThread = readOnly.has(method) || method === "thread/resume" || method === "turn/start" ||
+        method === "remote/permissions/get" || method === "remote/attachment/start" ||
+        (method === "turn/steer" && isContinuation(params.threadId, params.expectedTurnId)) ||
+        (method === "turn/interrupt" && isContinuation(params.threadId, params.turnId));
+      await checkThreadAccess(params.threadId, scopedRpc, shareHistory && !continueThread);
+    }
     if (downloadMethods.includes(method)) return downloads.request(method, params, scopedRpc);
     if (method === "remote/attachment/start") return uploads.start(params, scopedRpc, uploadLanes);
     if (method === "remote/attachment/chunk") return uploads.chunk(params);
     if (method === "remote/attachment/status") return uploads.status(params);
     if (method === "remote/attachment/cancel") return uploads.cancel(params);
     const result = await execute(method, params, id, scopedRpc, uploads, recentPermissions);
+    if (localHistoryActive() && (method === "thread/list" || method === "thread/search") && Array.isArray(result?.data)) {
+      return { ...result, data: result.data.filter(row => isDesktopConversation(row?.thread ?? row)) };
+    }
+    if (localHistoryActive() && method === "turn/start" && typeof result?.turn?.id === "string") {
+      rememberTurn(params.threadId, result.turn.id, true);
+      // Native approval can arrive before the turn/start response.
+      for (const request of pending.values()) {
+        if (!request.visible && request.params.threadId === params.threadId && request.params.turnId === result.turn.id) {
+          exposeRequest(request);
+        }
+      }
+    }
     if (method === "thread/start" || method === "thread/fork") rememberPermissions(result?.thread?.id, result);
     if (accountSwitch && ["thread/start", "thread/fork"].includes(method) && typeof result?.thread?.id === "string") {
       allowedThreads.add(result.thread.id);
@@ -804,6 +899,10 @@ export function createController({ send, deliver, experimental = false, sidebarH
         const code = accountFaults.has(error?.code) ? error.code : "REQUEST_FAILED";
         reject(code, accountFaults.has(error?.code) ? error.message : "无法读取电脑上的账号状态，请刷新重试");
       }).finally(() => { waitingLocalReads.delete(id); recoverVisible(); });
+      return;
+    }
+    if (historyUnavailable() && !accountChanging() && !localReads.has(method)) {
+      reject("ACCOUNT_THREAD_UNAVAILABLE", "请先在电脑上登录 Codex 并刷新账号状态");
       return;
     }
     const mutate = !readOnly.has(method);

@@ -142,7 +142,13 @@ internal fun CockpitAccountDialog(
         title = { Text("切换 Codex 账号", style = CodexTypography.displayTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
-                Text("电脑 · $desktop", style = CodexTypography.preview, color = colors.textSecondary)
+                val history = when {
+                    !online || state.pending != null || state.refreshError.isNotEmpty() -> ""
+                    catalog?.localThreadHistory == true -> " · 本机全部会话"
+                    catalog?.localThreadHistory == false -> " · 当前账号会话"
+                    else -> ""
+                }
+                Text("电脑 · $desktop$history", style = CodexTypography.preview, color = colors.textSecondary)
                 if (state.pending == null && online) {
                     val notice = when {
                         state.refreshError.isNotEmpty() -> state.refreshError
@@ -225,7 +231,11 @@ internal fun CockpitAccountDialog(
                             else "切换可能影响正在运行的任务，任务不会自动转到新账号。",
                             color = colors.statusPending)
                     } else Text("旧版桥接可能要求先结束运行中的任务。切换可能重启桌面端。")
-                    Text("切换完成后会检查原会话能否继续使用。")
+                    Text(when (catalog?.localThreadHistory) {
+                        true -> "切换后仍可查看这台电脑的历史会话。新消息使用新账号，原任务的审批留在原账号。"
+                        false -> "切换后只显示新账号可见的会话。切回原账号可查看原会话。"
+                        null -> "切换完成后会检查原会话能否继续使用。"
+                    })
                 }
             },
             confirmButton = {

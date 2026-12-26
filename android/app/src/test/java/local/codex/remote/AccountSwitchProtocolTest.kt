@@ -9,6 +9,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccountSwitchProtocolTest {
+    @Test fun historyScopeRequiresAnExplicitBooleanFromTheSelectedComputer() {
+        assertNull(DesktopAccounts.from(JSONObject()).localThreadHistory)
+        assertNull(DesktopAccounts.from(Json.of("localThreadHistory", "true")).localThreadHistory)
+        for (enabled in listOf(true, false)) {
+            assertEquals(enabled, DesktopAccounts.from(Json.of("localThreadHistory", enabled)).localThreadHistory)
+        }
+    }
+
     @Test fun listSeparatesIdenticalLabelsAndKeepsUnknownQuotaUnknown() {
         val entries = JSONArray()
             .put(Json.of("id", "workspace-a", "label", "同一邮箱", "workspace", "个人"))

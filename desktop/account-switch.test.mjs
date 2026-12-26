@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmdirSync, unlinkSync } from "node:fs";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -22,6 +22,7 @@ function directory(t) {
   const dir = mkdtempSync(join(tmpdir(), "codex-remote-account-test-"));
   t.after(() => {
     try { unlinkSync(join(dir, "account-switch-receipts.json")); } catch {}
+    try { unlinkSync(join(dir, "local-history.enabled")); } catch {}
     rmdirSync(dir);
   });
   return dir;
@@ -37,7 +38,7 @@ async function waitFor(check) {
   }
 }
 
-function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch, cockpit, queue, saved = ["a", "b"], sharedThread } = {}) {
+function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch, cockpit, queue, saved = ["a", "b"], sharedThread, archivedThread, signedOut = false, wrappedSearch = false, authType = "chatgpt" } = {}) {
   let current = initial;
   const deliveries = [];
   const calls = [];
@@ -54,7 +55,7 @@ function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch
       calls.push(frame);
       queueMicrotask(async () => {
         let result;
-        if (frame.method === "account/read") result = { account: { type: "chatgpt", email: accounts[current].email },
+        if (frame.method === "account/read") result = signedOut ? { account: null } : { account: { type: authType, email: accounts[current].email },
           userId: accounts[current].userId, workspaceRouting: { chatgptAccountId: accounts[current].workspaceId } };
         else if (frame.method === "accountSession/list") result = {
           activeSessionId: accounts[current].sessionId,
@@ -70,10 +71,13 @@ function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch
         else if (frame.method === "thread/read") result = { thread: { status: { type: active ? "active" : "idle", activeFlags: flags } } };
         else if (frame.method === "thread/list" || frame.method === "thread/search") {
           const visible = frame.params.currentAccountOnly ? [current === "a" ? threadA : threadB] : [threadA, threadB];
-          result = { data: frame.params.archived ? [] : [...new Set([...visible, sharedThread, attachedThread])].filter((id) =>
+          result = { data: (frame.params.archived ? [!frame.params.currentAccountOnly || current === "a" ? archivedThread : null]
+            : [...new Set([...visible, sharedThread, attachedThread])]).filter((id) =>
             id && (!frame.params.includedThreadIds || frame.params.includedThreadIds.includes(id))).map((id) => ({ id,
               ...(id === attachedThread ? { attachedToThreadId: threadA } : {}) })) };
-        } else if (frame.method === "accountSession/switch") {
+          if (wrappedSearch && frame.method === "thread/search") result.data = result.data.map(thread => ({ thread, snippet: "test" }));
+        } else if (frame.method === "turn/start") result = { turn: { id: randomUUID() } };
+        else if (frame.method === "accountSession/switch") {
           if (holdSwitch) await holdSwitch;
           assert.equal(frame.params.allowBrowserLogin, false);
           const target = current === "a" ? "b" : "a";
@@ -108,6 +112,7 @@ test("list exposes opaque identifiers, matched Cockpit aliases and safe quota me
   ] }; } } });
   const status = (await bridge.call("remote/status")).result;
   assert.equal(status.features.accountSwitch, true);
+  assert.equal((await bridge.call("remote/account/list", {}, status.epoch)).result.localThreadHistory, false);
   assert.match(status.accountScope, /^[a-f0-9]{64}$/u);
   const { result } = await bridge.call("remote/account/list", {}, status.epoch);
   assert.equal(result.currentId, status.accountScope);
@@ -434,4 +439,122 @@ test("three live turns, private request during login, lost receipt and verified 
   assert.deepEqual(await pending(returned.epoch),[]);
   assert.equal(bridge.calls.filter(f=>f.method==="accountSession/switch").length,2);
   assert.equal(bridge.calls.filter(f=>f.method==="turn/interrupt" || f.method==="turn/start").length,0);
+});
+
+test("paired local history survives a switch, cold lookup, reconnect and restart without carrying approval rights", async (t) => {
+  const dir = directory(t);
+  writeFileSync(join(dir, "local-history.enabled"), "paired-local-history-v1\n");
+  const archivedThread = randomUUID();
+  const bridge = fixture(t, dir, { archivedThread, wrappedSearch: true });
+  const before = (await bridge.call("remote/status")).result;
+  const first = (await bridge.call("remote/sidebar/get", {}, before.epoch)).result;
+  assert.ok(JSON.stringify(first).includes(threadB));
+  assert.equal(before.features.localThreadHistory, true);
+  assert.equal((await bridge.call("remote/account/list", {}, before.epoch)).result.localThreadHistory, true);
+  assert.deepEqual(bridge.calls.find(f => f.method === "thread/list").params.modelProviders, []);
+  const list = (await bridge.call("remote/account/list", {}, before.epoch)).result;
+  const requestId = randomUUID();
+  const target = list.accounts.find(item => !item.current).id;
+  const start = await bridge.call("remote/account/switch", { requestId, accountId: target,
+    expectedAccountId: list.currentId }, before.epoch);
+  assert.equal(start.result.state, "pending");
+  await waitFor(async () => (await bridge.call("remote/account/switch/status", { requestId })).result.state === "succeeded");
+  const after = (await bridge.call("remote/status")).result;
+  assert.equal(after.accountScope, target);
+  assert.notEqual(after.epoch, before.epoch);
+  const call = (method, params = {}) => bridge.call(method, params, after.epoch);
+  const send = { threadId: threadA, input: [{ type: "text", text: "fixture" }] };
+  assert.equal((await bridge.call("turn/start", send, before.epoch)).code, "OPERATION_SCOPE_CHANGED");
+  assert.equal((await call("thread/items/list", { threadId: threadA })).ok, true);
+  assert.equal((await call("thread/read", { threadId: archivedThread })).ok, true);
+  assert.equal((await call("thread/read", { threadId: attachedThread })).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  assert.equal((await call("thread/read", { threadId: randomUUID() })).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  assert.deepEqual((await call("thread/list", { archived: true })).result.data.map(r => r.id), [archivedThread]);
+  assert.deepEqual((await call("thread/search", { searchTerm: "test" })).result.data.map(r => r.thread.id), [threadA, threadB]);
+  assert.ok(!Object.hasOwn(bridge.calls.find(f => f.method === "thread/search").params, "modelProviders"));
+  bridge.controller.peerChanged(false);
+  bridge.controller.peerChanged(true);
+  const sidebar = JSON.stringify((await call("remote/sidebar/get")).result);
+  assert.ok(sidebar.includes(threadA) && sidebar.includes(threadB) && !sidebar.includes(attachedThread));
+  assert.equal((await call("thread/revert", { threadId: threadA, beforeTurnId: randomUUID() })).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  assert.equal((await call("thread/resume", { threadId: threadA })).ok, true);
+  const turn = (await call("turn/start", send)).result.turn;
+  assert.equal(bridge.calls.filter(frame => frame.method === "turn/start").length, 1);
+  const approval = (id, threadId, turnId) => bridge.controller.desktopOutput({ method: "item/commandExecution/requestApproval",
+    id, params: { threadId, turnId, command: "fixture-" + id } });
+  approval(41, threadA, randomUUID());
+  approval(42, threadA, turn.id);
+  approval(43, threadB, randomUUID());
+  bridge.controller.desktopOutput({ method: "item/agentMessage/delta",
+    params: { threadId: threadA, turnId: turn.id, itemId: "stream", delta: "continued" } });
+  await waitFor(() => bridge.deliveries.some(f => f.params?.delta === "continued"));
+  const pending = (await call("remote/pending/list")).result.data;
+  assert.deepEqual(pending.map(r => r.params.command).sort(), ["fixture-42", "fixture-43"]);
+  assert.ok(!JSON.stringify((await call("remote/sync", { after: 0 })).result).includes("fixture-41"));
+  bridge.controller.close();
+  const restarted = fixture(t, dir, { initial: "b" });
+  const status = (await restarted.call("remote/status")).result;
+  assert.equal(status.accountScope, target);
+  assert.equal((await restarted.call("thread/read", { threadId: threadA }, status.epoch)).ok, true);
+  assert.deepEqual((await restarted.call("remote/pending/list", {}, status.epoch)).result.data, []);
+  restarted.controller.close();
+  unlinkSync(join(dir, "local-history.enabled"));
+  const isolated = fixture(t, dir, { initial: "b" });
+  const isolatedStatus = (await isolated.call("remote/status")).result;
+  assert.equal((await isolated.call("thread/read", { threadId: threadA }, isolatedStatus.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+});
+
+test("another PC, a malformed local grant or signed-out Codex cannot widen history from the phone", async (t) => {
+  for (const [flag, signedOut] of [[null, false], ["true", false], ["paired-local-history-v1", true]]) {
+    const dir = directory(t);
+    if (flag) writeFileSync(join(dir, "local-history.enabled"), flag);
+    const bridge = fixture(t, dir, { signedOut });
+    const status = (await bridge.call("remote/status")).result;
+    assert.equal(status.features.localThreadHistory, undefined);
+    const query = await bridge.call("thread/list", { currentAccountOnly: false }, status.epoch);
+    if (signedOut) assert.equal(query.ok, false);
+    assert.ok(!JSON.stringify(query).includes(threadB));
+    assert.equal((await bridge.call("thread/read", { threadId: threadB }, status.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+    assert.ok(bridge.calls.filter(f => f.method === "thread/list").every(f => f.params.currentAccountOnly === true));
+  }
+});
+
+test("during an active switch a shared thread keeps its stream but its approval stays with the original owner", async t => {
+  const dir = directory(t);
+  writeFileSync(join(dir, "local-history.enabled"), "paired-local-history-v1");
+  const bridge = fixture(t, dir, { sharedThread: threadA, active: true });
+  const status = async () => (await bridge.call("remote/status")).result;
+  async function switchToOther() {
+    const { epoch } = await status();
+    const list = (await bridge.call("remote/account/list", {}, epoch)).result;
+    const requestId = randomUUID();
+    await bridge.call("remote/account/switch", { requestId, allowRunning: true,
+      expectedAccountId: list.currentId, accountId: list.accounts.find(item => !item.current).id }, epoch);
+    await waitFor(async () => (await bridge.call("remote/account/switch/status", { requestId })).result.state === "succeeded");
+    return status();
+  }
+  const original = await status();
+  const turnId = randomUUID();
+  const params = { threadId: threadA, turnId };
+  bridge.controller.desktopOutput({ method: "turn/started", params: { threadId: threadA, turn: { id: turnId } } });
+  const other = await switchToOther();
+  assert.notEqual(other.epoch, original.epoch);
+  bridge.controller.desktopOutput({ method: "item/tool/requestUserInput", id: 797, params: { ...params, questions: [] } });
+  bridge.controller.desktopOutput({ method: "item/agentMessage/delta", params: { ...params, itemId: "msg", delta: "still live" } });
+  await waitFor(() => bridge.deliveries.some(f => f.epoch === other.epoch && f.params?.delta === "still live"));
+  assert.deepEqual((await bridge.call("remote/pending/list", {}, other.epoch)).result.data, []);
+  const back = await switchToOther();
+  assert.equal(back.accountScope, original.accountScope);
+  await waitFor(async () => (await bridge.call("remote/pending/list", {}, back.epoch)).result.data[0]?.params.turnId === turnId);
+  assert.ok(!bridge.calls.some(f => f.method === "turn/start" || f.method === "turn/interrupt"));
+});
+
+test("provider-only authentication retains its original restricted catalog", async t => {
+  const dir = directory(t);
+  writeFileSync(join(dir, "local-history.enabled"), "paired-local-history-v1");
+  const bridge = fixture(t, dir, { authType: "apiKey" });
+  const status = (await bridge.call("remote/status")).result;
+  assert.equal(status.features.localThreadHistory, undefined);
+  assert.equal((await bridge.call("thread/read", { threadId: threadA }, status.epoch)).ok, true);
+  assert.equal((await bridge.call("thread/read", { threadId: threadB }, status.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
 });

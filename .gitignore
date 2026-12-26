@@ -25,3 +25,4 @@ download.txt
 __pycache__/
 runtime/
 /scripts/activate-oracle-ingress.py
+local-history.enabled
