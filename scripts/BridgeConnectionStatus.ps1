@@ -67,6 +67,7 @@ function Read-BridgeConnectionStatus([string[]]$Path, [DateTimeOffset]$Now = [Da
                 running = $record.running
                 relay = $record.relay
                 phoneCount = $record.phoneCount
+                bridgeMode = $(if ($record.bridgeMode -is [string] -and $record.bridgeMode -cin 'stdio','sidecar') { $record.bridgeMode })
                 bridgeVersion = $(if ($record.bridgeVersion -is [string] -and $record.bridgeVersion -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') {
                     $record.bridgeVersion
                 })
@@ -127,6 +128,10 @@ function Format-BridgeStatusReport($Status, [DateTimeOffset]$Now = [DateTimeOffs
     "状态  $title"
     "手机连接  $count"
     "运行的桥接版本  $version"
+    if ($Status.running -and $Status.alive) {
+        if ($Status.bridgeMode -eq 'sidecar') { '会话接入  备用连接，桌面任务进度可能延迟' }
+        if ($Status.bridgeMode -eq 'stdio') { '会话接入  桌面主桥接' }
+    }
     "最近状态更新  $updated"
     if ($Status.routes.Count -eq 0) { '链路详情  暂无' }
     else {

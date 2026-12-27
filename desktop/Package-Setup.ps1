@@ -42,7 +42,7 @@ try {
         'New-Pairing.ps1' = '../scripts/New-Pairing.ps1'
     }
     foreach ($name in 'account-switch.mjs','app-server-invocation.mjs','cockpit-adapter.mjs','cockpit-switch-worker.mjs',
-        'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','controller.mjs','operations.mjs','protocol.mjs',
+        'bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','cockpit-launcher.mjs','controller.mjs','operations.mjs','protocol.mjs',
         'sidebar.mjs','workspace.mjs','environment.ps1','install.ps1','uninstall.ps1') { $copy[$name] = $name }
     foreach ($item in $copy.GetEnumerator()) {
         $source = Join-Path $PSScriptRoot $item.Value

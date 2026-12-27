@@ -110,6 +110,8 @@ class ChatPresentationTest {
         assertEquals(ChatConnectionStatus.SYNCING, chatConnectionStatus(RemoteLink.State.ONLINE, false, false, true))
         assertEquals("本轮已停止", interruptedOutcome(false))
         assertEquals("备用连接无法确认本轮是否结束", interruptedOutcome(true))
+        assertTrue(ChatConnectionStatus.LIMITED.draftHint.contains("已连接电脑"))
+        assertTrue(!ChatConnectionStatus.LIMITED.draftHint.contains("重启"))
         val conflict = RemoteException("thread 123 already has an active writer", "-32600")
         assertTrue(rejectionReason("turn/start", true, conflict).contains("桌面端正在使用"))
         assertTrue(rejectionReason("turn/start", true, RemoteException("invalid", "-32600")).contains("备用连接"))

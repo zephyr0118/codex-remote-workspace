@@ -6,6 +6,9 @@ import test from "node:test";
 import { createBridgeStatusWriter, statusSnapshot } from "./bridge-status.mjs";
 
 test("bridge status records liveness and counts without copying relay or session values", () => {
+  assert.equal(statusSnapshot({ bridgeMode: "sidecar" }).bridgeMode, "sidecar");
+  assert.equal(statusSnapshot({ bridgeMode: "stdio" }).bridgeMode, "stdio");
+  assert.equal(statusSnapshot({ bridgeMode: "unknown" }).bridgeMode, null);
   const now = Date.parse("2026-11-28T01:02:03Z");
   const snapshot = statusSnapshot({
     routes: [

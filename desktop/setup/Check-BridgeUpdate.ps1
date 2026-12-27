@@ -22,6 +22,8 @@ try {
         exit 0
     }
 
+    . (Join-Path $PSScriptRoot 'environment.ps1')
+    if (Test-Path -LiteralPath (Join-Path $stdDir 'cockpit-launcher.mjs')) { Sync-CockpitDesktopLauncher }
     $pairing = [IO.File]::ReadAllText((Join-Path $targets[0] 'desktop-pairing.json')) | ConvertFrom-Json
     $relayUri = [uri]$pairing.relayUrl
     $scheme = if ($relayUri.Scheme -in @('wss','https')) { 'https' } else { 'http' }
@@ -78,7 +80,7 @@ try {
             $destinations = @($workerHome) + $destinations
         }
         foreach ($dir in $destinations) {
-            $files = $mjsFiles
+            $files = @($mjsFiles) + @(Get-ChildItem -LiteralPath $extractDir -File | Where-Object { $_.Name -in 'environment.ps1','uninstall.ps1' })
             if ($dir -eq $workerHome) {
                 $files = foreach ($name in 'cockpit-adapter.mjs','cockpit-switch-worker.mjs','Start-CockpitSwitchWorker.ps1') {
                     Get-Item -LiteralPath (Join-Path $extractDir $name)
@@ -101,7 +103,8 @@ try {
             if ($dir -eq $workerHome) { continue }
             [IO.File]::WriteAllText((Join-Path $dir '.bridge-update-applied.json'), (@{ version = "v$remoteVer"; appliedAt = (Get-Date).ToString('o') } | ConvertTo-Json))
         }
-        Show-Msg "已成功更新电脑端桥接到 v$remoteVer（原版本 v$currentVer）！`n`n完全退出并重新打开 Codex Desktop 后立即生效。" 'Information'
+        Sync-CockpitDesktopLauncher
+        Show-Msg "已成功更新电脑端桥接到 v$remoteVer（原版本 v$currentVer）！`n`n若使用 Cockpit Tools，请先完整退出并重开一次该工具。等任务结束后再重新打开 Codex。" 'Information'
     } finally {
         if (Test-Path -LiteralPath $tempDir) {
             $resolved = (Resolve-Path -LiteralPath $tempDir).ProviderPath

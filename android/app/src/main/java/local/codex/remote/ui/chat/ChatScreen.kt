@@ -581,7 +581,7 @@ internal enum class ChatConnectionStatus(val label: String, val draftHint: Strin
     REJECTED("连接验证失败", "连接验证失败，草稿会保存在手机。"),
     UNPAIRED("未连接电脑", "未连接电脑，草稿会保存在手机。"),
     SYNCING("正在同步"),
-    LIMITED("备用连接", "桌面正在使用的会话可能无法发送，请等任务结束后重启 Codex。"),
+    LIMITED("备用连接", "已连接电脑，桌面任务进度可能延迟。"),
     CONNECTED("桌面已连接"),
     RUNNING("执行中"),
 }

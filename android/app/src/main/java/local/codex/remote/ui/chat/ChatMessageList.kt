@@ -455,7 +455,8 @@ fun ChatMessageList(
     val turnOutcome = if (state.activeTurn.isNotEmpty() || thinking) null else when (state.latestStatus) {
         "interrupted" -> interruptedOutcome(state.sidecar)
         "cancelled", "unverified" -> if (!state.ready) "连接恢复后核对本轮结果"
-            else "本轮结果待核实 · 下拉刷新，或回原账号查看"
+            else if (state.sidecar) "正在核对桌面进度 · 可下拉刷新"
+            else "本轮结果待核实 · 可下拉刷新"
         "failed", "systemError" -> "本轮执行失败"
         else -> null
     }

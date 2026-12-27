@@ -48,6 +48,8 @@ powershell.exe -NoProfile -File .\Set-CockpitAccountSwitch.ps1 -Action Enable
 
 启用组件只管理自己的登录启动项，不改动 Codex 快捷方式。正常情况下使用桌面内置桥接。若 Cockpit 重开桌面后直接启动官方 App Server，组件会等待 10 秒并在没有桥接占用时启动独立连接。桌面进程结束后，该连接也会退出。独立连接能读取持久化会话，但无法保证看到桌面进程内尚未保存的任务和审批。独立连接显示的运行中会话数可能少于实际数量。
 
+Cockpit Tools 1.7 在 Windows 上重开默认桌面时会清除继承的 CODEX_CLI_PATH。3.7.6 起，已启用切号、已注册本机启动器且没有其他自定义设置的电脑会补齐用户级 COCKPIT_CODEX_DESKTOP_CLI_PATH。首次修复后请完整退出托盘中的 Cockpit Tools 并重开，等任务结束后再重开 Codex。检查「查看连接状态」中的「会话接入」，主桥接显示「桌面主桥接」。单独的「备用链路」是网络路径，与会话接入方式无关。已启动的进程不会被强制重启。关闭切号或卸载时，仅清理指向本桥接的专用注册。
+
 Windows 如果没有所需的 CLI 构建，可以从 Cockpit 的相应发布标签用 Rust MSVC 工具链和 Visual Studio C++ Build Tools 编译，例如在 Cockpit v1.5.5 源码根目录执行 `cargo build --locked --release --package cockpit-cli`。在每台电脑上启用时，用 `-CockpitCliPath` 指向与该电脑架构兼容的 `target\release\cockpit-cli.exe`。安装脚本按当前 Windows 用户定位桥接和启动目录，电脑继续使用自己的配对。 [Cockpit Tools v1.5.5](https://github.com/jlcodes99/cockpit-tools/tree/v1.5.5)
 
 3.6.3 起，手机和桥接都更新后，允许在有任务运行时确认切换。Cockpit 可能重启桌面端，运行中的任务可能中断，不会自动转到新账号。待审批、待输入、未确认的写入、无法核实身份或活动状态时仍会拦截。旧客户端默认要求任务结束。

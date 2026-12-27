@@ -94,6 +94,12 @@ if ($Action -eq 'Disable') {
     }
 }
 
+if ($Action -ne 'Status') {
+    $helper = Join-Path $PSScriptRoot 'environment.ps1'
+    if (!(Test-Path -LiteralPath $helper)) { $helper = Join-Path (Split-Path $PSScriptRoot) 'environment.ps1' }
+    . $helper
+    Sync-CockpitDesktopLauncher -Remove:($Action -eq 'Disable')
+}
 $ready = $false
 try {
     if (Test-Path -LiteralPath $heartbeat -PathType Leaf) {

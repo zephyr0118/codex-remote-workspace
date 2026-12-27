@@ -571,7 +571,7 @@ function main() {
   const logger = capture ? createBridgeLogger({ file: statusFolder ? join(statusFolder, "bridge.log") : undefined }) : undefined;
   const writeStatus = capture && statusFolder && isAbsolute(statusFolder)
     ? createBridgeStatusWriter(join(statusFolder, "bridge-status.json"), {
-      executable: real, pid: process.pid, childPid: child.pid, bridgeVersion: BRIDGE_VERSION,
+      executable: real, pid: process.pid, childPid: child.pid, bridgeMode, bridgeVersion: BRIDGE_VERSION,
     })
     : undefined;
   const bridgeDir = dirname(process.env.CODEX_REMOTE_DESKTOP_CONFIG ?? join(here, "desktop-pairing.json"));
@@ -582,6 +582,14 @@ function main() {
     (process.platform === "win32" && existsSync(join(bridgeDir, "account-switch.enabled")));
   const accountSwitchQueue = capture && accountSwitchEnabled && process.platform === "win32"
     ? createCockpitSwitchQueue() : undefined;
+  // New and legacy module-only updates both arrive through this entry point.
+  // Keep registration off the native initialization and relay critical path.
+  if (accountSwitchQueue && !process.env.CODEX_REMOTE_DESKTOP_CONFIG && process.env.LOCALAPPDATA &&
+      resolve(bridgeDir).toLowerCase() === resolve(process.env.LOCALAPPDATA, "CodexRemoteBridge").toLowerCase()) {
+    void import("./cockpit-launcher.mjs").then(m => m.ensureCockpitLauncher()).catch(() => {
+      process.stderr.write("Codex Remote: could not verify Cockpit desktop launcher.\n");
+    });
+  }
   let monitor;
   if (accountSwitchQueue && !sidecar && process.env.LOCALAPPDATA) {
     const enabled = () => existsSync(join(bridgeDir, "account-switch.enabled"));

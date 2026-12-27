@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 
-export const BRIDGE_VERSION = "3.7.5";
+export const BRIDGE_VERSION = "3.7.6";
 
 const sha256HexPattern = /^[0-9a-f]{64}$/iu;
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -181,6 +181,10 @@ export async function checkAndStageBridgeUpdate({
     const files = new Set(readdirSync(extractDir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name));
     if (required.some(name => !files.has(name))) return { status: "incomplete_package" };
     const updatedFiles = stageMjsModulesFromDir(extractDir, bridgeDir);
+    // Keep launcher removal consistent with its registration on JS-only upgrades.
+    for (const file of ["environment.ps1", "uninstall.ps1"]) {
+      if (files.has(file) && existsSync(join(bridgeDir, file))) atomicCopyFile(join(extractDir, file), join(bridgeDir, file));
+    }
     if (worker) stageWorkerFiles(extractDir, bridgeDir, directory);
     writeFileSync(
       markerPath,

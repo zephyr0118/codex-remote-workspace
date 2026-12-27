@@ -58,9 +58,9 @@ internal fun rejectionReason(method: String, sidecar: Boolean, failure: RemoteEx
     val detail = failure?.message.orEmpty()
     return when {
         detail.contains("already has an active writer", ignoreCase = true) ->
-            "桌面端正在使用这个会话，消息未发送。请等任务结束后重启 Codex，再从草稿发送。"
+            "桌面端正在使用这个会话，消息未发送。请在任务结束后从草稿重试。若仍被占用，请重新打开电脑上的 Codex。"
         sidecar && method == "turn/start" && (failure == null || failure.code == "-32600") ->
-            "备用连接未能接入这个会话。请等桌面任务结束后重启 Codex，再从草稿发送。"
+            "备用连接未能接入这个会话，消息未发送。请刷新会话，核对桌面进度后从草稿重试。"
         failure?.code in setOf("REQUEST_FAILED", "INVALID_PARAMS", "ACCOUNT_THREAD_UNAVAILABLE") && detail.isNotBlank() ->
             detail.take(300)
         else -> "电脑未接受这项操作，请刷新会话后重试。"

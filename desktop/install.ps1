@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CodexRemoteBridge'
 $bundle = 'codex-remote-launcher.exe','account-switch.mjs','app-server-invocation.mjs','cockpit-adapter.mjs',
-    'cockpit-switch-worker.mjs','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs',
+    'cockpit-switch-worker.mjs','bridge.mjs','bridge-logger.mjs','bridge-status.mjs','bridge-updater.mjs','cockpit-launcher.mjs',
     'controller.mjs','operations.mjs','protocol.mjs','sidebar.mjs','workspace.mjs','environment.ps1','uninstall.ps1'
 if ($UpdateOnly) {
     $targets = @()
@@ -51,7 +51,7 @@ if ($UpdateOnly) {
             }
         }
     }
-    $modules = $bundle | Where-Object { $_ -like '*.mjs' }
+    $modules = $bundle | Where-Object { $_ -like '*.mjs' -or $_ -in 'environment.ps1','uninstall.ps1' }
     foreach ($name in $modules) {
         if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
             throw "The Windows release is missing $name."
@@ -81,6 +81,8 @@ if ($UpdateOnly) {
         }
         Write-Host "Updated Windows bridge modules in: $dir"
     }
+    . (Join-Path $PSScriptRoot 'environment.ps1')
+    Sync-CockpitDesktopLauncher
     return
 }
 foreach ($name in $bundle) {
@@ -172,4 +174,6 @@ if ($active -ne $release) {
     . (Join-Path $destination 'environment.ps1')
     Set-BridgeEnvironment $release
 }
+. (Join-Path $destination 'environment.ps1')
+Sync-CockpitDesktopLauncher
 Write-Output 'Windows bridge installed. Quit the existing Codex window completely and reopen it from its usual Windows shortcut.'

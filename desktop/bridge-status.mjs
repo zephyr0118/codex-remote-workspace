@@ -14,7 +14,7 @@ export function hostHealthSnapshot() {
   return { memUsedPct, freeMemMb, overloaded: memUsedPct >= 90 || freeMemMb < 512 };
 }
 
-export function statusSnapshot({ routes = [], executable, pid, childPid, bridgeVersion, now = Date.now(), running = true, failure }) {
+export function statusSnapshot({ routes = [], executable, pid, childPid, bridgeMode, bridgeVersion, now = Date.now(), running = true, failure }) {
   const connections = routes.map(({ kind, phase, phoneCount, lastHeartbeat, retryAt, code }) => ({
     kind: kind === "fallback" ? "fallback" : "primary",
     phase: running && connectionPhases.has(phase) ? phase : "offline",
@@ -31,6 +31,7 @@ export function statusSnapshot({ routes = [], executable, pid, childPid, bridgeV
   const error = connections.find(({ phase, code }) => phase === "offline" && code && code !== 1000);
   return {
     version: 1, updatedAt: new Date(now).toISOString(), running,
+    bridgeMode: bridgeMode === "sidecar" || bridgeMode === "stdio" ? bridgeMode : null,
     bridgeVersion: typeof bridgeVersion === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(bridgeVersion) ? bridgeVersion : null,
     relay: ready ? "online" : connections.some(({ phase }) => phase === "connecting") ? "connecting" : "offline",
     phoneOnline: count > 0,

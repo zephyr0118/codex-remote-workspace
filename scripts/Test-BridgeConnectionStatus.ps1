@@ -71,6 +71,11 @@ try {
     foreach ($line in '主链路  离线','计划重连','备用链路  已连通   手机 1 条连接','运行的桥接版本  v3.1.7') {
         if (!$report.Contains($line)) { throw "Missing diagnostic text: $line" }
     }
+    $dual | Add-Member -NotePropertyName bridgeMode -NotePropertyValue 'sidecar'
+    [IO.File]::WriteAllText($files[1], ($dual | ConvertTo-Json -Depth 4))
+    $independent = Read-BridgeConnectionStatus $files $clock
+    Assert-Status 'sidecar' $independent.bridgeMode
+    if (!((Format-BridgeStatusReport $independent $clock) -join " ").Contains("会话接入  备用连接")) { throw "Missing sidecar diagnostic" }
     $dual.routes[1].retryAt = $clock.AddHours(1).UtcDateTime.ToString('o')
     $dual.bridgeVersion = 'path-for-invalid-version-fixture'
     [IO.File]::WriteAllText($files[1], ($dual | ConvertTo-Json -Depth 4))

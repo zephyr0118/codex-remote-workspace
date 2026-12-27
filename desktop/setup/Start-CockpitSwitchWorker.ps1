@@ -31,6 +31,16 @@ $marker = Join-Path $installed 'account-switch.enabled'
 $registered = Join-Path $installed 'codex-remote-launcher.exe'
 $bridge = Join-Path $installed 'bridge.mjs'
 $session = (Get-Process -Id $PID).SessionId
+# Older auto-updaters only refresh the JS modules and worker bootstrap.
+$helper = Join-Path $installed 'cockpit-launcher.mjs'
+if ((Test-Path -LiteralPath $marker -PathType Leaf) -and (Test-Path -LiteralPath $helper -PathType Leaf)) {
+    try {
+        $null = & $NodePath $helper
+        if ([Environment]::GetEnvironmentVariable('COCKPIT_CODEX_DESKTOP_CLI_PATH','User') -eq $registered) {
+            $env:COCKPIT_CODEX_DESKTOP_CLI_PATH = $registered
+        }
+    } catch { Write-Verbose 'Cockpit launcher registration unavailable.' }
+}
 # The worker's named pipe protects the queue. This per-user mutex separately
 # prevents two login/repair scripts from repeatedly racing to start children.
 function Start-CockpitMonitor {
