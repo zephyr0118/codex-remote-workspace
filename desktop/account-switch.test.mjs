@@ -95,9 +95,8 @@ function fixture(t, dir, { initial = "a", active = false, flags = [], holdSwitch
     },
   });
   t.after(() => controller.close());
-  function call(method, params = {}, epoch) {
+  function call(method, params = {}, epoch, id = randomUUID()) {
     return new Promise((resolve) => {
-      const id = randomUUID();
       replies.set(id, (frame) => { replies.delete(id); resolve(frame); });
       controller.receive({ id, method, params, epoch });
     });
@@ -557,4 +556,99 @@ test("provider-only authentication retains its original restricted catalog", asy
   assert.equal(status.features.localThreadHistory, undefined);
   assert.equal((await bridge.call("thread/read", { threadId: threadA }, status.epoch)).ok, true);
   assert.equal((await bridge.call("thread/read", { threadId: threadB }, status.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+});
+
+test("full local access keeps the same live controls and queue after switching and reconnecting", async t => {
+  const dir = directory(t);
+  writeFileSync(join(dir, "local-history.enabled"), "paired-local-control-v2");
+  const bridge = fixture(t, dir, { active: true });
+  const before = (await bridge.call("remote/status")).result;
+  const turnId = randomUUID();
+  const threadId = threadA;
+  bridge.controller.desktopOutput({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  const list = (await bridge.call("remote/account/list", {}, before.epoch)).result;
+  const requestId = randomUUID();
+  const target = list.accounts.find(item => !item.current).id;
+  await bridge.call("remote/account/switch", { requestId, accountId: target, allowRunning: true,
+    expectedAccountId: list.currentId }, before.epoch);
+  await waitFor(async () => (await bridge.call("remote/account/switch/status", { requestId })).result.state === "succeeded");
+  const after = (await bridge.call("remote/status")).result;
+  assert.equal(after.accountScope, target);
+  const input = [{ type: "text", text: "fixture" }];
+  const steer = { threadId, expectedTurnId: turnId, input };
+  assert.equal((await bridge.call("turn/steer", steer, before.epoch)).code, "OPERATION_SCOPE_CHANGED");
+  const id = randomUUID();
+  const result = await bridge.call("turn/steer", steer, after.epoch, id);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(after.features.localThreadControl, true);
+  assert.equal((await bridge.call("remote/account/list", {}, after.epoch)).result.localThreadControl, true);
+  bridge.controller.peerChanged(false);
+  bridge.controller.peerChanged(true);
+  assert.equal((await bridge.call("turn/steer", steer, after.epoch, id)).ok, true);
+  const steers = bridge.calls.filter(c => c.method === "turn/steer");
+  assert.equal(steers.length, 1);
+  assert.equal(steers[0].params.expectedTurnId, turnId);
+  assert.equal(steers[0].params.clientUserMessageId, id);
+  const queuedSubmissionId = randomUUID();
+  for (const [method, args] of [
+    ["remote/queue", { text: "queued" }], ["thread/queue/add", { input }],
+    ["thread/queue/update", { queuedSubmissionId, input }],
+    ["thread/queue/reorder", { queuedSubmissionIds: [queuedSubmissionId] }],
+    ["thread/queue/delete", { queuedSubmissionId }], ["turn/interrupt", { turnId }],
+    ["thread/name/set", { name: "fixture" }], ["thread/archive", {}], ["thread/unarchive", {}],
+    ["thread/queue/start", { queuedSubmissionId }], ["thread/revert", { beforeTurnId: turnId }],
+  ]) {
+    const reply = await bridge.call(method, { threadId, ...args }, after.epoch);
+    assert.equal(reply.ok, true, method + " " + reply.error);
+    assert.equal(bridge.calls.at(-1).params.threadId, threadA);
+  }
+  assert.equal(bridge.calls.filter(c => c.method === "thread/queue/add").length, 2);
+  assert.equal(bridge.calls.find(c => c.method === "turn/interrupt").params.turnId, turnId);
+  assert.ok(!bridge.calls.some(c => c.method === "turn/start"));
+  assert.equal((await bridge.call("turn/steer", { ...steer, threadId: attachedThread }, after.epoch)).code, "ACCOUNT_THREAD_UNAVAILABLE");
+  assert.equal((await bridge.call("remote/permissions/set", { threadId, mode: "full" }, after.epoch)).ok, false);
+  bridge.controller.close();
+  const reopened = fixture(t, dir, { initial: "b", active: true });
+  const status = (await reopened.call("remote/status")).result;
+  assert.equal((await reopened.call("turn/steer", steer, status.epoch)).ok, true);
+});
+
+test("full control reissues live approvals and questions with fresh IDs, never auto-answers", async t => {
+  const dir = directory(t);
+  writeFileSync(join(dir, "local-history.enabled"), "paired-local-control-v2");
+  let release;
+  const bridge = fixture(t, dir, { active: true, holdSwitch: new Promise(resolve => { release = resolve; }) });
+  const before = (await bridge.call("remote/status")).result;
+  const threadId = threadA, turnId = randomUUID();
+  bridge.controller.desktopOutput({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  const list = (await bridge.call("remote/account/list", {}, before.epoch)).result;
+  const requestId = randomUUID();
+  await bridge.call("remote/account/switch", { requestId, allowRunning: true,
+    expectedAccountId: list.currentId, accountId: list.accounts.find(a => !a.current).id }, before.epoch);
+  await waitFor(() => bridge.calls.some(f => f.method === "accountSession/switch"));
+  bridge.controller.desktopOutput({ id: 812, method: "item/commandExecution/requestApproval",
+    params: { threadId, turnId, availableDecisions: ["accept", "decline"] } });
+  assert.equal((await bridge.call("remote/queue", { threadId, text: "blocked" }, before.epoch)).code, "ACCOUNT_BUSY");
+  release();
+  await waitFor(async () => (await bridge.call("remote/account/switch/status", { requestId })).result.state === "succeeded");
+  const { epoch } = (await bridge.call("remote/status")).result;
+  bridge.controller.desktopOutput({ id: 813, method: "item/tool/requestUserInput",
+    params: { threadId, turnId, questions: [{ id: "choice" }] } });
+  const pending = await waitFor(async () => {
+    const items = (await bridge.call("remote/pending/list", {}, epoch)).result.data;
+    return items.length === 2 && items;
+  });
+  const command = pending.find(item => item.method.endsWith("requestApproval"));
+  const question = pending.find(item => item.method.endsWith("requestUserInput"));
+  const answer = { requestId: command.requestId, decision: "decline" };
+  assert.equal((await bridge.call("remote/pending/respond", answer, before.epoch)).code, "OPERATION_SCOPE_CHANGED");
+  assert.equal((await bridge.call("remote/pending/respond", { ...answer, decision: "acceptForSession" }, epoch)).ok, false);
+  assert.ok(!bridge.calls.some(c => c.id === 812 || c.id === 813));
+  assert.equal((await bridge.call("remote/pending/respond", answer, epoch)).ok, true);
+  assert.equal((await bridge.call("remote/pending/respond", answer, epoch)).ok, false);
+  assert.equal((await bridge.call("remote/pending/respond", { requestId: question.requestId,
+    answers: { choice: { answers: ["test"] } } }, epoch)).ok, true);
+  assert.equal(bridge.calls.filter(c => c.id === 812).length, 1);
+  assert.equal(bridge.calls.find(c => c.id === 812).result.decision, "decline");
+  assert.equal(bridge.calls.filter(c => c.id === 813).length, 1);
 });

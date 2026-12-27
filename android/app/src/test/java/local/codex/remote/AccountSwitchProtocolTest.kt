@@ -9,6 +9,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccountSwitchProtocolTest {
+    @Test fun sharedWorkspaceKeepsIdentityFencesAndRequiresBothFlags() {
+        val flags = Json.of("accountSwitch", true, "localThreadHistory", true, "localThreadControl", true)
+        val first = Json.of("epoch", "first", "accountScope", "account-A", "features", flags)
+        val next = Json.of("epoch", "next", "accountScope", "account-B", "features", flags)
+        assertEquals(WorkspaceConnection.contentScopeFromStatus(first), WorkspaceConnection.contentScopeFromStatus(next))
+        assertTrue(WorkspaceConnection.sessionChanged("first", "account-A", next))
+        assertTrue(DesktopAccounts.from(flags).localThreadControl)
+        assertNull(WorkspaceConnection.contentScopeFromStatus(Json.of("features", flags)))
+        for (key in listOf("localThreadHistory", "localThreadControl")) {
+            flags.put(key, "true")
+            assertEquals("account-A", WorkspaceConnection.contentScopeFromStatus(first))
+            assertFalse(DesktopAccounts.from(flags).localThreadControl)
+            flags.put(key, true)
+        }
+        flags.remove("localThreadControl")
+        assertEquals("account-B", WorkspaceConnection.contentScopeFromStatus(next))
+    }
+
     @Test fun historyScopeRequiresAnExplicitBooleanFromTheSelectedComputer() {
         assertNull(DesktopAccounts.from(JSONObject()).localThreadHistory)
         assertNull(DesktopAccounts.from(Json.of("localThreadHistory", "true")).localThreadHistory)

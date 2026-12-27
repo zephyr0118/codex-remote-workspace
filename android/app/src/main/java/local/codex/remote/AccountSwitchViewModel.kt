@@ -72,6 +72,7 @@ internal data class DesktopAccounts(
     val receivedTick: Long = elapsedNanos(),
     val targetedQuota: Boolean = false,
     val localThreadHistory: Boolean? = null,
+    val localThreadControl: Boolean = false,
 ) {
     fun now(tick: Long = elapsedNanos()) = (bridgeNowMs ?: receivedAtMs) +
         ((tick - receivedTick) / 1_000_000).coerceAtLeast(0)
@@ -100,7 +101,8 @@ internal data class DesktopAccounts(
                 Json.string(response, "service").take(48), response.opt("runningSwitch") == true,
                 response.optInt("running").coerceAtLeast(0), response.optInt("approvals").coerceAtLeast(0),
                 response.optLong("bridgeNowMs").takeIf { it > 0 }, targetedQuota = response.optBoolean("targetedQuota"),
-                localThreadHistory = response.opt("localThreadHistory") as? Boolean)
+                localThreadHistory = response.opt("localThreadHistory") as? Boolean,
+                localThreadControl = response.opt("localThreadHistory") == true && response.opt("localThreadControl") == true)
         }
     }
 }

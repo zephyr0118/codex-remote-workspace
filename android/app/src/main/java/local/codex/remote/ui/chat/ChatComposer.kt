@@ -157,7 +157,6 @@ internal fun ChatComposer(
     promptTemplates: List<PromptTemplate> = emptyList(),
     onSlash: (SlashCommand) -> Unit = {},
     onUseTemplate: (PromptTemplate) -> Unit = {},
-    error: String = "",
     onRetrySynchronization: (() -> Unit)? = null,
 ) {
     val colors = CodexTheme.colors
@@ -263,7 +262,7 @@ internal fun ChatComposer(
                 }
                 ComposerTransfer(composer, transferStatus, actions.onCancelUpload)
                 val charHint = if (editor.text.length >= 500) "${editor.text.length} / 24,000" else ""
-                val feedback = error.ifBlank { if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint } }
+                val feedback = if (composer.preparing || composer.upload != null) "" else reason.ifBlank { charHint }
                 if (onRetrySynchronization != null) Row(
                     Modifier.fillMaxWidth().padding(start = CodexSpacing.compact, end = CodexSpacing.grid),
                     verticalAlignment = Alignment.CenterVertically,
@@ -275,7 +274,7 @@ internal fun ChatComposer(
                     Modifier.padding(horizontal = CodexSpacing.compact, vertical = CodexSpacing.grid)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                     style = CodexTypography.captionMeta,
-                    color = if (error.isNotBlank() || composer.validation.isNotBlank()) colors.statusDanger else colors.textSecondary)
+                    color = if (composer.validation.isNotBlank()) colors.statusDanger else colors.textSecondary)
             }
             BasicTextField(
                 value = editor,

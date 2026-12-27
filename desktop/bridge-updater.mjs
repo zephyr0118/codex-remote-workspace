@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { resolveCockpitSwitchDirectory } from "./cockpit-switch-worker.mjs";
 
-export const BRIDGE_VERSION = "3.7.4";
+export const BRIDGE_VERSION = "3.7.5";
 
 const sha256HexPattern = /^[0-9a-f]{64}$/iu;
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -58,8 +58,10 @@ function sha256Buffer(buffer) {
 
 function expandZipWindows(zipPath, destDir) {
   return new Promise((resolve, reject) => {
-    const cmd = `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`;
-    execFile(powershell, ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 30_000 }, (err) => {
+    const cmd = `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`;
+    // Windows PowerShell 5 cannot load the Archive module bundled with pwsh 7.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
+    execFile(powershell, ["-NoProfile", "-NonInteractive", "-Command", cmd], { env, windowsHide: true, timeout: 30_000 }, (err) => {
       if (err) reject(err);
       else resolve();
     });

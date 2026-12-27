@@ -72,9 +72,15 @@ remote/account/list 的可选布尔参数 refresh 触发上游强刷，due 只�
 
 核实当前 ChatGPT 身份后，`remote/status.features.localThreadHistory` 为 true。目录、归档、搜索、按 ID 打开和实时事件以本机 Codex 返回的可用主会话为限。`thread/list` 使用 `currentAccountOnly: false` 与 `modelProviders: []`，`thread/search` 只调整前者。临时会话、附属会话与子代理不列入。仅使用 API Key 等提供方凭据时保留原目录范围。退出登录时不开放共享。
 
-手机可读取和恢复旧会话，并以当前账号发起新一轮。继续沿用原有发送确认、运行中检查、操作去重与账号切换屏障。共享目录不授权回退、修改权限或处理旧账号的审批与提问。新一轮的控制权依据同一 epoch 内实际收到的 `turn/start` 回执和对应 turnId 核对。切号不会迁移草稿、待发消息、审批凭据或旧事件。可运行 `node --test desktop/account-switch.test.mjs` 使用隔离数据回归。
+旧版 `paired-local-history-v1` 仅授权历史共享。手机可读取和恢复旧会话，并以当前账号发起新一轮。继续沿用原有发送确认、运行中检查、操作去重与账号切换屏障。共享目录不授权回退、修改权限或处理旧账号的审批与提问。新一轮的控制权依据同一 epoch 内实际收到的 `turn/start` 回执和对应 turnId 核对。切号不会迁移草稿、待发消息、审批凭据或旧事件。可运行 `node --test desktop/account-switch.test.mjs` 使用隔离数据回归。
 
-turn/interrupt 返回成功仅确认操作收到。turn/completed 的明确状态和对应轮次的历史是终态证据。没有完成时间的 interrupted 历史、非标准 cancelled、监听中断和空快照不能单独证明停止。手机保留待核实线索，同一轮后续流可恢复执行显示。按账号隔离待核实任务和未读标记。协议依据见 [Codex app-server 文档](https://developers.openai.com/codex/app-server/) 与本机 0.180.0-alpha.5 导出的 schema。accountSession/list 和 accountSession/switch 属实验能力，不能假定每台电脑支持。
+**3.7.5 本机完整操作**
+
+在个人电脑上使用新版「设置本机会话范围」明确授权，标记内容为 `paired-local-control-v2`。旧版仅历史授权不会自动扩大。核实账号后，`remote/status.features` 和 `remote/account/list` 同时返回 `localThreadHistory` 与 `localThreadControl` 为 true。所有已配对手机均可对本机可用主会话使用相同的操作，包括插入、排队、停止、编辑队列、改名、归档、修改权限、审批和回答问题。原生权限检查、完整访问确认和每项审批仍然有效。已运行任务的计费与可用性由 Codex 决定。
+
+切号后重新确认会话，尚未解决的请求换发 requestId。旧 epoch 的发送、审批、在途附件及事件不能用于新连接。不会自动接受审批、重发消息或重启任务。手机在同一配对下共享会话缓存、草稿、未读结果和跟踪状态。没有共享草稿时，仅在打开对应会话后尝试读取当前账号的旧草稿。切号凭证和待核对的发送回执仍按真实账号保存。
+
+turn/interrupt 返回成功仅确认操作收到。turn/completed 的明确状态和对应轮次的历史是终态证据。没有完成时间的 interrupted 历史、非标准 cancelled、监听中断和空快照不能单独证明停止。手机保留待核实线索，同一轮后续流可恢复执行显示。默认按账号隔离待核实任务和未读标记，完整操作模式按电脑配对保存。协议依据见 [Codex app-server 文档](https://developers.openai.com/codex/app-server/) 与本机 0.180.0-alpha.5 导出的 schema。accountSession/list 和 accountSession/switch 属实验能力，不能假定每台电脑支持。
 
 ### 3.7.1 双向文件分块
 

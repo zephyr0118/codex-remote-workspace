@@ -144,7 +144,8 @@ internal fun CockpitAccountDialog(
             Column(verticalArrangement = Arrangement.spacedBy(CodexSpacing.compact)) {
                 val history = when {
                     !online || state.pending != null || state.refreshError.isNotEmpty() -> ""
-                    catalog?.localThreadHistory == true -> " · 本机全部会话"
+                    catalog?.localThreadControl == true -> " · 全部会话可操作"
+                    catalog?.localThreadHistory == true -> " · 共享历史"
                     catalog?.localThreadHistory == false -> " · 当前账号会话"
                     else -> ""
                 }
@@ -232,7 +233,8 @@ internal fun CockpitAccountDialog(
                             color = colors.statusPending)
                     } else Text("旧版桥接可能要求先结束运行中的任务。切换可能重启桌面端。")
                     Text(when (catalog?.localThreadHistory) {
-                        true -> "切换后仍可查看这台电脑的历史会话。新消息使用新账号，原任务的审批留在原账号。"
+                        true -> if (catalog.localThreadControl) "切换后可继续插入消息、管理队列、停止任务和处理审批。草稿保留，已运行的任务不会自动转移额度。"
+                            else "当前仅共享历史。要操作原任务，请在电脑上更新桥接并开启完整操作。"
                         false -> "切换后只显示新账号可见的会话。切回原账号可查看原会话。"
                         null -> "切换完成后会检查原会话能否继续使用。"
                     })

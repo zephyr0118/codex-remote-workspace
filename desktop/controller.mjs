@@ -88,13 +88,16 @@ function removeUnpublishedDetails(value) {
 }
 
 // This is a local installation choice. Never accept it from the phone or a relay.
-function localHistoryEnabled(directory) {
-  if (!directory) return false;
+function localHistoryGrant(directory) {
+  if (!directory) return null;
   try {
     const path = join(directory, "local-history.enabled");
     const stat = lstatSync(path);
-    return stat.isFile() && stat.size <= 64 && readFileSync(path, "utf8").trim() === "paired-local-history-v1";
-  } catch { return false; }
+    if (!stat.isFile() || stat.size > 64) return null;
+    const value = readFileSync(path, "utf8").trim();
+    if (value === "paired-local-control-v2") return "control";
+    return value === "paired-local-history-v1" ? "history" : null;
+  } catch { return null; }
 }
 
 export function createController({ send, deliver, experimental = false, sidebarHome, readMetadata, rendererSidebarFile,
@@ -147,7 +150,10 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const deniedRequests = new WeakMap();
   const reloadAfterIdentity = new Set();
   const approvalChecks = new WeakMap();
-  const shareHistory = accountSwitchEnabled && localHistoryEnabled(accountStateDir);
+  const grant = accountSwitchEnabled ? localHistoryGrant(accountStateDir) : null;
+  const shareHistory = grant !== null;
+  // Older grants explicitly promised account-specific approvals. Keep that
+  // contract until the computer owner authorizes full session control.
   // Only native receipts for phone-initiated turns in this epoch grant control
   // of a continuation. A delayed turn/started event is not proof of ownership.
   const turnOwners = new Map();
@@ -161,13 +167,17 @@ export function createController({ send, deliver, experimental = false, sidebarH
     return shareHistory && !!accountSwitch.verifiedOwner && !accountChanging();
   }
 
+  function localControlActive() {
+    return grant === "control" && localHistoryActive();
+  }
+
   function isContinuation(threadId, turnId) {
     const origin = turnOwners.get(threadId);
     return !!turnId && origin?.id === turnId && origin.continuationEpoch === epoch;
   }
 
   function rememberTurn(threadId, id, fromPhone = false) {
-    if (!id || !threadId || !localHistoryActive()) return;
+    if (grant !== "history" || !id || !threadId || !localHistoryActive()) return;
     const known = turnOwners.get(threadId);
     if (known?.id === id && !fromPhone) return;
     if (!known && turnOwners.size >= 1024) turnOwners.delete(turnOwners.keys().next().value);
@@ -229,12 +239,18 @@ export function createController({ send, deliver, experimental = false, sidebarH
     const { threadId, turnId } = request.params;
     const publish = () => {
       if (pending.get(request.requestId) !== request || request.visible) return;
-      if (localHistoryActive()) requestOwners.set(request, accountSwitch.verifiedOwner);
+      if (grant === "history" && localHistoryActive()) requestOwners.set(request, accountSwitch.verifiedOwner);
       request.visible = true;
       event(request.method, { ...request.params, requestId: request.requestId });
       if (!peerOnline) try { notifyWake("approval_needed", visibleApprovals()); } catch {}
     };
     if (shareHistory && (accountChanging() || historyUnavailable())) return;
+    if (localControlActive()) {
+      // Recheck membership in this installation's desktop catalog. The native
+      // request still requires a fresh, explicit response within this epoch.
+      if (uuid.test(threadId)) visibleEvent(threadId, publish);
+      return;
+    }
     if (requestOwners.has(request) && requestOwners.get(request) !== accountSwitch.verifiedOwner) {
       deniedRequests.set(request, accountRevision);
       return;
@@ -261,7 +277,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
   const accountSwitch = accountSwitchEnabled ? createAccountSwitch({
     rpc: (method, params, guard) => rpc(method, params, method, guard),
     checkIdle, activity: () => ({ running: activeThreads.size, approvals: visibleApprovals(),
-      localThreadHistory: localHistoryActive() }), onOwnerChange: resetAccountViews,
+      localThreadHistory: localHistoryActive(), localThreadControl: localControlActive() }), onOwnerChange: resetAccountViews,
     directory: accountStateDir, namespace: accountStateDir ?? sidebarHome, provider: accountProvider, queue: accountSwitchQueue,
   }) : undefined;
   const sidebarHistory = new Map();
@@ -802,7 +818,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
       experimental,
       features: { serviceTiers: true, compactUpload: "raw-v1", compression: ["gzip"], documentAttachments: { ...documentAttachments, ...attachmentUploadLimits },
         sidebar: { incremental: true, threadMetadata: true, paged: true }, wakeNotifications: true,
-        ...(accountSwitch ? { accountSwitch: true } : {}), ...(localHistoryActive() ? { localThreadHistory: true } : {}) },
+        ...(accountSwitch ? { accountSwitch: true } : {}), ...(localHistoryActive() ? { localThreadHistory: true, localThreadControl: localControlActive() } : {}) },
       };
     }
     if (method === "remote/sync") return synchronize(params);
@@ -828,7 +844,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (projectFileMethods.includes(method)) return inspectProject(method, params, scopedRpc);
     if (method === workspaceProject) return createWorkspaceProject(params, id);
     if (typeof params.threadId === "string") {
-      const continueThread = readOnly.has(method) || method === "thread/resume" || method === "turn/start" ||
+      const continueThread = localControlActive() || readOnly.has(method) || method === "thread/resume" || method === "turn/start" ||
         method === "remote/permissions/get" || method === "remote/attachment/start" ||
         (method === "turn/steer" && isContinuation(params.threadId, params.expectedTurnId)) ||
         (method === "turn/interrupt" && isContinuation(params.threadId, params.turnId));
@@ -843,7 +859,7 @@ export function createController({ send, deliver, experimental = false, sidebarH
     if (localHistoryActive() && (method === "thread/list" || method === "thread/search") && Array.isArray(result?.data)) {
       return { ...result, data: result.data.filter(row => isDesktopConversation(row?.thread ?? row)) };
     }
-    if (localHistoryActive() && method === "turn/start" && typeof result?.turn?.id === "string") {
+    if (grant === "history" && localHistoryActive() && method === "turn/start" && typeof result?.turn?.id === "string") {
       rememberTurn(params.threadId, result.turn.id, true);
       // Native approval can arrive before the turn/start response.
       for (const request of pending.values()) {

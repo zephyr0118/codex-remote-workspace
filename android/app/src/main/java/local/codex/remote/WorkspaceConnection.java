@@ -63,6 +63,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
     private EncryptedCache encryptedCache;
     private boolean accountStorageVerified;
     private String accountStorageScope;
+    private String contentScope;
     private String homeError = "";
     private String sidebarError = "";
     private String epoch = "";
@@ -242,6 +243,7 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             encryptedCache = null;
             accountStorageVerified = false;
             accountStorageScope = null;
+            contentScope = null;
             setDraftCache(null);
             clearCachedState();
         } else config = next;
@@ -366,9 +368,10 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         }
         JSONObject features = result.optJSONObject("features");
         String nextScope = scopeFromStatus(result);
+        String nextContent = contentScopeFromStatus(result);
         boolean legacyChange = "".equals(nextScope) && !epoch.equals(current) && result.optBoolean("accountChanged");
-        boolean accountChanged = accountStorageVerified && !java.util.Objects.equals(accountStorageScope, nextScope)
-            || legacyChange;
+        boolean accountChanged = accountStorageVerified && (!java.util.Objects.equals(accountStorageScope, nextScope)
+            || !java.util.Objects.equals(contentScope, nextContent)) || legacyChange;
         if (!accountStorageVerified || accountChanged) {
             if (accountChanged) {
                 flush();
@@ -377,9 +380,16 @@ final class WorkspaceConnection implements RemoteLink.Listener {
             }
             accountStorageVerified = true;
             accountStorageScope = nextScope;
-            encryptedCache = EncryptedCache.forAccount(application, config, nextScope);
-            setDraftCache(encryptedCache);
-            repository.publishAccountStorage(nextScope, encryptedCache, accountChanged);
+            // Keep the actual identity for outbound receipts even when the
+            // paired computer shares its workspace across verified accounts.
+            EncryptedCache ownerCache = EncryptedCache.forAccount(application, config, nextScope);
+            if (!java.util.Objects.equals(contentScope, nextContent) || encryptedCache == null) {
+                encryptedCache = java.util.Objects.equals(nextScope, nextContent) ? ownerCache
+                    : EncryptedCache.forAccount(application, config, nextContent);
+                contentScope = nextContent;
+                setDraftCache(encryptedCache);
+            }
+            repository.publishAccountStorage(nextScope, encryptedCache, accountChanged, ownerCache, nextContent);
             loadSidebarCache();
         }
         if (!epoch.equals(current)) {
@@ -649,6 +659,17 @@ final class WorkspaceConnection implements RemoteLink.Listener {
         JSONObject features = result.optJSONObject("features");
         boolean aware = (features != null && features.optBoolean("accountSwitch")) || result.has("accountScope");
         return claimed.matches("[A-Za-z0-9._:-]{8,128}") ? claimed : aware ? null : "";
+    }
+
+    static String contentScopeFromStatus(JSONObject status) {
+        String owner = scopeFromStatus(status);
+        JSONObject flags = status.optJSONObject("features");
+        if (owner != null && !owner.isEmpty() && flags != null && Boolean.TRUE.equals(flags.opt("accountSwitch"))
+            && Boolean.TRUE.equals(flags.opt("localThreadHistory")) && Boolean.TRUE.equals(flags.opt("localThreadControl"))) {
+            // This partition is also keyed by the local desktop pairing.
+            return "paired-local-control-v2";
+        }
+        return owner;
     }
 
     static boolean sessionChanged(String epoch, String scope, JSONObject status) {

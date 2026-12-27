@@ -258,7 +258,24 @@ class ChatViewModel(
         } else {
             cache?.read(cacheRecord, CachedThreadHistory::fromDisk, ::restoreCache)
         }
-        cache?.readConfirmed(composerRecord, ::restoreComposerDraft)
+        val previous = repository.legacyDraftCache
+        cache?.readConfirmed(composerRecord) { snapshot, readable ->
+            if (closed || !ownsPeer(repository.peerScope())) return@readConfirmed
+            // Only import an original draft if there is no shared record. An
+            // explicitly cleared shared composer must win over older copies.
+            if (readable && snapshot == null && previous != null && !composerEditedBeforeLoad) {
+                previous.readConfirmed(composerRecord) { old, _ ->
+                    if (!closed && ownsPeer(repository.peerScope())) {
+                        val migrate = old != null && !composerEditedBeforeLoad && uiState.value.composer.text.isEmpty()
+                        restoreComposerDraft(if (migrate) old else null, true)
+                        if (migrate && draftEdited) {
+                            composerDraftRevision++
+                            flushComposerDraft()
+                        }
+                    }
+                }
+            } else restoreComposerDraft(snapshot, readable)
+        }
     }
 
     fun selectTab(tab: SessionTab) {

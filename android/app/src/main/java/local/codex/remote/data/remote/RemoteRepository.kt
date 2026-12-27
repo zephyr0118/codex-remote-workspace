@@ -167,6 +167,8 @@ class RemoteRepository internal constructor(private val application: Context) : 
     val accountChanges = accountChange.asStateFlow()
     private val activeAccountScope = MutableStateFlow<String?>(null)
     val accountScope = activeAccountScope.asStateFlow()
+    internal var legacyDraftCache: EncryptedCache? = null
+        private set
     internal var accountCache: EncryptedCache? = null
         private set
     private val finishedTurns = MutableStateFlow<List<RemoteCompletion>>(emptyList())
@@ -205,6 +207,7 @@ class RemoteRepository internal constructor(private val application: Context) : 
         clearPeerMemory()
         outbox = null
         accountCache = null
+        legacyDraftCache = null
         activeAccountScope.value = null
         connectionState.value = ConnectionState(endpoint = config?.endpoint(), profileId = config?.id().orEmpty())
         resultInbox.select("")
@@ -317,7 +320,9 @@ class RemoteRepository internal constructor(private val application: Context) : 
     }
 
     @MainThread
-    fun publishAccountStorage(scope: String?, cache: EncryptedCache?, changed: Boolean) {
+    fun publishAccountStorage(scope: String?, cache: EncryptedCache?, changed: Boolean,
+                              ownerCache: EncryptedCache? = cache, contentScope: String? = scope) {
+        legacyDraftCache = ownerCache.takeIf { scope != contentScope }
         accountCache = cache
         if (changed) {
             peerGeneration++
@@ -329,8 +334,8 @@ class RemoteRepository internal constructor(private val application: Context) : 
             replyExcerpts.clear()
         }
         activeAccountScope.value = scope
-        outbox = cache?.let(::OutboundJournal)
-        resultInbox.select(if (scope == null) "" else connection.value.profileId, scope.orEmpty())
+        outbox = ownerCache?.let(::OutboundJournal)
+        resultInbox.select(if (scope == null) "" else connection.value.profileId, contentScope.orEmpty())
         if (changed) accountChange.value++
     }
 
