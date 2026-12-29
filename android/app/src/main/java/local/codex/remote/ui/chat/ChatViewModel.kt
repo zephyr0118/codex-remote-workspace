@@ -1144,6 +1144,7 @@ class ChatViewModel(
     }
 
     fun loadModels() = requestModels(false)
+    fun refreshModels() = requestModels(true)
 
     private fun requestModels(force: Boolean) {
         val currentScope = repository.peerScope()

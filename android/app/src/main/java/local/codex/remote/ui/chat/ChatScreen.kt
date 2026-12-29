@@ -501,7 +501,7 @@ internal fun ChatScreen(
             val permissions by viewModel.permissions.collectAsState()
             PermissionSheet(permissions, state.ready, supported, ::closeSheet, viewModel::loadPermissions, viewModel::setPermissions)
         }
-        ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::loadModels) { model, effort, speed ->
+        ChatOverlay.Models -> ChatModelSheet(state, ::closeSheet, viewModel::refreshModels) { model, effort, speed ->
             viewModel.selectModel(model, effort, speed)
             closeSheet()
         }

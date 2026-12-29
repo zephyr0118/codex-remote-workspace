@@ -6,6 +6,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TurnSettingsTest {
+    @Test fun advertisedEffortLabelsNeverReplaceTheWireValues() {
+        for ((id, label) in listOf("persistent" to "持续", "ultra" to "超强", "future" to "future")) {
+            assertEquals(label, chatEffortLabel(id))
+            for (speed in ResponseSpeed.entries) {
+                val args = JSONObject()
+                applyTurnSettings(args, "gpt-6.3-astra", id, speed, true, "priority")
+                assertEquals(id, args.getString("effort"))
+                assertEquals("gpt-6.3-astra", args.getString("model"))
+            }
+        }
+    }
+
     @Test fun restoredSelectionSurvivesMissingCatalogAndOldBridge() {
         for (enabled in listOf(false, true)) {
             val args = JSONObject()

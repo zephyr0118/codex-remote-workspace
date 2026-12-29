@@ -80,6 +80,8 @@ internal fun chatEffortLabel(id: String): String = when (id) {
     "high" -> "高"
     "xhigh" -> "最高"
     "max" -> "最大"
+    "ultra" -> "超强"
+    "persistent" -> "持续"
     else -> id
 }
 

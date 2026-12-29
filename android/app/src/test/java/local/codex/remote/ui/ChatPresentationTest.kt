@@ -112,6 +112,8 @@ class ChatPresentationTest {
         assertEquals("备用连接无法确认本轮是否结束", interruptedOutcome(true))
         assertTrue(ChatConnectionStatus.LIMITED.draftHint.contains("已连接电脑"))
         assertTrue(!ChatConnectionStatus.LIMITED.draftHint.contains("重启"))
+        val oldBridge = RemoteException("参数无效：effort", "REQUEST_FAILED")
+        assertTrue(rejectionReason("turn/start", false, oldBridge).contains("更新电脑桥接"))
         val conflict = RemoteException("thread 123 already has an active writer", "-32600")
         assertTrue(rejectionReason("turn/start", true, conflict).contains("桌面端正在使用"))
         assertTrue(rejectionReason("turn/start", true, RemoteException("invalid", "-32600")).contains("备用连接"))

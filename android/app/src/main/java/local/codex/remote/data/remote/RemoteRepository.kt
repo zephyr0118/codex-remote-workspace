@@ -57,6 +57,8 @@ private val readMethods = setOf("remote/file/open", "remote/file/chunk", "model/
 internal fun rejectionReason(method: String, sidecar: Boolean, failure: RemoteException?): String {
     val detail = failure?.message.orEmpty()
     return when {
+        method == "turn/start" && detail.trim() == "参数无效：effort" ->
+            "电脑桥接不识别这个推理档位，消息未发送。请更新电脑桥接并重开 Codex，或先选择其他档位。"
         detail.contains("already has an active writer", ignoreCase = true) ->
             "桌面端正在使用这个会话，消息未发送。请在任务结束后从草稿重试。若仍被占用，请重新打开电脑上的 Codex。"
         sidecar && method == "turn/start" && (failure == null || failure.code == "-32600") ->

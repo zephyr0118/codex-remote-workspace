@@ -16,7 +16,37 @@ const bool = (value) => typeof value === "boolean";
 const id = (value) => typeof value === "string" && uuid.test(value);
 const itemId = bounded(256);
 const name = bounded(300);
-const effort = either("none", "minimal", "low", "medium", "high", "xhigh", "max");
+// Keep working with older servers without model/list. Newer Codex versions
+// advertise additional per-model strings instead of a fixed protocol enum.
+const legacyEffort = either("none", "minimal", "low", "medium", "high", "xhigh", "max");
+const effort = value => name(value) && value.trim() === value && !/\p{Cc}/u.test(value);
+
+async function verifyExtendedEffort(params, rpc) {
+  if (params.effort === undefined || legacyEffort(params.effort)) return;
+  if (!params.model) throw new Error("请选择模型后再设置推理档位。");
+  const seen = new Set();
+  let cursor;
+  while (seen.size < 16 && !seen.has(cursor)) {
+    seen.add(cursor);
+    let page;
+    try {
+      page = await rpc("model/list", { limit: 60, ...(cursor ? { cursor } : {}) });
+    } catch (error) {
+      if (error?.code === "OPERATION_SCOPE_CHANGED") throw error;
+      throw new Error("无法核对电脑支持的推理档位，消息未发送。请刷新模型列表后重试。", { cause: error });
+    }
+    if (!Array.isArray(page?.data)) break;
+    const row = page.data.find(m => m && !m.hidden && (m.model || m.id) === params.model);
+    if (row) {
+      if (Array.isArray(row.supportedReasoningEfforts) &&
+          row.supportedReasoningEfforts.some(option => option?.reasoningEffort === params.effort)) return;
+      break;
+    }
+    cursor = page.nextCursor;
+    if (!bounded(4096)(cursor)) break;
+  }
+  throw new Error("当前模型未提供所选推理档位，消息未发送。请刷新模型列表并重新选择。");
+}
 const items = (guard, max) => (value) => Array.isArray(value) && value.length <= max && value.every(guard);
 const list = { cursor: bounded(4096), limit: (value) => Number.isInteger(value) && value > 0 && value <= 160 };
 const attachmentFolder = ".codex-remote-attachments";
@@ -723,7 +753,10 @@ export async function execute(method, raw, commandId, rpc, uploads, recentPermis
     const params = select(raw, { ...thread, model: name, effort, serviceTier: either("default", "priority", "fast") }, ["threadId"]);
     const parsed = input(raw.input, true, Boolean(uploads));
     params.clientUserMessageId = commandId;
-    const result = await rpc("thread/read", { threadId: params.threadId, includeTurns: false });
+    const [result] = await Promise.all([
+      rpc("thread/read", { threadId: params.threadId, includeTurns: false }),
+      verifyExtendedEffort(params, rpc),
+    ]);
     if (result?.thread?.status?.type === "active") throw new Error("当前轮仍在运行，请选择改方向或排队");
     if (result?.thread?.status?.type === "notLoaded") await rpc("thread/resume", { threadId: params.threadId, excludeTurns: true });
     return withDocuments(parsed, result?.thread?.cwd, params.threadId, commandId, uploads,

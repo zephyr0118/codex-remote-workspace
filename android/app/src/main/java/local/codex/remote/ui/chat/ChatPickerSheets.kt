@@ -143,6 +143,7 @@ fun ChatModelSheet(
     val fastTier = current?.fastTier
     val efforts = current?.efforts.orEmpty()
     val selectedEffort = efforts.firstOrNull { it.id == effort }
+    val staleEffort = current != null && effort.isNotEmpty() && selectedEffort == null
     LaunchedEffect(state.threadId) {
         if (models.items.isEmpty() && !models.loading && models.error.isBlank()) onRefresh()
     }
@@ -180,7 +181,10 @@ fun ChatModelSheet(
                 }
             }
         }
-        if (efforts.isNotEmpty()) {
+        if (staleEffort && !models.loading) {
+            ChatSheetError("当前模型已不提供「${chatEffortLabel(effort)}」，请选择其他档位或默认设置。")
+        }
+        if (efforts.isNotEmpty() || staleEffort) {
             Text("推理强度", style = CodexTypography.sectionLabel, color = colors.textSecondary)
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -188,12 +192,17 @@ fun ChatModelSheet(
             ) {
                 val fallback = current?.defaultEffort.orEmpty()
                 val defaultLabel = if (fallback.isBlank()) "默认" else "默认 · " + chatEffortLabel(fallback)
-                EffortChoice(defaultLabel, selected = selectedEffort == null) { effort = "" }
+                EffortChoice(defaultLabel, selected = effort.isEmpty()) { effort = "" }
                 for (option in efforts.distinctBy { it.id }) {
                     EffortChoice(chatEffortLabel(option.id), selected = selectedEffort?.id == option.id) { effort = option.id }
                 }
             }
-            selectedEffort?.description?.takeIf { it.isNotBlank() }?.let { description ->
+            val explanation = when (selectedEffort?.id) {
+                "persistent" -> "适合需要持续推进的长任务。"
+                "ultra" -> "使用最大推理强度，并可自动分派子任务。"
+                else -> selectedEffort?.description
+            }
+            explanation?.takeIf { it.isNotBlank() }?.let { description ->
                 Text(description, style = CodexTypography.captionMeta, color = colors.textSecondary)
             }
         }
@@ -223,15 +232,15 @@ fun ChatModelSheet(
             Modifier.fillMaxWidth().padding(top = CodexSpacing.small),
             horizontalArrangement = Arrangement.spacedBy(CodexSpacing.small, Alignment.End),
         ) {
-            if (models.error.isNotBlank()) {
-                TextButton(onClick = onRefresh, enabled = !models.loading) { Text("重试") }
+            TextButton(onClick = onRefresh, enabled = state.ready && !models.loading) {
+                Text(if (models.error.isNotBlank()) "重试" else "刷新模型")
             }
             Button(
                 onClick = {
                     onDismiss()
                     onChoose(model, selectedEffort?.id.orEmpty(), if (speedAvailable) speed else ResponseSpeed.DESKTOP)
                 },
-                enabled = state.ready && !models.loading && (model.isBlank() || current != null) &&
+                enabled = state.ready && !models.loading && !staleEffort && (model.isBlank() || current != null) &&
                     (!speedAvailable || speed != ResponseSpeed.FAST || fastTier != null),
             ) { Text("应用") }
         }
